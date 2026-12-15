@@ -1,0 +1,670 @@
+"""Web console server, CLI and deployment files.
+
+Everything runs in-process on a temporary data directory. Nothing here signs, broadcasts
+or opens a trading client: the live-mode tests use ``FakeTrader``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import time
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from eth_utils import to_checksum_address
+
+from polybot import cli
+from polybot.config import Settings
+from polybot.security import hash_password, verify_password
+from polybot.web.api import USDC_E
+from polybot.web.app import CSP, create_app, load_assets
+
+ROOT = Path(__file__).resolve().parents[1]
+PASSWORD = "correct horse battery"
+VERIFIER = hash_password(PASSWORD, iterations=1000)  # the server accepts any count; doctor wants 600k
+FUNDER = to_checksum_address("0x" + "5a" * 20)
+FRIEND = to_checksum_address("0x" + "3c" * 20)
+WRONG_CASE = next(FRIEND[:i] + FRIEND[i].swapcase() + FRIEND[i + 1:] for i in range(2, 42) if FRIEND[i].isalpha())
+SLICES = {"clock", "engine", "account", "inbox", "positions", "orders", "exposure", "scan", "decisions", "wallet", "health", "log"}
+PEER = ("203.0.113.7", 50000)
+
+
+@pytest.fixture(autouse=True)
+def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in Settings.model_fields:  # settings must come from the test, not this machine
+        monkeypatch.delenv(name.upper(), raising=False)
+
+
+def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
+    values: dict[str, Any] = {
+        "data_dir": str(tmp_path / "data"),
+        "dashboard_username": "admin",
+        "dashboard_password_hash": VERIFIER,
+        "caddy_mode": "local",
+        "public_origin": "http://127.0.0.1:8090",
+        "forwarded_allow_ips": "10.0.0.2",
+        "polymarket_funder_address": FUNDER,
+    } | overrides
+    return Settings(_env_file=None, **values)
+
+
+class FakeTrader:
+    """The trading side as the console sees it, recording what it was asked to do."""
+
+    def __init__(self, rt: Any) -> None:
+        self.rt = rt
+        self.sent = 0
+        self.cancelled: list[str] = []
+        self.states: list[dict[str, Any]] = []
+        self.ready = True
+
+    async def start(self) -> None: ...
+    async def stop(self) -> None: ...
+
+    async def telemetry(self) -> dict[str, Any]:
+        return {"heartbeats": {"scan": time.time()}, "next_scan_at": time.time() + 60, "scan_running": False}
+
+    async def health(self) -> list[dict[str, Any]]:
+        return [{"id": "engine", "name": "Trading engine", "state": "ok", "detail": "", "ms": None, "at": None, "testable": False}]
+
+    async def test_connection(self, name: str) -> dict[str, Any]:
+        raise KeyError(name)
+
+    async def go_live_checks(self) -> list[dict[str, Any]]:
+        return [{"id": "wallet", "label": "Wallet loaded", "ok": self.ready, "detail": ""}]
+
+    async def wallet(self) -> dict[str, Any]:
+        return {"address": FUNDER, "signer": FUNDER, "wallet_type": "eoa", "pusd": 100.0, "usdce": 5.0, "usdc": 0.0, "pol": 2.0, "updated_at": time.time()}
+
+    async def check_destination(self, address: str) -> list[dict[str, Any]]:
+        return [{"ok": True, "text": "Not a contract"}]
+
+    async def request_scan(self) -> bool:
+        return True
+
+    async def cancel_orders(self, orders: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        self.cancelled += [o["id"] for o in orders]
+        return []
+
+    async def quote_close(self, position: dict[str, Any]) -> dict[str, Any]:
+        return {"shares": position["shares"], "price": 0.6, "min_price": 0.58, "fee": 0.05, "proceeds": 5.95, "profit": 1.0}
+
+    async def close_position(self, position: dict[str, Any], min_price: float) -> dict[str, Any]:
+        return {"shares": position["shares"], "price": 0.6, "proceeds": 6.0}
+
+    async def merge_pair(self, legs: list[dict[str, Any]]) -> dict[str, Any]:
+        return {"pairs": 10, "proceeds": 10.0}
+
+    async def send_withdrawal(self, withdrawal: dict[str, Any]) -> dict[str, Any]:
+        self.sent += 1
+        await asyncio.sleep(0.05)  # widen the window a double send would need
+        return {"status": "sent", "tx_hash": "0x" + "ab" * 32}
+
+    async def engine_state_changed(self, state: dict[str, Any]) -> None:
+        self.states.append(state)
+
+    async def settings_changed(self, changes: dict[str, Any]) -> None: ...
+    async def switch_mode(self, mode: str) -> None: ...
+
+
+@contextlib.asynccontextmanager
+async def running(settings: Settings, *, trader: bool = False, peer: tuple[str, int] = PEER) -> AsyncIterator[tuple[Any, httpx.AsyncClient]]:
+    app = create_app(settings, trader_factory=FakeTrader if trader else None)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app, client=peer)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            yield app, client
+
+
+async def sign_in(client: httpx.AsyncClient) -> dict[str, str]:
+    r = await client.post("/api/auth/login", json={"username": "admin", "password": PASSWORD})
+    assert r.status_code == 200, r.text
+    return {"X-CSRF-Token": r.json()["csrf_token"]}
+
+
+async def first_event(app: Any, cookie: str) -> tuple[dict[bytes, bytes], dict[str, Any]]:
+    """Open /api/events on the raw ASGI app, read the first message, then disconnect."""
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "GET", "scheme": "http",
+        "path": "/api/events", "raw_path": b"/api/events", "query_string": b"", "root_path": "",
+        "headers": [(b"host", b"testserver"), (b"cookie", f"polybot_session={cookie}".encode())],
+        "client": PEER, "server": ("testserver", 80),
+    }
+    sent: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    gone = asyncio.Event()
+
+    async def receive() -> dict[str, Any]:
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    task = asyncio.create_task(app(scope, receive, sent.put))
+    try:
+        start = await asyncio.wait_for(sent.get(), 5)
+        assert start["status"] == 200
+        body = b""
+        while b"data:" not in body or b"\n\n" not in body.split(b"data:", 1)[1]:
+            body += (await asyncio.wait_for(sent.get(), 5)).get("body", b"")
+    finally:
+        gone.set()
+        try:
+            await asyncio.wait_for(task, 5)
+        except TimeoutError:
+            task.cancel()
+    data = next(line[5:].strip() for line in body.decode().splitlines() if line.startswith("data:"))
+    return dict(start["headers"]), json.loads(data)
+
+
+async def seed_order(app: Any, oid: str = "o1") -> None:
+    rt = app.state.rt
+    await rt.db.create_order({
+        "id": oid, "client_intent_id": f"intent-{oid}", "mode": rt.mode, "market_id": "m1", "token_id": "t1",
+        "side": "BUY", "outcome": "YES", "price": 0.55, "requested_size": 10, "status": "open",
+    })
+
+
+async def seed_position(app: Any, pid: str = "p1", **extra: Any) -> None:
+    rt = app.state.rt
+    await rt.db.upsert_position({
+        "id": pid, "mode": rt.mode, "market_id": "m1", "condition_id": "c1", "market_slug": "fed-cut",
+        "question": "Will the Fed cut in January?", "outcome": "YES", "token_id": "t1", "shares": 10,
+        "avg_entry_price": 0.5, "current_bid": 0.6, "cost_basis_usd": 5.0, **extra,
+    })
+
+
+# --- Public routes and headers ----------------------------------------------------------
+
+
+async def test_public_shell_and_static_assets(tmp_path: Path) -> None:
+    _, build = load_assets()
+    async with running(make_settings(tmp_path)) as (_, client):
+        r = await client.get("/")
+        assert r.status_code == 200 and r.headers["cache-control"] == "no-cache"
+        assert r.headers["content-security-policy"] == CSP and "require-trusted-types-for 'script'" in CSP
+        assert r.headers["x-content-type-options"] == "nosniff" and r.headers["referrer-policy"] == "no-referrer"
+        assert f'/static/{build}/js/app.js' in r.text and f'href="/static/{build}/icon.svg"' in r.text
+        assert "{{BUILD}}" not in r.text and "csrf" not in r.text.lower() and "pbkdf2" not in r.text
+        assert (await client.get("/healthz")).json()["ok"] is True
+
+        for path, mime in {
+            "js/app.js": "text/javascript; charset=utf-8", "css/app.css": "text/css; charset=utf-8",
+            "fonts/B612-Regular.woff2": "font/woff2", "icon.svg": "image/svg+xml",
+        }.items():
+            r = await client.get(f"/static/{build}/{path}")
+            assert r.status_code == 200 and r.headers["content-type"] == mime, path
+            assert r.headers["cache-control"] == "public, max-age=31536000, immutable"
+        assert (await client.get("/static/oldbuild/js/app.js")).headers["cache-control"] == "no-cache"
+        for missing in (f"/static/{build}/nope.js", f"/static/{build}/index.html", "/docs", "/redoc", "/openapi.json"):
+            assert (await client.get(missing)).status_code == 404, missing
+
+
+PRIVATE = [
+    ("GET", "/api/auth/me"), ("POST", "/api/auth/logout"), ("GET", "/api/events"), ("GET", "/api/overview"),
+    ("POST", "/api/control/pause"), ("POST", "/api/control/resume"), ("POST", "/api/control/halt"), ("POST", "/api/control/scan"),
+    ("GET", "/api/positions/p1/close-quote"), ("POST", "/api/positions/p1/close"), ("POST", "/api/positions/p1/merge"),
+    ("DELETE", "/api/orders/o1"), ("GET", "/api/decisions"), ("GET", "/api/decisions/1"), ("GET", "/api/equity"),
+    ("POST", "/api/actions/a1/resolve"), ("POST", "/api/withdrawals"), ("POST", "/api/withdrawals/w1/confirm"),
+    ("POST", "/api/withdrawals/w1/reject"), ("GET", "/api/wallet/qr.svg"), ("GET", "/api/wallet/transactions"),
+    ("GET", "/api/settings"), ("PUT", "/api/settings"), ("POST", "/api/mode"), ("POST", "/api/health/test"), ("GET", "/api/log"),
+]
+
+
+async def test_every_private_route_needs_a_session(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (_, client):
+        for method, path in PRIVATE:
+            r = await client.request(method, path, json={})
+            assert r.status_code == 401, (method, path, r.status_code)
+            assert r.headers["cache-control"] == "no-store"
+
+
+# --- Sign-in, CSRF and live data -------------------------------------------------------
+
+
+async def test_login_csrf_and_overview(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (_, client):
+        assert (await client.post("/api/auth/login", json={"username": "admin", "password": "nope"})).status_code == 401
+        r = await client.post("/api/auth/login", json={"username": "admin", "password": PASSWORD})
+        cookie = r.headers["set-cookie"].lower()
+        assert "httponly" in cookie and "samesite=strict" in cookie and "path=/" in cookie and "secure" not in cookie
+        csrf = {"X-CSRF-Token": r.json()["csrf_token"]}
+        assert (await client.get("/api/auth/me")).json()["username"] == "admin"
+
+        overview = (await client.get("/api/overview")).json()
+        assert set(overview) == SLICES
+        assert overview["engine"]["mode"] == "paper" and overview["account"]["equity"] == pytest.approx(1000.0)
+        assert overview["clock"]["failed"] == []
+
+        assert (await client.post("/api/control/pause")).status_code == 403
+        assert (await client.post("/api/control/pause", headers={"X-CSRF-Token": "forged"})).status_code == 403
+        assert (await client.post("/api/control/pause", headers=csrf)).json()["state"] == "paused"
+
+        assert (await client.post("/api/auth/logout", headers=csrf)).status_code == 200
+        assert (await client.get("/api/overview")).status_code == 401
+
+
+async def test_cookie_is_secure_behind_https(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, caddy_mode="host", public_origin="https://bot.test")
+    async with running(settings) as (_, client):
+        r = await client.post("/api/auth/login", json={"username": "admin", "password": PASSWORD})
+        assert "secure" in r.headers["set-cookie"].lower()
+
+
+async def test_events_send_every_slice_then_survive_a_failing_one(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (app, client):
+        await sign_in(client)
+        cookie = client.cookies["polybot_session"]
+        headers, message = await first_event(app, cookie)
+        assert headers[b"content-type"].startswith(b"text/event-stream")
+        assert headers[b"x-accel-buffering"] == b"no" and headers[b"cache-control"] == b"no-store"
+        assert set(message) == SLICES and message["clock"]["failed"] == []
+
+        async def boom() -> Any:
+            raise RuntimeError("database is locked")
+
+        app.state.rt.hub.slices["positions"] = boom
+        _, message = await first_event(app, cookie)
+        assert set(message) == SLICES - {"positions"} and message["clock"]["failed"] == ["positions"]
+        overview = (await client.get("/api/overview")).json()
+        assert "positions" not in overview and overview["clock"]["failed"] == ["positions"]
+
+
+async def test_spoofed_forwarded_for_is_ignored_from_an_untrusted_peer(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (app, client):
+        for i in range(8):
+            r = await client.post("/api/auth/login", json={"username": "admin", "password": "wrong"}, headers={"X-Forwarded-For": f"198.51.100.{i}"})
+            assert r.status_code == 401
+        r = await client.post("/api/auth/login", json={"username": "admin", "password": PASSWORD}, headers={"X-Forwarded-For": "198.51.100.99"})
+        assert r.status_code == 429 and int(r.headers["retry-after"]) > 0
+
+        # The trusted proxy's clients are told apart by X-Forwarded-For, so they are not locked out.
+        proxy = httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("10.0.0.2", 443)), base_url="http://testserver")
+        async with proxy:
+            r = await proxy.post("/api/auth/login", json={"username": "admin", "password": PASSWORD}, headers={"X-Forwarded-For": "192.0.2.50"})
+            assert r.status_code == 200
+
+
+# --- Engine control ----------------------------------------------------------------------
+
+
+async def test_stop_cancels_orders_and_survives_a_restart(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    async with running(settings) as (app, client):
+        csrf = await sign_in(client)
+        await seed_order(app)
+        r = (await client.post("/api/control/halt", headers=csrf)).json()
+        assert r == {"state": "stopped", "cancelled": 1, "not_cancelled": []}
+        assert (await client.get("/api/overview")).json()["orders"] == []
+    async with running(make_settings(tmp_path)) as (_, client):
+        csrf = await sign_in(client)
+        engine = (await client.get("/api/overview")).json()["engine"]
+        assert engine["state"] == "stopped" and engine["reason"] == "You stopped trading"
+        assert (await client.post("/api/control/resume", headers=csrf)).json()["state"] == "running"  # paper: no password
+
+
+async def test_live_stop_goes_through_the_trader_and_resume_needs_the_password(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path, trading_mode="live"), trader=True) as (app, client):
+        csrf = await sign_in(client)
+        await seed_order(app)
+        r = (await client.post("/api/control/halt", headers=csrf)).json()
+        assert r["cancelled"] == 1 and app.state.rt.trader.cancelled == ["o1"]
+        assert app.state.rt.trader.states[-1]["state"] == "stopped"
+        assert (await client.post("/api/control/resume", headers=csrf, json={"password": "nope"})).status_code == 403
+        assert (await client.post("/api/control/resume", headers=csrf, json={"password": PASSWORD})).json()["state"] == "running"
+        assert (await client.post("/api/control/scan", headers=csrf)).json() == {"ok": True}
+
+
+async def test_live_stop_without_an_engine_reports_what_is_still_open(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path, trading_mode="live")) as (app, client):
+        csrf = await sign_in(client)
+        await seed_order(app)
+        r = (await client.post("/api/control/halt", headers=csrf)).json()
+        assert r["state"] == "stopped" and r["cancelled"] == 0 and r["not_cancelled"][0]["id"] == "o1"
+        assert (await client.post("/api/control/scan", headers=csrf)).status_code == 503
+
+
+# --- Withdrawals -------------------------------------------------------------------------
+
+
+async def test_three_simultaneous_confirms_send_once(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path, trading_mode="live"), trader=True) as (app, client):
+        csrf = await sign_in(client)
+        w = (await client.post("/api/withdrawals", headers=csrf, json={"to": FRIEND, "amount": "12.5"})).json()
+        assert w["status"] == "pending" and w["token"] == "USDC.e" and w["to"] == FRIEND
+        results = await asyncio.gather(*(
+            client.post(f"/api/withdrawals/{w['id']}/confirm", headers=csrf, json={"password": PASSWORD}) for _ in range(3)
+        ))
+        assert sorted(r.status_code for r in results) == [200, 409, 409]
+        assert app.state.rt.trader.sent == 1
+        done = next(r.json() for r in results if r.status_code == 200)
+        assert done["status"] == "sent" and done["tx"] == "0x" + "ab" * 32
+        account = (await client.get("/api/overview")).json()["account"]
+        assert account["withdrawn"] == pytest.approx(12.5)
+
+
+async def test_paper_confirm_moves_simulated_money_once(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (_, client):
+        csrf = await sign_in(client)
+        w = (await client.post("/api/withdrawals", headers=csrf, json={"to": FRIEND.lower(), "amount": "100"})).json()
+        assert any("without a checksum" in c["text"] for c in w["checks"])
+        results = await asyncio.gather(*(client.post(f"/api/withdrawals/{w['id']}/confirm", headers=csrf) for _ in range(3)))
+        assert sorted(r.status_code for r in results) == [200, 409, 409]
+        account = (await client.get("/api/overview")).json()["account"]
+        assert account["cash"] == pytest.approx(900.0) and account["invested"] == pytest.approx(900.0)
+
+
+@pytest.mark.parametrize(("to", "amount", "words"), [
+    ("0x1234", "1", "not a Polygon address"),
+    (WRONG_CASE, "1", "characters in that address are wrong"),
+    ("0x" + "0" * 40, "1", "zero address"),
+    (FUNDER, "1", "own address"),
+    (USDC_E, "1", "contract"),
+    (FRIEND, "5000", "more than"),
+    (FRIEND, "-1", ""),
+])
+async def test_withdrawal_drafts_refuse_bad_destinations(tmp_path: Path, to: str, amount: str, words: str) -> None:
+    async with running(make_settings(tmp_path)) as (_, client):
+        csrf = await sign_in(client)
+        r = await client.post("/api/withdrawals", headers=csrf, json={"to": to, "amount": amount})
+        assert r.status_code == 422, r.text
+        assert words in json.dumps(r.json())
+
+
+async def test_expired_and_cross_mode_withdrawals_are_refused(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path, trading_mode="live"), trader=True) as (app, client):
+        csrf = await sign_in(client)
+        late = (await client.post("/api/withdrawals", headers=csrf, json={"to": FRIEND, "amount": "1"})).json()
+        await app.state.rt.execute("UPDATE withdrawals SET expires_at = '2000-01-01T00:00:00+00:00' WHERE id = ?", late["id"])
+        r = await client.post(f"/api/withdrawals/{late['id']}/confirm", headers=csrf, json={"password": PASSWORD})
+        assert r.status_code == 410
+        assert (await app.state.rt.db.get_withdrawal(late["id"]))["status"] == "expired"
+
+        live = (await client.post("/api/withdrawals", headers=csrf, json={"to": FRIEND, "amount": "1"})).json()
+        assert (await client.post("/api/mode", headers=csrf, json={"mode": "paper", "password": PASSWORD})).json()["mode"] == "paper"
+        r = await client.post(f"/api/withdrawals/{live['id']}/confirm", headers=csrf)
+        assert r.status_code == 409 and "live mode" in r.json()["detail"]
+        assert app.state.rt.trader.sent == 0
+        assert (await app.state.rt.db.get_withdrawal(live["id"]))["status"] == "expired"
+
+
+async def test_qr_code_has_a_white_background(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (_, client):
+        await sign_in(client)
+        r = await client.get("/api/wallet/qr.svg")
+        assert r.status_code == 200 and r.headers["content-type"].startswith("image/svg+xml")
+        assert "#fff" in r.text
+
+
+# --- Inbox, settings, mode ---------------------------------------------------------------
+
+
+async def test_profit_request_can_be_compounded_once(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (app, client):
+        csrf = await sign_in(client)
+        rt = app.state.rt
+        for aid, mode in (("a1", "paper"), ("a2", "live")):
+            await rt.db.create_action_request({"id": aid, "mode": mode, "kind": "PROFIT_AVAILABLE", "title": "Profit ready", "amount_usd": 60.0})
+        inbox = (await client.get("/api/overview")).json()["inbox"]
+        assert [i["id"] for i in inbox] == ["a1"]
+        assert (await client.post("/api/actions/a1/resolve", headers=csrf, json={"action": "compound"})).json()["status"] == "compounded"
+        assert (await client.post("/api/actions/a1/resolve", headers=csrf, json={"action": "dismiss"})).status_code == 409
+        assert (await client.post("/api/actions/a2/resolve", headers=csrf, json={"action": "dismiss"})).status_code == 409
+        baseline = (await rt.rows("SELECT profit_baseline_usd AS b FROM accounts WHERE mode = 'paper'"))[0]["b"]
+        assert baseline >= 60.0
+
+
+async def test_settings_are_masked_diffed_and_kept(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path, llm_primary_api_key="sk-test-0123456789abcdef")) as (_, client):
+        csrf = await sign_in(client)
+        s = (await client.get("/api/settings")).json()
+        assert "sk-test-0123456789abcdef" not in json.dumps(s) and s["mutable"]["max_trade_usd"] == 25.0
+        r = (await client.put("/api/settings", headers=csrf, json={"changes": {"max_trade_usd": 30}})).json()
+        assert r["changed"] == [{"key": "max_trade_usd", "old": 25.0, "new": 30.0}]
+        assert (await client.put("/api/settings", headers=csrf, json={"changes": {"polygon_rpc_url": "https://evil.test"}})).status_code == 422
+        assert (await client.put("/api/settings", headers=csrf, json={"changes": {"max_trade_usd": -1}})).status_code == 422
+    async with running(make_settings(tmp_path)) as (_, client):
+        await sign_in(client)
+        assert (await client.get("/api/settings")).json()["mutable"]["max_trade_usd"] == 30.0
+
+
+async def test_loosening_a_live_limit_needs_the_password(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path, trading_mode="live"), trader=True) as (_, client):
+        csrf = await sign_in(client)
+        assert (await client.put("/api/settings", headers=csrf, json={"changes": {"max_trade_usd": 50}})).status_code == 403
+        assert (await client.put("/api/settings", headers=csrf, json={"changes": {"max_trade_usd": 10}})).status_code == 200
+        r = await client.put("/api/settings", headers=csrf, json={"changes": {"max_trade_usd": 50}, "password": PASSWORD})
+        assert r.json()["changed"][0]["new"] == 50.0
+
+
+async def test_going_live_needs_password_checklist_and_closes_paper_requests(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (_, client):
+        csrf = await sign_in(client)
+        assert (await client.post("/api/mode", headers=csrf, json={"mode": "live", "password": PASSWORD})).status_code == 409  # no engine
+    async with running(make_settings(tmp_path), trader=True) as (app, client):
+        csrf = await sign_in(client)
+        await app.state.rt.db.create_action_request({"id": "a1", "mode": "paper", "kind": "ADD_GAS", "title": "Add POL"})
+        assert (await client.post("/api/mode", headers=csrf, json={"mode": "live", "password": "nope"})).status_code == 403
+        app.state.rt.trader.ready = False
+        assert (await client.post("/api/mode", headers=csrf, json={"mode": "live", "password": PASSWORD})).status_code == 409
+        app.state.rt.trader.ready = True
+        r = (await client.post("/api/mode", headers=csrf, json={"mode": "live", "password": PASSWORD})).json()
+        assert r == {"mode": "live", "closed_requests": 1}
+        overview = (await client.get("/api/overview")).json()
+        assert overview["engine"]["mode"] == "live" and overview["inbox"] == []
+    # TRADING_MODE=paper in .env wins over the saved switch: a restart never goes live by itself.
+    async with running(make_settings(tmp_path)) as (_, client):
+        await sign_in(client)
+        assert (await client.get("/api/overview")).json()["engine"]["mode"] == "paper"
+
+
+# --- Positions, orders, decisions, equity, log -------------------------------------------
+
+
+async def test_close_blocks_reentry_and_merge_and_cancel(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path), trader=True) as (app, client):
+        csrf = await sign_in(client)
+        rt = app.state.rt
+        await seed_position(app)
+        quote = (await client.get("/api/positions/p1/close-quote")).json()
+        assert quote["min_price"] == 0.58
+        r = await client.post("/api/positions/p1/close", headers=csrf, json={"min_price": quote["min_price"], "block_reentry": True})
+        assert r.json()["proceeds"] == 6.0 and await rt.db.is_market_blocked("m1", "paper")
+        assert (await client.post("/api/positions/nope/close", headers=csrf, json={"min_price": 0.5})).status_code == 404
+
+        await seed_position(app, "p2", pair_id="pair1", strategy="arb")
+        await seed_position(app, "p3", pair_id="pair1", strategy="arb", outcome="NO", token_id="t2")
+        rows = (await client.get("/api/overview")).json()["positions"]
+        assert [p["kind"] for p in rows if p["id"] == "pair1"] == ["pair"]
+        assert (await client.post("/api/positions/p2/merge", headers=csrf)).json()["pairs"] == 10
+
+        await seed_order(app, "o9")
+        assert (await client.delete("/api/orders/o9", headers=csrf)).json() == {"ok": True, "id": "o9"}
+        assert rt.trader.cancelled == ["o9"]
+
+
+async def test_decisions_use_the_side_bought_and_equity_separates_flows(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (app, client):
+        await sign_in(client)
+        db = app.state.rt.db
+        trace = {"side": "NO", "book": {"bid": 0.70, "ask": 0.715}, "prob": {"raw": 0.80, "used": 0.78}, "costs": {"fee": 0.01, "slippage": 0.004},
+                 "kelly": {"full": 0.2, "fraction": 0.25, "bankroll": 1000, "uncapped": 50, "stake": 25, "capped_by": "MAX_TRADE_USD"},
+                 "checks": [{"id": "spread", "value": 0.015, "limit": 0.06, "ok": True}], "min_edge": 0.04}
+        did = await db.insert_ai_decision({
+            "mode": "paper", "market_id": "m1", "question": "Will it rain?", "market_price_yes": 0.29, "raw_ai_prob_yes": 0.2,
+            "calibrated_ai_prob_yes": 0.22, "net_edge": 0.051, "kelly_stake_usd": 25, "recommended_action": "BUY_NO",
+            "trace": trace, "rationale": {"why_bullets": [{"text": "Dry front", "sources": [1, 7]}]},
+            "sources": [{"id": 1, "title": "Forecast", "url": "https://weather.test/a", "source": "Met"}],
+        })
+        await db.insert_ai_decision({"mode": "paper", "market_id": "m2", "question": "Skip me", "market_price_yes": 0.5, "skip_code": "wide_spread"})
+        listed = (await client.get("/api/decisions")).json()
+        assert [d["q"] for d in listed] == ["Skip me", "Will it rain?"]
+        assert listed[0]["why"] == "Spread too wide." and listed[0]["traded"] is False
+        assert [d["id"] for d in (await client.get("/api/decisions?outcome=traded")).json()] == [did]
+        d = (await client.get(f"/api/decisions/{did}")).json()
+        assert (d["side"], d["action"], d["ask"], d["ai"], d["raw"]) == ("NO", "Bought NO", 0.715, 0.78, 0.80)
+        assert d["kelly"]["capped_by"] == "MAX_TRADE_USD" and d["sources"][0]["id"] == 1
+        assert (await client.get("/api/decisions/99999")).status_code == 404
+
+        for i, (equity, flows) in enumerate(((1000, 0), (1010, 0), (1060, 50))):
+            await db.record_equity_snapshot("paper", cash_usd=equity, positions_usd=0, total_equity_usd=equity, net_flows_usd=flows,
+                                            created_at=f"2026-12-15T0{i}:00:00+00:00")
+        eq = (await client.get("/api/equity?range=all")).json()
+        assert [p["invested"] for p in eq["points"]] == [1000, 1000, 1050] and len(eq["points"]) <= 300
+        assert (await client.get("/api/equity?range=1y")).status_code == 422
+
+        log = (await client.get("/api/log?limit=5")).json()
+        assert log and log[0]["message"] == "Signed in" and log[0]["actor"] == "admin"
+
+
+async def test_connection_test_is_named_not_a_url(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (_, client):
+        csrf = await sign_in(client)
+        r = (await client.post("/api/health/test", headers=csrf, json={"name": "database"})).json()
+        assert r["state"] == "ok" and "wal" in r["detail"]
+        assert (await client.post("/api/health/test", headers=csrf, json={"name": "https://evil.test"})).status_code == 404
+
+
+# --- CLI ---------------------------------------------------------------------------------
+
+
+def run_cli(*args: str, cwd: Path, env: dict[str, str] | None = None, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+    base = {k: v for k, v in os.environ.items() if k.lower() not in Settings.model_fields}
+    return subprocess.run([sys.executable, "-m", "polybot.cli", *args], cwd=cwd, env=base | (env or {}),
+                          input=stdin, capture_output=True, text=True, timeout=120)
+
+
+def test_doctor_exits_zero_in_paper_mode_offline(tmp_path: Path) -> None:
+    run = run_cli("doctor", "--offline", cwd=tmp_path, env={"DATA_DIR": str(tmp_path / "data")})
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "Web console files" in run.stdout and "[ off] Live trading keys" in run.stdout
+    assert not (tmp_path / "data").exists()  # doctor changes nothing
+
+
+def test_doctor_network_failures_are_warnings_in_paper_and_fatal_in_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    async def down(name: str, settings: Settings, db: Any = None, **_: Any) -> dict[str, Any]:
+        return {"id": name, "name": name, "state": "fail", "detail": "ConnectError", "ms": 1, "at": time.time(), "testable": True}
+
+    monkeypatch.setattr("polybot.web.api.probe", down)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("DASHBOARD_PASSWORD_HASH", hash_password(PASSWORD))
+    assert cli.main(["doctor"]) == 0
+    monkeypatch.setenv("TRADING_MODE", "live")
+    capsys.readouterr()
+    assert cli.main(["doctor", "--json"]) == 1
+    status = {c["name"]: c["status"] for c in json.loads(capsys.readouterr().out)["components"]}
+    assert status["polygon_rpc"] == "fail" and status["Live trading keys"] == "fail"
+
+
+def test_doctor_json_names_fatal_problems(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("TRADING_MODE", "live")
+    monkeypatch.setenv("DASHBOARD_PASSWORD_HASH", "not-a-hash")
+    assert cli.main(["doctor", "--offline", "--json"]) == 1
+    report = json.loads(capsys.readouterr().out)
+    status = {c["name"]: c["status"] for c in report["components"]}
+    assert report["ok"] is False and status["Dashboard password"] == "fail" and status["Live trading keys"] == "fail"
+
+
+def test_access_log_lines_survive_redaction(capsys: pytest.CaptureFixture[str]) -> None:
+    import logging.config
+
+    from polybot.config import install_log_redaction
+    from polybot.main import log_config
+
+    logging.config.dictConfig(log_config())
+    install_log_redaction(Settings(_env_file=None, dashboard_password="hunter2-secret"), ["uvicorn.access"])
+    logging.getLogger("uvicorn.access").info('%s - "%s %s HTTP/%s" %d', "192.0.2.1:5000", "GET", "/api/log?x=hunter2-secret", "1.1", 200)
+    out, err = capsys.readouterr()
+    assert '"GET /api/log' in out and "hunter2-secret" not in out
+    assert "Logging error" not in err
+
+
+def test_hash_password_from_stdin(tmp_path: Path) -> None:
+    run = run_cli("hash-password", "--password-stdin", cwd=tmp_path, stdin=f"{PASSWORD}\n")
+    verifier = run.stdout.strip()
+    assert run.returncode == 0 and verifier.startswith("pbkdf2_sha256$600000$")
+    assert verify_password(PASSWORD, verifier) and PASSWORD not in run.stdout + run.stderr
+    assert run_cli("hash-password", "--password-stdin", cwd=tmp_path, stdin="short\n").returncode == 1
+
+
+def test_init_wallet_writes_private_files_and_never_overwrites(tmp_path: Path) -> None:
+    keystore = tmp_path / "keys" / "wallet.json"
+    run = run_cli("init-wallet", "--keystore", str(keystore), cwd=tmp_path, env={"DATA_DIR": str(tmp_path / "data")})
+    assert run.returncode == 0, run.stderr
+    password = keystore.with_name("wallet.password")
+    assert stat.S_IMODE(keystore.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(keystore.stat().st_mode) == 0o600 and stat.S_IMODE(password.stat().st_mode) == 0o600
+    address = json.loads(keystore.read_text())["address"]
+    assert to_checksum_address("0x" + address.removeprefix("0x")) in run.stdout and "Private key" not in run.stdout
+    again = run_cli("init-wallet", "--keystore", str(keystore), cwd=tmp_path, env={"DATA_DIR": str(tmp_path / "data")})
+    assert again.returncode == 1 and json.loads(keystore.read_text())["address"] == address
+
+
+# --- Deployment --------------------------------------------------------------------------
+
+
+def test_setup_sh_parses() -> None:
+    assert subprocess.run(["bash", "-n", str(ROOT / "setup.sh")], capture_output=True).returncode == 0
+    assert os.access(ROOT / "setup.sh", os.X_OK)
+
+
+def test_render_deploy_matches_setup_sh(tmp_path: Path) -> None:
+    env = tmp_path / "bot.env"
+    env.write_text((ROOT / ".env.example").read_text() + "\nCADDY_DOMAIN=bot.example.net\nHOST_PORT=9123\nCADDY_MODE=container\n")
+    py = run_cli("render-deploy", "--env-file", str(env), "--templates", str(ROOT / "deploy"), "--out", str(tmp_path / "py"), cwd=tmp_path)
+    assert py.returncode == 0, py.stderr
+    sh = subprocess.run([str(ROOT / "setup.sh"), "--render-only"], env=os.environ | {"ENV_FILE": str(env), "RENDER_DIR": str(tmp_path / "sh")},
+                        capture_output=True, text=True, timeout=60)
+    assert sh.returncode == 0, sh.stderr
+    for name in ("Caddyfile", "polymarket-bot.container", "polymarket-bot.service"):
+        text = (tmp_path / "py" / name).read_text()
+        assert text == (tmp_path / "sh" / name).read_text(), name
+        assert not re.search(r"__[A-Z]", text), name
+        assert stat.S_IMODE((tmp_path / "py" / name).stat().st_mode) == 0o644
+    caddy = (tmp_path / "py" / "Caddyfile").read_text()
+    assert caddy.startswith("#") and "bot.example.net {" in caddy and "reverse_proxy 10.89.77.10:8080" in caddy
+    unit = (tmp_path / "py" / "polymarket-bot.container").read_text()
+    assert "PublishPort=127.0.0.1:9123:8080" in unit and f"Volume={tmp_path}/data:/app/data:Z" in unit
+    assert (tmp_path / "py" / ".gitignore").read_text() == "*\n"
+
+
+@pytest.mark.parametrize(("line", "why"), [("CADDY_DOMAIN=evil.test {\n", "CADDY_DOMAIN"), ("HOST_PORT=80; rm\n", "HOST_PORT")])
+def test_render_refuses_values_that_would_inject(tmp_path: Path, line: str, why: str) -> None:
+    env = tmp_path / ".env"
+    env.write_text(line)
+    py = run_cli("render-deploy", "--env-file", str(env), "--templates", str(ROOT / "deploy"), "--out", str(tmp_path / "py"), cwd=tmp_path)
+    sh = subprocess.run([str(ROOT / "setup.sh"), "--render-only"], env=os.environ | {"ENV_FILE": str(env), "RENDER_DIR": str(tmp_path / "sh")},
+                        capture_output=True, text=True, timeout=60)
+    assert py.returncode == 1 and why in py.stderr
+    assert sh.returncode == 1 and why in sh.stderr
+
+
+def test_deploy_files_keep_the_invariants() -> None:
+    compose = (ROOT / "compose.yaml").read_text()
+    assert '"127.0.0.1:${HOST_PORT:-8090}:8080"' in compose and compose.count("8080") == 1
+    assert "./data:/app/data:Z" in compose
+    quadlet = (ROOT / "deploy" / "polymarket-bot.container.template").read_text()
+    for line in ("DefaultDependencies=false", "UserNS=keep-id", "Restart=always", "TimeoutStopSec=30", "StopTimeout=20",
+                 "PublishPort=127.0.0.1:__HOST_PORT__:8080", "/app/data:Z"):
+        assert line in quadlet, line
+    service = (ROOT / "deploy" / "polymarket-bot.service.template").read_text()
+    assert "DefaultDependencies=false" in service and "Restart=always" in service and "127.0.0.1:__HOST_PORT__:8080" in service
+    caddy = (ROOT / "deploy" / "Caddyfile.template").read_text()
+    assert caddy.count("lb_try_duration 15s") == 2 and "flush_interval -1" in caddy and "not path /api/events" in caddy
+    containerfile = (ROOT / "Containerfile").read_text()
+    for line in ("python:3.12-slim", "uv sync --frozen --no-dev", "USER 1000", 'VOLUME ["/app/data"]', "EXPOSE 8080",
+                 "STOPSIGNAL SIGTERM", "http://127.0.0.1:8080/healthz", 'CMD ["polybot", "run"]'):
+        assert line in containerfile, line
+    assert "TRADING_MODE" not in containerfile.replace("TRADING_MODE is deliberately not set", "")
+    caddy_compose = (ROOT / "compose.caddy.yaml").read_text()
+    assert "internal: true" in caddy_compose and "FORWARDED_ALLOW_IPS: 10.89.77.2" in caddy_compose

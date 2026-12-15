@@ -1,0 +1,23 @@
+# polybot with Podman or Docker compose. Paper mode unless .env says otherwise.
+#   podman compose up -d        (or: docker compose up -d)
+# The console listens on this machine only. For HTTPS add compose.caddy.yaml, or put the
+# Caddy already on this host in front (deploy/rendered/Caddyfile), or use an SSH tunnel.
+# data/ must be writable by uid 1000 in the container: with rootless Podman run
+# `podman unshare chown -R 1000:1000 data` once (./setup.sh does it). The Quadlet unit
+# from ./setup.sh maps your own user instead and needs none of this.
+services:
+  polymarket-bot:
+    image: localhost/polymarket-bot:latest
+    build:
+      context: .
+      dockerfile: Containerfile
+    container_name: polymarket-bot
+    restart: always
+    # compose reads .env itself; write the password hash in single quotes so its $ stay literal
+    env_file: .env
+    ports:
+      - "127.0.0.1:${HOST_PORT:-8090}:8080"
+    volumes:
+      - ./data:/app/data:Z
+    stop_signal: SIGTERM
+    stop_grace_period: 20s

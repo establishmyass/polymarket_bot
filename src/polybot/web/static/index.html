@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="referrer" content="no-referrer">
+<meta name="build" content="{{BUILD}}">
+<title>Polybot</title>
+<link rel="icon" type="image/svg+xml" href="/static/{{BUILD}}/icon.svg">
+<link rel="stylesheet" href="/static/{{BUILD}}/css/tokens.css">
+<link rel="stylesheet" href="/static/{{BUILD}}/css/app.css">
+<link rel="preload" as="font" type="font/woff2" crossorigin href="/static/{{BUILD}}/fonts/B612-Regular.woff2">
+<script type="module" src="/static/{{BUILD}}/js/app.js"></script>
+</head>
+<body>
+<form id="login" hidden>
+  <h1>Polybot</h1>
+  <label for="username">Username</label>
+  <input id="username" name="username" autocomplete="username" autocapitalize="off" spellcheck="false">
+  <label for="password">Password</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <p id="login-error" class="error" role="alert"></p>
+  <button class="primary">Sign in</button>
+</form>
+<div id="app" hidden>
+  <header id="top">
+    <p id="band" class="band"></p>
+    <div id="bar">
+      <p id="engine"></p>
+      <p id="loops" role="status"></p>
+      <div id="more"></div>
+      <nav aria-label="Sections"><a href="#/desk">Desk</a><a href="#/decisions">Decisions</a><a href="#/wallet">Wallet</a><a href="#/system">System</a></nav>
+      <div id="controls"></div>
+    </div>
+    <p id="stale" role="status" hidden></p>
+    <p id="partial" role="status" hidden></p>
+    <p id="notice" role="alert" hidden></p>
+    <p id="update" role="status" hidden>A new version is running. <a href="/">Reload</a></p>
+  </header>
+  <main>
+    <section id="inbox" aria-live="polite" hidden></section>
+    <div id="desk" class="view"></div>
+    <div id="decisions" class="view" hidden></div>
+    <div id="wallet" class="view" hidden></div>
+    <div id="system" class="view" hidden></div>
+  </main>
+</div>
+<dialog id="withdraw" aria-label="Send money"></dialog>
+<dialog id="inspector" aria-label="Decision"></dialog>
+<dialog id="sheet" aria-label="Confirm"></dialog>
+</body>
+</html>

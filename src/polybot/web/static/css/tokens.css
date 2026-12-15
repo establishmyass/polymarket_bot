@@ -1,0 +1,35 @@
+@font-face { font-family: "B612"; src: url("../fonts/B612-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+@font-face { font-family: "B612"; src: url("../fonts/B612-Bold.woff2") format("woff2"); font-weight: 700; font-display: swap; }
+@font-face { font-family: "B612 Mono"; src: url("../fonts/B612Mono-Regular.woff2") format("woff2"); font-weight: 400; font-display: swap; }
+
+:root {
+  color-scheme: dark light;
+  /* neutrals: instrument-panel blue-grey */
+  --bg: light-dark(#ecf1f3, #081115);
+  --surface: light-dark(#f9fbfd, #0f1a20);
+  --raised: light-dark(#ffffff, #18272e);
+  --line: light-dark(#d4dadd, #28363e);
+  --edge: light-dark(#75838a, #667881);
+  --ink: light-dark(#101b21, #ecf1f3);
+  --ink-2: light-dark(#414e55, #b0bdc2);
+  --ink-3: light-dark(#5b6870, #8e9da4);
+  /* meaning: each hue has exactly one job */
+  --ai: light-dark(#1568ce, #539af2);
+  --gain: light-dark(#007a61, #34b29f);
+  --loss: light-dark(#c43112, #f56346);
+  --warn: light-dark(#f2bb3b, #efbc4b);
+  --on-warn: #101b21;
+  --alarm: light-dark(#c71919, #ce2320);
+  --on-alarm: #ffffff;
+  --gain-wash: color-mix(in oklab, var(--gain) 30%, transparent);
+  --loss-wash: color-mix(in oklab, var(--loss) 30%, transparent);
+  --ai-wash: color-mix(in oklab, var(--ai) 45%, transparent);
+  /* type and space */
+  --sans: "B612", system-ui, sans-serif;
+  --mono: "B612 Mono", ui-monospace, monospace;
+  --t-s: .8125rem; --t-m: .9375rem; --t-l: 1.125rem; --t-xl: 1.5rem; --t-hero: 2.75rem;
+  --tap: 2.75rem;
+  --r: 3px;
+}
+:root[data-theme="dark"] { color-scheme: dark; }
+:root[data-theme="light"] { color-scheme: light; }

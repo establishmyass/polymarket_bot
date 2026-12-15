@@ -1,0 +1,32 @@
+# Rendered from deploy/polymarket-bot.service.template by ./setup.sh or `polybot render-deploy`.
+# For Podman < 4.4, which has no Quadlet. Rootless: ~/.config/systemd/user/  Root: /etc/systemd/system/
+[Unit]
+Description=Polymarket bot and web console
+Wants=network-online.target
+After=network-online.target
+DefaultDependencies=false
+Conflicts=shutdown.target
+Before=shutdown.target
+RequiresMountsFor=%t/containers
+
+[Service]
+Environment=PODMAN_SYSTEMD_UNIT=%n
+Type=notify
+NotifyAccess=all
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+TimeoutStopSec=30
+ExecStart=__PODMAN__ run --cidfile=%t/%n.ctr-id --cgroups=no-conmon --rm --sdnotify=conmon --replace -d \
+	--name polymarket-bot \
+	--publish 127.0.0.1:__HOST_PORT__:8080 \
+	--volume __DATA_DIR__:/app/data:Z \
+	--volume __ENV_FILE__:/app/.env:ro,Z \
+	--userns keep-id:uid=1000,gid=1000 \
+	--stop-timeout 20 \
+	__IMAGE__
+ExecStop=__PODMAN__ stop --ignore -t 20 --cidfile=%t/%n.ctr-id
+ExecStopPost=__PODMAN__ rm -f --ignore --cidfile=%t/%n.ctr-id
+
+[Install]
+WantedBy=__WANTED_BY__
