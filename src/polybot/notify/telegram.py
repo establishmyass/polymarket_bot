@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -18,6 +20,8 @@ from polybot.notify.inbox import (
     WithdrawalValidationError,
     format_grouped_address,
 )
+from polybot.polymarket.book import decimal
+from polybot.polymarket.wallet_chain import raw_units
 from polybot.strategy.engine import BotEngine
 
 logger = logging.getLogger(__name__)
@@ -31,6 +35,15 @@ def build_dashboard_link(settings: Settings, fragment: str) -> str:
     else:
         base = settings.public_origin.strip().rstrip("/") or "http://127.0.0.1:8090"
     return f"{base}/#/{clean_frag}"
+
+
+def _recent_original(message: dict[str, Any]) -> bool:
+    sent = message.get("date")
+    return (
+        isinstance(sent, int)
+        and -30 <= time.time() - sent <= 600
+        and not any(k in message for k in ("edit_date", "forward_origin", "forward_date", "forward_from"))
+    )
 
 
 class TelegramBotClient:
@@ -215,6 +228,9 @@ class TelegramBotClient:
 
         actor = f"telegram:{user_id}"
 
+        if cmd in ("/withdraw", "/resume", "/pause") and not _recent_original(message):
+            return {"handled": False, "reason": "stale_or_forwarded_message"}
+
         if cmd == "/status":
             account = await self.db.get_account(self.engine.mode)
             open_positions = await self.db.list_positions(self.engine.mode, status="open")
@@ -289,7 +305,8 @@ class TelegramBotClient:
             return {"handled": False, "reason": "missing_amount", "reply": reply}
 
         try:
-            amount_usd = float(args[0])
+            amount_usd = decimal(args[0])
+            raw_units(amount_usd)
         except ValueError:
             reply = "Invalid withdrawal amount."
             await self.send_message(reply, chat_id=chat_id)
@@ -303,6 +320,8 @@ class TelegramBotClient:
 
         account = await self.db.get_account(self.engine.mode)
         available = float(account["cash_usd"])
+        if self.engine.mode == "live" and self.engine.latest_balances:
+            available += self.engine.latest_balances.usdce
         try:
             record = await self.inbox.draft_withdrawal(
                 mode=self.engine.mode,
@@ -319,9 +338,10 @@ class TelegramBotClient:
             return {"handled": False, "reason": "validation_rejected", "error": str(exc), "reply": reply}
 
         grouped = format_grouped_address(record.destination_address)
+        exact = format(amount_usd, ".6f").rstrip("0").rstrip(".")
         reply = (
             f"[{self.engine.mode.value.upper()}] Review withdrawal {record.id}\n"
-            f"Amount: {record.amount_usd:.2f} {record.token_symbol}\n"
+            f"Amount: {exact} {record.token_symbol}\n"
             f"Destination (full):\n{grouped}\n"
             f"Expires in 10 minutes. Confirm below:"
         )
@@ -329,7 +349,7 @@ class TelegramBotClient:
             "inline_keyboard": [
                 [
                     {
-                        "text": f"Confirm {record.amount_usd:.2f} {record.token_symbol}",
+                        "text": f"Confirm {exact} {record.token_symbol}",
                         "callback_data": f"wd_confirm:{record.id}",
                     },
                     {
@@ -363,6 +383,8 @@ class TelegramBotClient:
             return {"handled": False, "reason": auth_reason}
 
         actor = f"telegram:{user_id}"
+        if not _recent_original(message):
+            return {"handled": False, "reason": "stale_or_forwarded_message"}
         if data.startswith("wd_confirm:"):
             wd_id = data.split(":", 1)[1].strip()
             try:
@@ -396,7 +418,7 @@ class TelegramBotClient:
         if not self.is_configured:
             return 0
         url = self._method_url("getUpdates")
-        params: dict[str, Any] = {"timeout": timeout, "allowed_updates": ["message", "callback_query"]}
+        params: dict[str, Any] = {"timeout": timeout, "allowed_updates": json.dumps(["message", "callback_query"])}
         if self._offset is not None:
             params["offset"] = self._offset
         resp = await self._client.get(url, params=params)

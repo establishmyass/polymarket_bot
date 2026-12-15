@@ -23,8 +23,8 @@ export function openWithdraw({ amount = null, action_id = null } = {}) {
     try { review(await prepareWithdrawal({ to: to.value.trim(), amount: sum.value.trim(), action_id })); } catch (err) { error.textContent = err.message; next.disabled = false; }
   } }, h("p.band", {}, ...modeBand(live)), h("h2", {}, live ? "Send money to a wallet" : "Practise sending to a wallet"),
     h("label", { for: "to" }, "Polygon address"), to,
-    h("label", { for: "amount" }, "Amount in USDC.e"), sum,
-    h("p.dim", {}, "Arrives as USDC.e on Polygon. If this is an exchange address, check that it accepts USDC.e on Polygon."),
+    h("label", { for: "amount" }, live ? "Amount in USDC.e" : "Simulated amount in pUSD"), sum,
+    live && h("p.dim", {}, "Arrives as USDC.e on Polygon. If this is an exchange address, check that it accepts USDC.e on Polygon."),
     error, h("div.actions", {}, next, cancel())));
 }
 
@@ -70,7 +70,7 @@ function done(w) {
   const paper = w.mode === "paper";
   show(h("p.band", {}, ...modeBand(!paper)),
     h("h2", {}, w.status === "failed" ? "Not sent" : `${w.amount} ${w.token} ${paper ? "sent (simulated)" : w.status}`),
-    h("p", {}, paper ? "Paper mode: the simulated balance went down; no real money moved." : OUTCOME[w.status] ?? w.status),
+    h("p", {}, paper && w.status === "confirmed" ? "The simulated balance went down. No real money moved." : OUTCOME[w.status] ?? w.status),
     w.error && h("p.error", {}, w.error),
     w.tx && h("p.mono.tx", {}, w.tx),
     h("div.actions", {}, h("button.primary", { type: "button", onclick: () => dialog.close() }, "Done")));

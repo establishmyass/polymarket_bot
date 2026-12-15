@@ -580,6 +580,15 @@ class LivePolymarketAdapter(PolymarketAdapter):
             finally:
                 self._dirty.set()
 
+    async def send_claimed_withdrawal(self, withdrawal_id: str) -> None:
+        async with self._lock:
+            self._verify_holder()
+            self.risk_enabled = False
+            try:
+                await self.wallet.send_claimed_withdrawal(withdrawal_id)
+            finally:
+                self._dirty.set()
+
     async def merge_positions(
         self, market: MarketCandidate, shares: Number | None = None, *, pair_id: str | None = None
     ) -> Decimal:

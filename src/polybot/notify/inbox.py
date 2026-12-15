@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Iterable
@@ -21,6 +22,16 @@ from polybot.models import (
     WithdrawalRecord,
     WithdrawalStatus,
 )
+from polybot.polymarket.wallet_chain import (
+    CONTRACTS,
+    PUSD,
+    TOKENS,
+    USDCE,
+    claim_withdrawal,
+    raw_units,
+    request_withdrawal,
+    settle_paper_withdrawal,
+)
 from polybot.strategy.engine import SliceNotifierProtocol, WithdrawalExecutionResult
 
 _ETH_ADDR_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
@@ -31,20 +42,14 @@ KNOWN_BLOCKED_CONTRACTS: frozenset[str] = frozenset(
     addr.lower()
     for addr in (
         ZERO_ADDRESS,
-        "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB",  # pUSD
-        "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",  # USDC.e
-        "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",  # Native USDC
-        "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045",  # CTF
-        "0xE111180000d2663C0091e4f400237545B87B996B",  # CTF Exchange V2
-        "0x93070a847efEf7F70739046A929D47a521F5B8ee",  # CollateralOnramp
-        "0x2957922Eb93258b93368531d39fAcCA3B4dC5854",  # CollateralOfframp
+        *CONTRACTS,
         "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E",  # Legacy CTF Exchange
         "0xC5d563A36AE78145C45a50134d48A1215220f80a",  # Legacy NegRisk Exchange
     )
 )
 
-DEFAULT_USDCE_ADDRESS = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
-DEFAULT_PUSD_ADDRESS = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
+DEFAULT_USDCE_ADDRESS = USDCE
+DEFAULT_PUSD_ADDRESS = PUSD
 
 
 class WithdrawalValidationError(ValueError):
@@ -115,11 +120,6 @@ def validate_withdrawal_destination(
         "checksum_status": checksum_status,
         "checksum_note": checksum_note,
     }
-
-
-def _to_raw_6_decimals(amount_usd: float) -> str:
-    dec = (Decimal(str(amount_usd)) * Decimal("1000000")).quantize(Decimal("1"))
-    return str(int(dec))
 
 
 class InboxService:
@@ -288,12 +288,12 @@ class InboxService:
         self,
         *,
         mode: TradingMode | str,
-        amount_usd: float,
+        amount_usd: Decimal | float,
         destination_address: str,
         actor: str,
         available_balance_usd: float,
-        token_symbol: str = "USDC.e",
-        token_address: str = DEFAULT_USDCE_ADDRESS,
+        token_symbol: str | None = None,
+        token_address: str | None = None,
         action_request_id: str | None = None,
         balances: WalletBalances | None = None,
         bot_address: str = "",
@@ -303,14 +303,23 @@ class InboxService:
         """Validate address/amount/policy and create a pending 10-minute WithdrawalRecord."""
         mode_enum = mode if isinstance(mode, TradingMode) else TradingMode(str(mode))
 
-        if amount_usd <= 0.0:
-            raise WithdrawalValidationError("Withdrawal amount must be positive")
-        if amount_usd > available_balance_usd:
+        if self.settings.trading_mode != mode_enum:
+            raise WithdrawalValidationError("Trading mode changed")
+        token_symbol = token_symbol or ("USDC.e" if mode_enum == TradingMode.LIVE else "pUSD")
+        if token_symbol not in TOKENS or token_address and token_address != TOKENS[token_symbol]:
+            raise WithdrawalValidationError("Unrecognized withdrawal token")
+        try:
+            raw_units(amount_usd)
+        except ValueError as exc:
+            raise WithdrawalValidationError(str(exc)) from exc
+        if Decimal(str(amount_usd)) > Decimal(str(available_balance_usd)):
             raise WithdrawalValidationError(
                 f"Requested ${amount_usd:.2f} exceeds available balance ${available_balance_usd:.2f}"
             )
 
-        effective_bot_addr = bot_address or (balances.wallet_address if balances else "")
+        effective_bot_addr = bot_address or (
+            balances.wallet_address if balances else self.settings.polymarket_funder_address
+        )
         addr_checks = validate_withdrawal_destination(
             destination_address,
             bot_address=effective_bot_addr,
@@ -320,7 +329,9 @@ class InboxService:
 
         if source == "telegram":
             if not self.settings.enable_telegram_withdrawals:
-                raise WithdrawalValidationError("Telegram withdrawals are disabled by configuration")
+                raise WithdrawalValidationError(
+                    "Telegram withdrawals are disabled by configuration"
+                )
             if not known:
                 raise WithdrawalValidationError(
                     "Telegram withdrawals are restricted to known/previously confirmed addresses"
@@ -334,31 +345,28 @@ class InboxService:
         checks = {
             **addr_checks,
             "previously_used": known,
-            "balance_ok": amount_usd <= available_balance_usd,
+            "balance_ok": True,
             "available_balance_usd": round(available_balance_usd, 4),
             "gas_ok": gas_ok,
             "pol_balance": pol_left,
             "arriving_token": token_symbol,
-            "source": source,
+            "channel": source,
         }
-
-        now = datetime.now(UTC)
-        record = WithdrawalRecord(
-            id=f"wd_{uuid.uuid4().hex[:12]}",
-            action_request_id=action_request_id,
-            mode=mode_enum,
-            token_symbol=token_symbol,
-            token_address=token_address,
-            amount_usd=round(float(amount_usd), 4),
-            amount_raw=_to_raw_6_decimals(amount_usd),
-            destination_address=checksummed,
-            checks=checks,
-            status=WithdrawalStatus.PENDING,
-            actor=actor,
-            expires_at=now + timedelta(minutes=max(1, ttl_minutes)),
-            created_at=now,
-        )
-        await self.db.create_withdrawal(record)
+        try:
+            record = await request_withdrawal(
+                self.db,
+                mode_enum,
+                effective_bot_addr if mode_enum == TradingMode.LIVE else "paper",
+                amount_usd,
+                checksummed,
+                actor=actor,
+                token_symbol=token_symbol,
+                action_request_id=action_request_id,
+                checks=checks,
+                ttl_minutes=ttl_minutes,
+            )
+        except ValueError as exc:
+            raise WithdrawalValidationError(str(exc)) from exc
         await self.db.log_event(
             "INFO",
             "withdrawals",
@@ -377,85 +385,80 @@ class InboxService:
         actor: str,
         source: str = "dashboard",
         execute_fn: Callable[[dict[str, Any]], Awaitable[WithdrawalExecutionResult]],
+        reauthenticate: Callable[[], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         """Atomically claim ``pending -> sending`` and execute the outbound payout once."""
         mode_enum = mode if isinstance(mode, TradingMode) else TradingMode(str(mode))
         existing = await self.db.get_withdrawal(withdrawal_id)
-        if existing is None or existing["mode"] != mode_enum.value:
-            raise WithdrawalClaimError(f"Withdrawal {withdrawal_id} not found in {mode_enum.value} mode")
+        if (
+            existing is None
+            or existing["mode"] != mode_enum.value
+            or self.settings.trading_mode != mode_enum
+        ):
+            raise WithdrawalClaimError(
+                f"Withdrawal {withdrawal_id} not found in {mode_enum.value} mode"
+            )
 
         if source == "telegram":
-            if not self.settings.enable_telegram_withdrawals:
-                raise WithdrawalValidationError("Telegram withdrawals are disabled")
+            checks = json.loads(existing["checks_json"])
+            if (
+                not self.settings.enable_telegram_withdrawals
+                or checks.get("channel") != "telegram"
+                or existing["actor"] != actor
+                or actor != f"telegram:{self.settings.telegram_user_id.strip()}"
+            ):
+                raise WithdrawalValidationError("This withdrawal requires dashboard confirmation")
             if not await self.is_known_destination(mode_enum, str(existing["destination_address"])):
                 raise WithdrawalValidationError(
                     "Telegram withdrawal confirmation refused for untrusted destination address"
                 )
 
-        claimed = await self.db.claim_pending_withdrawal(withdrawal_id, mode_enum)
-        if not claimed:
-            raise WithdrawalClaimError(
-                f"Withdrawal {withdrawal_id} could not be claimed (already processed, expired, or wrong mode)"
-            )
+        elif mode_enum == TradingMode.LIVE:
+            if reauthenticate is None:
+                raise WithdrawalValidationError("Dashboard password re-entry required")
+            await reauthenticate()
+        if self.settings.trading_mode != mode_enum:
+            raise WithdrawalClaimError("Trading mode changed")
+        if not await claim_withdrawal(self.db, withdrawal_id, mode_enum):
+            raise WithdrawalClaimError("Withdrawal already processed, expired, or unavailable")
 
         self._emit("wallet", "inbox")
-        now = datetime.now(UTC)
+        claimed = await self.db.get_withdrawal(withdrawal_id)
         try:
-            result = await execute_fn(existing)
-        except Exception as exc:
+            result = await execute_fn(claimed)
+        except Exception:
+            # A timeout can follow a successful broadcast. Only reconciliation may decide.
+            result = WithdrawalExecutionResult(
+                status="sending",
+                error="Outcome unknown. Check the transaction log before retrying.",
+            )
+        if mode_enum == TradingMode.PAPER and result.status == "confirmed":
+            await settle_paper_withdrawal(self.db, withdrawal_id)
+        else:
+            # Only a finalized receipt can book a live outflow or mark it confirmed.
+            status = "sent" if result.status == "confirmed" else result.status
+            if status not in ("sent", "sending", "failed"):
+                status = "sending"
             await self.db.update_withdrawal_state(
                 withdrawal_id,
-                WithdrawalStatus.FAILED,
-                error=str(exc)[:300],
-                completed_at=now,
+                status,
+                mode=mode_enum,
+                expected="sending",
+                nonce=result.nonce,
+                tx_hash=result.tx_hash,
+                error=result.error,
+                completed_at=datetime.now(UTC) if status == "failed" else None,
             )
-            await self.db.log_event(
-                "ERROR",
-                "withdrawals",
-                f"Withdrawal {withdrawal_id} failed: {exc}",
-                actor=actor,
-            )
-            self._emit("wallet", "inbox", "log")
-            raise
 
-        final_status = WithdrawalStatus(result.status)
-        completed_at = now if final_status in (WithdrawalStatus.CONFIRMED, WithdrawalStatus.FAILED) else None
-        await self.db.update_withdrawal_state(
-            withdrawal_id,
-            final_status,
-            nonce=result.nonce,
-            tx_hash=result.tx_hash,
-            error=result.error,
-            completed_at=completed_at,
-        )
-
-        if final_status in (WithdrawalStatus.SENT, WithdrawalStatus.CONFIRMED):
-            account = await self.db.get_account(mode_enum)
-            amt = float(existing["amount_usd"])
-            await self.db.update_account_balances(
-                mode_enum,
-                cash_usd=round(max(0.0, float(account["cash_usd"]) - amt), 4),
-                net_flows_usd=round(float(account["net_flows_usd"]) - amt, 4),
-                total_withdrawn_usd=round(float(account["total_withdrawn_usd"]) + amt, 4),
-            )
-            if existing.get("action_request_id"):
-                await self.db.resolve_action_request(
-                    str(existing["action_request_id"]),
-                    mode_enum,
-                    "withdrawn",
-                    decided_by=actor,
-                )
-
+        updated = await self.db.get_withdrawal(withdrawal_id)
         await self.db.log_event(
-            "INFO" if final_status != WithdrawalStatus.FAILED else "ERROR",
+            "INFO" if updated["status"] in ("sent", "confirmed") else "ERROR",
             "withdrawals",
-            f"Withdrawal {withdrawal_id} {final_status.value} ({existing['amount_usd']:.2f} {existing['token_symbol']})",
+            f"Withdrawal {withdrawal_id} {updated['status']} ({updated['amount_usd']} {updated['token_symbol']})",
             actor=actor,
-            data={"tx_hash": result.tx_hash, "status": final_status.value},
         )
         self._emit("wallet", "account", "inbox", "log")
-        updated = await self.db.get_withdrawal(withdrawal_id)
-        return updated or existing
+        return updated
 
     async def reject_withdrawal(
         self,
@@ -466,16 +469,11 @@ class InboxService:
     ) -> bool:
         """Reject a pending withdrawal without sending funds."""
         mode_enum = mode if isinstance(mode, TradingMode) else TradingMode(str(mode))
-        existing = await self.db.get_withdrawal(withdrawal_id)
-        if (
-            existing is None
-            or existing["mode"] != mode_enum.value
-            or existing["status"] != WithdrawalStatus.PENDING.value
-        ):
-            return False
         ok = await self.db.update_withdrawal_state(
             withdrawal_id,
             WithdrawalStatus.REJECTED,
+            mode=mode_enum,
+            expected="pending",
             completed_at=datetime.now(UTC),
         )
         if ok:

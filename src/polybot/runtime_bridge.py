@@ -12,7 +12,6 @@ from typing import Any
 
 import httpx
 from polymarket import AsyncPublicClient
-from polymarket.calls import erc20_transfer_call
 
 from polybot.config import Settings
 from polybot.db import Database
@@ -28,7 +27,6 @@ from polybot.models import (
     TradingMode,
     WalletBalances,
 )
-from polybot.notify.inbox import InboxService
 from polybot.notify.telegram import TelegramBotClient
 from polybot.notify.webhook import WebhookNotifier
 from polybot.polymarket.book import decimal, fee_usd, quantize_price
@@ -36,13 +34,6 @@ from polybot.polymarket.client import PolymarketAdapter
 from polybot.polymarket.discovery import asset_id
 from polybot.polymarket.live import LivePolymarketAdapter
 from polybot.polymarket.paper import PaperPolymarketAdapter
-from polybot.polymarket.wallet_chain import (
-    PUSD,
-    SCALE,
-    USDCE,
-    raw_units,
-    validate_destination,
-)
 from polybot.research.aggregator import ResearchAggregator
 from polybot.strategy.engine import (
     BotEngine,
@@ -279,66 +270,17 @@ class PolymarketEngineAdapter:
         self,
         withdrawal: dict[str, Any],
     ) -> WithdrawalExecutionResult:
-        if isinstance(self.raw, PaperPolymarketAdapter):
-            return WithdrawalExecutionResult(
-                status="confirmed",
-                tx_hash=f"paper_wd_{str(withdrawal['id'])[:12]}",
-            )
-        assert isinstance(self.raw, LivePolymarketAdapter)
-        wallet = self.raw.wallet
-        if wallet is None:
+        if withdrawal["mode"] != self.mode or withdrawal["status"] != "sending":
+            raise NotSent("Withdrawal mode or status changed.")
+        if self.mode == TradingMode.PAPER:
+            return WithdrawalExecutionResult(status="confirmed")
+        if not isinstance(self.raw, LivePolymarketAdapter):
             raise NotSent("Live wallet is not connected.")
-        tx_id = f"withdrawal:{withdrawal['id']}"
-        try:
-            async with wallet.lock:
-                wallet.require_sender()
-                destination = str(withdrawal["destination_address"])
-                validate_destination(destination, wallet.holder)
-                units = raw_units(withdrawal["amount_usd"])
-                token_symbol = str(withdrawal["token_symbol"])
-                token_addr = USDCE if token_symbol == "USDC.e" else PUSD
-                eth = await wallet._rpc()
-                if await eth.get_code(destination):
-                    raise NotSent("Contract withdrawals require manual review.")
-                # Unwrap pUSD -> USDC.e via CollateralOfframp if needed so exchanges receive USDC.e
-                if token_symbol == "USDC.e":
-                    usdce_bal = await wallet.balance(USDCE, eth=eth)
-                    if usdce_bal < units:
-                        shortfall = Decimal(units - usdce_bal) / Decimal(SCALE)
-                        await wallet.unwrap_collateral(
-                            shortfall,
-                            request_id=f"wd_{withdrawal['id']}",
-                        )
-                if await wallet.balance(token_addr, eth=eth) < units:
-                    raise NotSent("Insufficient on-chain collateral balance for withdrawal.")
-                call = erc20_transfer_call(
-                    token_address=token_addr,
-                    recipient=destination,
-                    amount=units,
-                )
-                journal = await wallet._send_locked(
-                    "withdrawal",
-                    tx_id,
-                    call,
-                    {
-                        "withdrawal_id": withdrawal["id"],
-                        "receive_token": token_addr,
-                        "recipient": destination,
-                        "sender": wallet.holder,
-                        "expected_units": units,
-                    },
-                )
-                return WithdrawalExecutionResult(
-                    status="confirmed" if journal.get("status") == "confirmed" else "sent",
-                    tx_hash=journal.get("tx_hash"),
-                    nonce=journal.get("nonce"),
-                )
-        except NotSent:
-            raise
-        except Exception as exc:
-            if not await wallet._journal(tx_id):
-                raise NotSent(str(exc)[:240]) from exc
-            raise
+        await self.raw.send_claimed_withdrawal(withdrawal["id"])
+        row = await self.db.get_withdrawal(withdrawal["id"])
+        return WithdrawalExecutionResult(
+            status=row["status"], tx_hash=row["tx_hash"], nonce=row["nonce"]
+        )
 
 
 class BotTrader:
@@ -370,11 +312,7 @@ class BotTrader:
             rt.settings,
             http_client=research_http_client,
         )
-        self.inbox = InboxService(
-            db=rt.db,
-            settings=rt.settings,
-            hub=rt.hub,
-        )
+        self.inbox = rt.inbox
         self.webhook = WebhookNotifier.from_settings(
             rt.settings,
             http_client=webhook_http_client,

@@ -1150,8 +1150,8 @@ class Database:
 
         Guarantees at most one concurrent caller wins (``rowcount == 1``).
         """
-        ts = _utc_iso(now_iso)
         async with self.write_tx() as conn:
+            ts = _utc_iso(now_iso)
             cur = await conn.execute(
                 """
                 UPDATE withdrawals
@@ -1160,6 +1160,23 @@ class Database:
                   AND mode = ?
                   AND status = ?
                   AND expires_at > ?
+                  AND (mode != 'live' OR (
+                    SELECT json_extract(value_json, '$.state') FROM runtime_settings WHERE key='engine_state'
+                  ) IN ('running','paused'))
+                  AND NOT EXISTS (
+                    SELECT 1 FROM runtime_settings WHERE key='trading_mode'
+                    AND json_extract(value_json, '$') != withdrawals.mode
+                  )
+                  AND (action_request_id IS NULL OR (
+                    EXISTS (
+                      SELECT 1 FROM action_requests a WHERE a.id=withdrawals.action_request_id
+                      AND a.mode=withdrawals.mode AND a.status IN ('open','snoozed')
+                      AND (a.expires_at IS NULL OR a.expires_at > ?)
+                    ) AND NOT EXISTS (
+                      SELECT 1 FROM withdrawals w WHERE w.action_request_id=withdrawals.action_request_id
+                      AND w.mode=withdrawals.mode AND w.status IN ('sending','sent','confirmed')
+                    )
+                  ))
                 """,
                 (
                     WithdrawalStatus.SENDING.value,
@@ -1167,6 +1184,7 @@ class Database:
                     withdrawal_id,
                     _enum_str(mode),
                     WithdrawalStatus.PENDING.value,
+                    ts,
                     ts,
                 ),
             )
@@ -1181,6 +1199,8 @@ class Database:
         tx_hash: str | None = None,
         error: str | None = None,
         completed_at: datetime | str | None = None,
+        expected: str,
+        mode: TradingMode | str,
     ) -> bool:
         updates = ["status = ?"]
         params: list[Any] = [_enum_str(status)]
@@ -1196,10 +1216,10 @@ class Database:
         if completed_at is not None:
             updates.append("completed_at = ?")
             params.append(_utc_iso(completed_at))
-        params.append(withdrawal_id)
+        params.extend((withdrawal_id, mode, expected))
         async with self.write_tx() as conn:
             cur = await conn.execute(
-                f"UPDATE withdrawals SET {', '.join(updates)} WHERE id = ?",
+                f"UPDATE withdrawals SET {', '.join(updates)} WHERE id = ? AND mode = ? AND status = ?",
                 params,
             )
             return cur.rowcount == 1

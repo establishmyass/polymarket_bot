@@ -6,6 +6,7 @@ import os
 from decimal import Decimal
 from time import monotonic_ns, time, time_ns
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -33,6 +34,7 @@ from polybot.models import (
     PositionRecord,
     SettlementRoute,
 )
+from polybot.notify.inbox import InboxService, WithdrawalClaimError, WithdrawalValidationError
 from polybot.polymarket.book import (
     fee_usd,
     normalize_book,
@@ -1223,6 +1225,81 @@ async def test_runtime_guardian_submits_one_journaled_pair(live_settings, db, ch
         assert len(positions) == 2
         assert positions[0]["pair_id"] and positions[0]["pair_id"] == positions[1]["pair_id"]
         assert (await db.get_account("live"))["cash_usd"] == 81.6
+    finally:
+        await bridge.close()
+
+
+async def test_runtime_payout_unwraps_only_shortfall_and_books_final_receipt_once(
+    live_settings, db, chain, venue
+):
+    wallet, rpc = chain
+    raw = new_live(live_settings, db, chain, venue)
+    bridge = PolymarketEngineAdapter(raw, settings=live_settings, db=db)
+    await bridge.connect()
+    try:
+        review = await wallet.request_withdrawal(
+            "8.000001", DEST, actor="dashboard", token_symbol="USDC.e"
+        )
+        inbox = InboxService(db=db, settings=live_settings)
+        with pytest.raises(WithdrawalValidationError, match="password"):
+            await inbox.confirm_withdrawal(
+                review.id, "live", actor="dashboard", execute_fn=bridge.execute_withdrawal
+            )
+        async with asyncio.timeout(3):
+            results = await asyncio.gather(
+                *(
+                    inbox.confirm_withdrawal(
+                        review.id,
+                        "live",
+                        actor="dashboard",
+                        execute_fn=bridge.execute_withdrawal,
+                        reauthenticate=AsyncMock(),
+                    )
+                    for _ in range(3)
+                ),
+                return_exceptions=True,
+            )
+        assert sum(isinstance(r, WithdrawalClaimError) for r in results) == 2
+        (result,) = [r for r in results if isinstance(r, dict)]
+        assert result["status"] == "confirmed" and result["tx_hash"] and result["nonce"] == 5
+        assert (await db.get_withdrawal(review.id))["status"] == "confirmed"
+        await raw.reconcile()
+        assert rpc.balances[USDCE] == 0 and rpc.balances[PUSD] == 99_499_999
+        assert rpc.allowances[PUSD, COLLATERAL_OFFRAMP] == 500_001
+        account = await db.get_account("live")
+        assert account["total_withdrawn_usd"] == 8.000001
+        assert account["net_flows_usd"] == -8.000001
+    finally:
+        await bridge.close()
+
+
+async def test_ambiguous_runtime_payout_stays_claimed_until_receipt(
+    live_settings, db, chain, venue
+):
+    wallet, rpc = chain
+    raw = new_live(live_settings, db, chain, venue)
+    bridge = PolymarketEngineAdapter(raw, settings=live_settings, db=db)
+    inbox = InboxService(db=db, settings=live_settings)
+    await bridge.connect()
+    try:
+        review = await wallet.request_withdrawal(1, DEST, actor="dashboard")
+        rpc.crash = "after"
+        result = await inbox.confirm_withdrawal(
+            review.id,
+            "live",
+            actor="dashboard",
+            execute_fn=bridge.execute_withdrawal,
+            reauthenticate=AsyncMock(),
+        )
+        assert result["status"] == "sending"
+        assert (await db.get_account("live"))["total_withdrawn_usd"] == 0
+        assert not await inbox.reject_withdrawal(review.id, "live", actor="dashboard")
+        assert not await db.claim_pending_withdrawal(review.id, "live")
+        rpc.crash = ""
+        await raw.reconcile()
+        assert (await db.get_withdrawal(review.id))["status"] == "confirmed"
+        assert (await db.get_account("live"))["total_withdrawn_usd"] == 1
+        assert len(rpc.sent) == 1
     finally:
         await bridge.close()
 

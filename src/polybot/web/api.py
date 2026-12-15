@@ -14,9 +14,7 @@ import logging
 import math
 import re
 import time
-import uuid
 from dataclasses import dataclass, field
-from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal, Protocol
 from urllib.parse import urlsplit
@@ -31,7 +29,14 @@ from pydantic import BaseModel, Field, SecretStr, ValidationError
 
 from polybot.config import Settings, sanitize_url
 from polybot.db import Database
-from polybot.models import TradingMode, WithdrawalRecord, WithdrawalStatus
+from polybot.models import TradingMode
+from polybot.notify.inbox import (
+    KNOWN_BLOCKED_CONTRACTS,
+    InboxService,
+    WithdrawalClaimError,
+    WithdrawalValidationError,
+)
+from polybot.polymarket.wallet_chain import USDCE, request_withdrawal
 from polybot.security import (
     LoginRateLimiter,
     SessionManager,
@@ -40,6 +45,7 @@ from polybot.security import (
     resolve_password_verifier,
     verify_password_async,
 )
+from polybot.strategy.engine import WithdrawalExecutionResult
 from polybot.web.stream import (
     OPEN_ORDER_STATUSES,
     Board,
@@ -55,20 +61,7 @@ from polybot.web.stream import (
 log = logging.getLogger(__name__)
 
 NO_ENGINE = "The trading engine is not running, so the bot can't reach the exchange right now."
-USDC_E = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
-# Sending to any of these loses the money: Polymarket exchanges, adapters and token contracts.
-KNOWN_CONTRACTS = frozenset(a.lower() for a in (
-    "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB",  # pUSD
-    "0x93070a847efEf7F70739046A929D47a521F5B8ee",  # CollateralOnramp
-    "0x2957922Eb93258b93368531d39fAcCA3B4dC5854",  # CollateralOfframp
-    "0xE111180000d2663C0091e4f400237545B87B996B",  # CTF Exchange V2
-    "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045",  # Conditional Tokens
-    "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",  # native USDC
-    USDC_E,
-    "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E",  # CTF Exchange (v1)
-    "0xC5d563A36AE78145C45a50134d48A1215220f80a",  # Neg Risk CTF Exchange
-    "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296",  # Neg Risk Adapter
-))
+USDC_E = USDCE
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 WITHDRAWAL_TTL_MINUTES = 10
 # Changing these in the loose direction takes more risk, so live mode asks for the password.
@@ -155,8 +148,8 @@ class Trader(Protocol):
     async def send_withdrawal(self, withdrawal: dict[str, Any]) -> dict[str, Any]:
         """Send a claimed (``sending``) withdrawal: ``{"status": "sent"|"confirmed", "tx_hash"}``.
 
-        Raise ``NotSent`` only when nothing can have been broadcast. Leave ``accounts`` alone:
-        the dashboard records the outflow.
+        Raise ``NotSent`` only when nothing can have been broadcast. Only the finalized
+        transaction receipt books the live outflow.
         """
         ...
 
@@ -234,9 +227,11 @@ class Runtime:
     trader: Trader | None = None
     probes: dict[str, dict[str, Any]] = field(default_factory=dict)
     hub: Hub = field(init=False)
+    inbox: InboxService = field(init=False)
 
     def __post_init__(self) -> None:
         self.hub = Hub(Board(self).readers(), build=self.build, refresh=("engine", "inbox"))
+        self.inbox = InboxService(db=self.db, settings=self.settings, hub=self.hub)
 
     @classmethod
     async def open(cls, settings: Settings, db: Database, *, build: str) -> Runtime:
@@ -745,7 +740,7 @@ async def draft_withdrawal(body: DraftBody, user: User, rt: RT) -> dict[str, Any
     own = {a.lower() for a in (rt.settings.polymarket_funder_address, (live or {}).get("address"), (live or {}).get("signer")) if a}
     if to.lower() in own:
         raise HTTPException(422, "That is the bot's own address.")
-    if to.lower() in KNOWN_CONTRACTS:
+    if to.lower() in KNOWN_BLOCKED_CONTRACTS:
         raise HTTPException(422, "That is a Polymarket or token contract, not a wallet. Anything sent there is lost.")
     if rt.mode == "paper":
         available = Decimal(str((await rt.db.get_account("paper"))["cash_usd"]))
@@ -771,21 +766,16 @@ async def draft_withdrawal(body: DraftBody, user: User, rt: RT) -> dict[str, Any
         checks += await rt.trader.check_destination(to)
     else:
         checks.append({"ok": True, "text": "Paper mode: nothing leaves a real wallet"})
-    record = WithdrawalRecord(
-        id=uuid.uuid4().hex,
-        action_request_id=body.action_id,
-        mode=TradingMode(rt.mode),
-        token_symbol="USDC.e",  # pUSD is unwrapped first: exchanges don't list pUSD
-        token_address=USDC_E,
-        amount_usd=float(body.amount),
-        amount_raw=str(int(body.amount * 10**6)),
-        destination_address=to,
-        checks={"items": checks},
-        actor=user.username,
-        expires_at=datetime.fromisoformat(iso_now(minutes=WITHDRAWAL_TTL_MINUTES)),
-    )
-    await rt.db.create_withdrawal(record)
-    await rt.log(f"Drafted a withdrawal of {body.amount} USDC.e to {to}", actor=user.username, withdrawal=record.id)
+    try:
+        record = await request_withdrawal(
+            rt.db, TradingMode(rt.mode), live["address"] if rt.mode == "live" else "paper",
+            body.amount, to, actor=user.username, action_request_id=body.action_id,
+            token_symbol="USDC.e" if rt.mode == "live" else "pUSD",
+            checks={"items": checks, "channel": "dashboard"}, ttl_minutes=WITHDRAWAL_TTL_MINUTES,
+        )
+    except (ValueError, KeyError):
+        raise HTTPException(422, "The amount or funding wallet could not be verified.") from None
+    await rt.log(f"Drafted a withdrawal of {body.amount} {record.token_symbol} to {to}", actor=user.username, withdrawal=record.id)
     rt.changed("wallet")
     return withdrawal_view(await rt.db.get_withdrawal(record.id))
 
@@ -803,64 +793,39 @@ async def own_withdrawal(rt: Runtime, wid: str) -> dict[str, Any]:
 async def confirm_withdrawal(wid: str, request: Request, user: User, rt: RT, body: PasswordBody | None = None) -> dict[str, Any]:
     w = await own_withdrawal(rt, wid)
     live = rt.mode == "live"
-    if live:
+    async def reauthenticate() -> None:
         await rt.require_password(request, user.username, body.password if body else "", wrong="That password is not right. Nothing was sent.")
+        if not rt.sessions.is_session_active(user.session_id):
+            raise HTTPException(401, "Sign in to continue.")
         rt.need_trader()
-    # One conditional UPDATE: of any number of simultaneous confirms, exactly one wins.
-    if not await rt.db.claim_pending_withdrawal(wid, rt.mode):
-        w = await rt.db.get_withdrawal(wid)
-        if w["status"] == "pending":
-            await rt.execute(
-                "UPDATE withdrawals SET status = 'expired', completed_at = ? WHERE id = ? AND status = 'pending'",
-                iso_now(), wid,
-            )
-            rt.changed("wallet")
-            raise HTTPException(410, "This request expired. Nothing was sent. Start again.")
-        raise HTTPException(409, f"This withdrawal is already {w['status']}. Nothing more was sent.")
 
-    status, tx, error = WithdrawalStatus.CONFIRMED.value, None, None
-    if live:
+    async def execute(claimed: dict[str, Any]) -> WithdrawalExecutionResult:
+        if not live:
+            return WithdrawalExecutionResult(status="confirmed")
         try:
-            sent = await rt.trader.send_withdrawal(await rt.db.get_withdrawal(wid))
-            status, tx = sent.get("status", "sent"), sent.get("tx_hash")
-        except NotSent as exc:
-            status, error = "failed", str(exc)
-        except Exception as exc:
-            log.exception("Withdrawal %s: unknown outcome", wid)
-            status, error = "sending", f"Unclear whether it was sent ({type(exc).__name__}). Check the transaction log before trying again."
-    async with rt.db.write_tx() as conn:
-        await conn.execute(
-            "UPDATE withdrawals SET status = ?, tx_hash = COALESCE(?, tx_hash), error = ?, completed_at = ? WHERE id = ?",
-            (status, tx, error, iso_now() if status != "sending" else None, wid),
+            sent = await rt.need_trader().send_withdrawal(claimed)
+        except NotSent:
+            return WithdrawalExecutionResult(status="failed", error="Withdrawal preflight failed.")
+        return WithdrawalExecutionResult(status=sent["status"], tx_hash=sent.get("tx_hash"))
+
+    try:
+        updated = await rt.inbox.confirm_withdrawal(
+            wid, w["mode"], actor=user.username, execute_fn=execute, reauthenticate=reauthenticate
         )
-        if status in ("sent", "confirmed"):
-            # A payout is a flow, not a loss: it moves the invested line, not profit.
-            await conn.execute(
-                "UPDATE accounts SET cash_usd = cash_usd - ?, net_flows_usd = net_flows_usd - ?, "
-                "total_withdrawn_usd = total_withdrawn_usd + ?, updated_at = ? WHERE mode = ?",
-                (0.0 if live else w["amount_usd"], w["amount_usd"], w["amount_usd"], iso_now(), rt.mode),
-            )
-    if status in ("sent", "confirmed") and w["action_request_id"]:
-        await rt.db.resolve_action_request(w["action_request_id"], rt.mode, "withdrawn", decided_by=user.username)
-    await rt.log(
-        f"Withdrawal {status}: {w['amount_usd']:.2f} {w['token_symbol']} to {w['destination_address']}",
-        actor=user.username, level="info" if status in ("sent", "confirmed") else "error", withdrawal=wid, tx=tx,
-    )
-    rt.changed("wallet", "inbox", "account")
-    return withdrawal_view(await rt.db.get_withdrawal(wid))
+    except (WithdrawalClaimError, WithdrawalValidationError):
+        current = await own_withdrawal(rt, wid)
+        if current["status"] == "expired":
+            rt.changed("wallet")
+            raise HTTPException(410, "This request expired. Nothing was sent. Start again.") from None
+        raise HTTPException(409, "This withdrawal is no longer available for confirmation.") from None
+    return withdrawal_view(updated)
 
 
 @private.post("/withdrawals/{wid}/reject")
 async def reject_withdrawal(wid: str, user: User, rt: RT) -> dict[str, Any]:
     await own_withdrawal(rt, wid)
-    changed = await rt.execute(
-        "UPDATE withdrawals SET status = 'rejected', completed_at = ? WHERE id = ? AND mode = ? AND status = 'pending'",
-        iso_now(), wid, rt.mode,
-    )
-    if changed != 1:
+    if not await rt.inbox.reject_withdrawal(wid, rt.mode, actor=user.username):
         raise HTTPException(409, "Only a withdrawal still waiting for review can be cancelled.")
-    await rt.log("Withdrawal rejected", actor=user.username, withdrawal=wid)
-    rt.changed("wallet")
     return withdrawal_view(await rt.db.get_withdrawal(wid))
 
 

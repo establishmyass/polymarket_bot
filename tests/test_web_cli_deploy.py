@@ -349,7 +349,24 @@ async def test_three_simultaneous_confirms_send_once(tmp_path: Path) -> None:
         done = next(r.json() for r in results if r.status_code == 200)
         assert done["status"] == "sent" and done["tx"] == "0x" + "ab" * 32
         account = (await client.get("/api/overview")).json()["account"]
-        assert account["withdrawn"] == pytest.approx(12.5)
+        # A submission acknowledgement is not a finalized token transfer.
+        assert account["withdrawn"] == 0
+
+
+async def test_two_distinct_previews_cannot_overdraw_the_paper_account(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (app, client):
+        csrf = await sign_in(client)
+        drafts = [
+            (await client.post("/api/withdrawals", headers=csrf, json={"to": FRIEND, "amount": "750"})).json()
+            for _ in range(2)
+        ]
+        await asyncio.gather(*(
+            client.post(f"/api/withdrawals/{w['id']}/confirm", headers=csrf) for w in drafts
+        ))
+        account = await app.state.rt.db.get_account("paper")
+        assert account["cash_usd"] == 250 and account["total_withdrawn_usd"] == 750
+        rows = await app.state.rt.db.list_withdrawals("paper")
+        assert sorted(row["status"] for row in rows) == ["confirmed", "failed"]
 
 
 async def test_paper_confirm_moves_simulated_money_once(tmp_path: Path) -> None:

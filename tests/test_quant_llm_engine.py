@@ -1442,26 +1442,40 @@ async def test_inbox_and_telegram_strict_auth_known_address_and_stop(tmp_path: P
                         "chat": {"id": 999001, "type": "private"},
                         "from": {"id": 777001},
                         "text": f"/withdraw 50 {unknown_addr}",
+                        "date": int(datetime.now(UTC).timestamp()),
                     },
                 }
             )
             assert res_unknown["handled"] is False
             assert res_unknown["reason"] == "validation_rejected"
 
+            message = {
+                "chat": {"id": 999001, "type": "private"},
+                "from": {"id": 777001},
+                "text": f"/withdraw 50.000001 {known_addr}",
+                "date": int(datetime.now(UTC).timestamp()),
+            }
+            for n, changes in enumerate((
+                {"forward_origin": {"type": "user"}},
+                {"date": 1},
+                {"text": "/withdraw 0.0000001"},
+                {"text": "/withdraw NaN"},
+            )):
+                refused = await tg.handle_update({"update_id": 1200 + n, "message": message | changes})
+                assert refused["handled"] is False
+            assert not await db.list_withdrawals("paper")
+
             # Known DEFAULT_WITHDRAW_ADDRESS in private chat succeeds & sends full grouped address + Confirm button
             res_wd = await tg.handle_update(
                 {
                     "update_id": 1004,
-                    "message": {
-                        "chat": {"id": 999001, "type": "private"},
-                        "from": {"id": 777001},
-                        "text": f"/withdraw 50 {known_addr}",
-                    },
+                    "message": message,
                 }
             )
             assert res_wd["handled"] is True
             wd_id = res_wd["withdrawal_id"]
             assert grouped in res_wd["reply"]
+            assert "50.000001" in res_wd["reply"]
 
             # Inline Confirm callback executes withdrawal once
             res_cb = await tg.handle_update(
@@ -1470,7 +1484,7 @@ async def test_inbox_and_telegram_strict_auth_known_address_and_stop(tmp_path: P
                     "callback_query": {
                         "id": "cb_1",
                         "from": {"id": 777001},
-                        "message": {"chat": {"id": 999001, "type": "private"}},
+                        "message": {"chat": message["chat"], "date": message["date"]},
                         "data": f"wd_confirm:{wd_id}",
                     },
                 }
@@ -1478,6 +1492,7 @@ async def test_inbox_and_telegram_strict_auth_known_address_and_stop(tmp_path: P
             assert res_cb["handled"] is True
             assert res_cb["status"] == "confirmed"
             assert len(adapter.withdrawals_executed) == 1
+            assert (await db.get_account("paper"))["cash_usd"] == 949.999999
 
             # Authorized /stop halts the engine!
             res_stop = await tg.handle_update(

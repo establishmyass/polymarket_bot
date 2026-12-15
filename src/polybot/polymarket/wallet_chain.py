@@ -244,7 +244,13 @@ async def request_withdrawal(
     actor: str,
     token_symbol: str = "pUSD",
     action_request_id: str | None = None,
+    checks: dict | None = None,
+    ttl_minutes: int = 5,
 ) -> WithdrawalRecord:
+    if mode == TradingMode.LIVE:
+        holder = Web3.to_checksum_address(holder)
+        if not int(holder, 16):
+            raise ValueError("Invalid source wallet")
     validate_destination(destination, holder)
     if token_symbol not in TOKENS or (mode == TradingMode.PAPER and token_symbol != "pUSD"):
         raise ValueError("Unsupported withdrawal token")
@@ -261,8 +267,8 @@ async def request_withdrawal(
         token_address=TOKENS[token_symbol],
         amount_raw=str(units),
         amount_usd=float(decimal(amount)),
-        checks={"chain_id": CHAIN_ID, "source": holder, "arriving_token": token_symbol},
-        expires_at=utc_now() + timedelta(minutes=5),
+        checks={**(checks or {}), "chain_id": CHAIN_ID, "source": holder, "arriving_token": token_symbol},
+        expires_at=utc_now() + timedelta(minutes=ttl_minutes),
     )
     review.checks["review_hash"] = _review_hash(
         review.model_dump() | {"expires_at": review.expires_at.isoformat()}
@@ -318,11 +324,18 @@ async def book_withdrawal(db: Database, row: dict) -> None:
         ),
     )
 
+    if row["action_request_id"]:
+        await db.conn.execute(
+            """UPDATE action_requests SET status='withdrawn', decided_by=?, decided_at=?, resolved_at=?
+               WHERE id=? AND mode=? AND status IN ('open','snoozed')""",
+            (row["actor"], now, now, row["action_request_id"], mode),
+        )
 
-async def _claim(db: Database, withdrawal_id: str, mode: TradingMode) -> bool:
-    now = utc_now().isoformat()
-    if await db.claim_pending_withdrawal(withdrawal_id, mode, now):
+
+async def claim_withdrawal(db: Database, withdrawal_id: str, mode: TradingMode) -> bool:
+    if await db.claim_pending_withdrawal(withdrawal_id, mode):
         return True
+    now = utc_now().isoformat()
     async with db.write_tx() as conn:
         await conn.execute(
             """UPDATE withdrawals SET status='expired',completed_at=?
@@ -333,9 +346,13 @@ async def _claim(db: Database, withdrawal_id: str, mode: TradingMode) -> bool:
 
 
 async def confirm_paper_withdrawal(db: Database, withdrawal_id: str) -> bool:
-    mode = TradingMode.PAPER
-    if not await _claim(db, withdrawal_id, mode):
+    if not await claim_withdrawal(db, withdrawal_id, TradingMode.PAPER):
         return False
+    return await settle_paper_withdrawal(db, withdrawal_id)
+
+
+async def settle_paper_withdrawal(db: Database, withdrawal_id: str) -> bool:
+    mode = TradingMode.PAPER
     async with db.write_tx() as conn:
         row = await db.get_withdrawal(withdrawal_id)
         try:
@@ -839,13 +856,20 @@ class WalletChain:
             password, verifier
         ):
             raise PermissionError("Dashboard password re-entry required")
+        if not await claim_withdrawal(self.db, withdrawal_id, TradingMode.LIVE):
+            return False
+        await self.send_claimed_withdrawal(withdrawal_id)
+        return True
+
+    async def send_claimed_withdrawal(self, withdrawal_id: str) -> None:
+        """Only process the immutable sending row claimed by the authenticated caller."""
         async with self.lock:
-            self.require_sender()
-            if not await _claim(self.db, withdrawal_id, TradingMode.LIVE):
-                return False
             tx_id = f"withdrawal:{withdrawal_id}"
             try:
+                await self._check_send_state()
                 row = await self.db.get_withdrawal(withdrawal_id)
+                if not row or row["status"] != "sending" or await self._journal(tx_id):
+                    raise ValueError("Withdrawal was not claimed or already journaled")
                 units = validate_withdrawal(row, TradingMode.LIVE, self.holder)
                 token, destination = row["token_address"], row["destination_address"]
                 eth = await self._rpc()
@@ -854,7 +878,13 @@ class WalletChain:
                 reserved = await pending_cash(
                     self.db, TradingMode.LIVE, row["token_symbol"], exclude_withdrawal=withdrawal_id
                 )
-                if units + reserved * SCALE > await self.balance(token, eth=eth):
+                balance = await self.balance(token, eth=eth)
+                if token == USDCE and units > balance:
+                    await self._convert_locked(
+                        Decimal(units - balance) / SCALE, f"wd_{withdrawal_id}", wrap=False
+                    )
+                    balance = await self.balance(token)
+                if units + reserved * SCALE > balance:
                     raise ValueError("Insufficient unreserved balance")
                 call = erc20_transfer_call(token_address=token, recipient=destination, amount=units)
                 await self._send_locked(
@@ -873,10 +903,10 @@ class WalletChain:
                 # Once journaled, even a transport failure can mean funds moved.
                 if not await self._journal(tx_id):
                     await self.db.update_withdrawal_state(
-                        withdrawal_id, "failed", error="preflight_failed", completed_at=utc_now()
+                        withdrawal_id, "failed", error="preflight_failed",
+                        completed_at=utc_now(), expected="sending", mode=TradingMode.LIVE,
                     )
                 raise
-            return True
 
     async def _allowance(self, token: str, spender: str, units: int, permitted: bool) -> None:
         if not 0 < units < 2**256 - 1 or (token, spender) not in {
@@ -977,12 +1007,14 @@ class WalletChain:
     ) -> dict:
         if token_symbol != "USDC.e":
             raise ValueError("Only USDC.e can be wrapped")
-        return await self._convert(amount, request_id, wrap=True)
+        async with self.lock:
+            return await self._convert_locked(amount, request_id, wrap=True)
 
     async def unwrap_collateral(self, amount: Number, *, request_id: str) -> dict:
-        return await self._convert(amount, request_id, wrap=False)
+        async with self.lock:
+            return await self._convert_locked(amount, request_id, wrap=False)
 
-    async def _convert(self, amount: Number, request_id: str, *, wrap: bool) -> dict:
+    async def _convert_locked(self, amount: Number, request_id: str, *, wrap: bool) -> dict:
         self.require_sender()
         units = raw_units(amount)
         action, source, target, ramp = (
@@ -991,23 +1023,22 @@ class WalletChain:
             else ("unwrap", PUSD, USDCE, COLLATERAL_OFFRAMP)
         )
         tx_id = f"{action}:{request_id}"
-        async with self.lock:
-            if not request_id or await self._journal(tx_id):
-                raise RuntimeError("Duplicate or empty collateral request")
-            reserved = await pending_cash(self.db, TradingMode.LIVE, "USDC.e" if wrap else "pUSD")
-            if units + reserved * SCALE > await self.balance(source):
-                raise ValueError("Insufficient unreserved collateral")
-            await self._allowance(source, ramp, units, True)
-            before = await self.balance(target)
-            call = _call(ramp, f"{action}(address,address,uint256)", USDCE, self.holder, units)
-            return await self._send_locked(
-                action,
-                tx_id,
-                call,
-                dict(
-                    receive_token=target,
-                    recipient=self.holder,
-                    expected_units=units,
-                    balance_before=before,
-                ),
-            )
+        if not request_id or await self._journal(tx_id):
+            raise RuntimeError("Duplicate or empty collateral request")
+        reserved = await pending_cash(self.db, TradingMode.LIVE, "USDC.e" if wrap else "pUSD")
+        if units + reserved * SCALE > await self.balance(source):
+            raise ValueError("Insufficient unreserved collateral")
+        await self._allowance(source, ramp, units, True)
+        before = await self.balance(target)
+        call = _call(ramp, f"{action}(address,address,uint256)", USDCE, self.holder, units)
+        return await self._send_locked(
+            action,
+            tx_id,
+            call,
+            dict(
+                receive_token=target,
+                recipient=self.holder,
+                expected_units=units,
+                balance_before=before,
+            ),
+        )
