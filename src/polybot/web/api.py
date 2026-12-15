@@ -8,6 +8,7 @@ wired in ``main.py``) and answer 503 without one.
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import io
 import logging
@@ -27,7 +28,7 @@ from fastapi.responses import JSONResponse
 from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 
-from polybot.config import Settings, sanitize_url
+from polybot.config import Settings
 from polybot.db import Database
 from polybot.models import TradingMode
 from polybot.notify.inbox import (
@@ -46,6 +47,7 @@ from polybot.security import (
     verify_password_async,
 )
 from polybot.strategy.engine import WithdrawalExecutionResult
+from polybot.strategy.health import HealthDiagnostics
 from polybot.web.stream import (
     OPEN_ORDER_STATUSES,
     Board,
@@ -77,8 +79,6 @@ LOOSER_IF_LOWER = frozenset({
     "llm_prior_shrinkage",
 })
 PROBES = {"database": "Database", "polygon_rpc": "Polygon RPC", "polymarket": "Polymarket", "geoblock": "Region check"}
-CLOB_URL = "https://clob.polymarket.com/"
-GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
 
 
 class TradeRefused(Exception):
@@ -165,38 +165,9 @@ async def probe(name: str, settings: Settings, db: Database | None = None, *, ti
     if name not in PROBES:
         raise KeyError(name)
     t0 = time.monotonic()
-    state, detail = "fail", ""
-    try:
-        if name == "database":
-            assert db is not None
-            async with db.conn.execute("PRAGMA journal_mode") as cur:
-                journal = (await cur.fetchone())[0]
-            state, detail = ("ok" if journal == "wal" else "warn"), f"SQLite, {journal} journal"
-        else:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                if name == "polygon_rpc":
-                    detail = "No RPC URL is set"
-                    for url in settings.rpc_urls:
-                        host = urlsplit(url).hostname or "?"
-                        try:
-                            r = await client.post(url, json={"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []})
-                            block = int(r.json()["result"], 16)
-                        except Exception as exc:
-                            detail = f"{host}: {type(exc).__name__}"
-                            continue
-                        state, detail = "ok", f"{host}, block {block:,}"
-                        break
-                elif name == "polymarket":
-                    r = await client.get(CLOB_URL)
-                    state = "ok" if r.status_code < 500 else "fail"
-                    detail = f"Order book API answered ({r.status_code})"
-                else:
-                    data = (await client.get(GEOBLOCK_URL)).json()
-                    blocked = bool(data.get("blocked"))
-                    where = f" ({data['country']})" if data.get("country") else ""
-                    state, detail = ("fail" if blocked else "ok"), f"{'Blocked' if blocked else 'Allowed'} region{where}"
-    except Exception as exc:
-        detail = type(exc).__name__  # never the message: httpx puts whole URLs, keys included, in it
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        result = await HealthDiagnostics(settings, db=db, http_client=client).test_connection(name)
+    state, detail = ("ok" if result.ok else "fail"), result.detail
     return {
         "id": name, "name": PROBES[name], "state": state, "detail": detail,
         "ms": round((time.monotonic() - t0) * 1000), "at": time.time(), "testable": True,
@@ -252,7 +223,9 @@ class Runtime:
             except ValidationError:
                 log.warning("Ignoring saved setting %s: no longer valid", key)
         try:
-            verifier = resolve_password_verifier(settings.dashboard_password_hash, settings.dashboard_password)
+            verifier = await asyncio.to_thread(
+                resolve_password_verifier, settings.dashboard_password_hash, settings.dashboard_password
+            )
         except ValueError as exc:
             log.error("Dashboard sign-in is off: %s", exc)
             verifier = None
@@ -311,28 +284,33 @@ class Runtime:
     ) -> None:
         """Sign-in and every password re-entry share one limiter, so neither can be brute-forced."""
         ip = self.client_ip(request)
-        keys = ((self.ip_limiter, f"ip:{ip}"), (self.user_limiter, f"user:{username}"))
-        for limiter, key in keys:
-            allowed, wait = limiter.check_allowed(key)
-            if not allowed:
-                raise HTTPException(
-                    429,
-                    f"Too many wrong passwords. Try again in {math.ceil(wait / 60)} minutes.",
-                    headers={"Retry-After": str(math.ceil(wait))},
-                )
+        keys = (
+            (self.ip_limiter, f"ip:{ip}"),
+            (self.user_limiter, f"user:{self.settings.dashboard_username}"),
+        )
         if self.verifier is None:
-            raise HTTPException(503, "No dashboard password is set up. Run `polybot hash-password` and put it in .env.")
+            raise HTTPException(503, "No valid dashboard password. Run polybot hash-password.")
         async with self.ip_limiter.guard():
-            name_ok = hmac.compare_digest(username.encode(), self.settings.dashboard_username.encode())
-            good = await verify_password_async(password, self.verifier) and name_ok
-        if not good:
+            for limiter, key in keys:
+                allowed, wait = limiter.check_allowed(key)
+                if not allowed:
+                    raise HTTPException(
+                        429,
+                        f"Too many wrong passwords. Try again in {math.ceil(wait / 60)} minutes.",
+                        headers={"Retry-After": str(math.ceil(wait))},
+                    )
+            # Count in-flight attempts before yielding to the password worker.
             for limiter, key in keys:
                 limiter.record_failure(key)
-            await self.db.log_event("warning", "auth", "Wrong password", actor=username, data={"ip": ip})
-            self.changed("log")
-            raise HTTPException(status, wrong)
-        for limiter, key in keys:
-            limiter.record_success(key)
+            name_ok = hmac.compare_digest(username.encode(), self.settings.dashboard_username.encode())
+            good = await verify_password_async(password, self.verifier) and name_ok
+            if good:
+                for limiter, key in keys:
+                    limiter.record_success(key)
+                return
+        await self.db.log_event("warning", "auth", "Wrong password", actor="anonymous", data={"ip": ip})
+        self.changed("log")
+        raise HTTPException(status, wrong)
 
     def need_trader(self) -> Trader:
         if self.trader is None:
@@ -408,6 +386,9 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 async def guard(request: Request, rt: RT) -> SessionRecord:
     """Every /api route but sign-in: a live session, plus the CSRF token on anything that changes state."""
+    existing = getattr(request.state, "session", None)
+    if existing is not None and rt.sessions.is_session_active(existing.session_id):
+        return existing
     rec = rt.sessions.verify_session_cookie(request.cookies.get(rt.sessions.cookie_name))
     if rec is None:
         raise HTTPException(401, "Sign in to continue.")
@@ -443,6 +424,7 @@ async def login(body: LoginBody, request: Request, response: Response, rt: RT) -
     old = rt.sessions.verify_session_cookie(request.cookies.get(rt.sessions.cookie_name), touch=False)
     rec, cookie = rt.sessions.create_session(user, previous_session_id=old.session_id if old else None)
     response.set_cookie(rt.sessions.cookie_name, cookie, **rt.sessions.cookie_kwargs(secure=rt.sessions.secure_cookie or request.url.scheme == "https"))
+    rt.changed()  # A rotated cookie may still have an active SSE connection.
     await rt.log("Signed in", actor=user, ip=rt.client_ip(request))
     return {"ok": True, "username": user, "csrf_token": rt.sessions.generate_csrf_token(rec.session_id), "mode": rt.mode}
 
@@ -937,7 +919,7 @@ async def test_connection(body: TestBody, user: User, rt: RT) -> dict[str, Any]:
         result = await rt.trader.test_connection(body.name)
     else:
         raise HTTPException(404, "There is no connection by that name.")
-    await rt.log(f"Tested {result['name']}: {result['state']}", actor=user.username, detail=sanitize_url(str(result.get("detail", ""))))
+    await rt.log(f"Tested {result['name']}: {result['state']}", actor=user.username, detail=result.get("detail", ""))
     rt.changed("health")
     return result
 

@@ -31,18 +31,12 @@ from polybot.web.app import CSP, create_app, load_assets
 
 ROOT = Path(__file__).resolve().parents[1]
 PASSWORD = "correct horse battery"
-VERIFIER = hash_password(PASSWORD, iterations=1000)  # the server accepts any count; doctor wants 600k
+VERIFIER = hash_password(PASSWORD)
 FUNDER = to_checksum_address("0x" + "5a" * 20)
 FRIEND = to_checksum_address("0x" + "3c" * 20)
 WRONG_CASE = next(FRIEND[:i] + FRIEND[i].swapcase() + FRIEND[i + 1:] for i in range(2, 42) if FRIEND[i].isalpha())
 SLICES = {"clock", "engine", "account", "inbox", "positions", "orders", "exposure", "scan", "decisions", "wallet", "health", "log"}
 PEER = ("203.0.113.7", 50000)
-
-
-@pytest.fixture(autouse=True)
-def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for name in Settings.model_fields:  # settings must come from the test, not this machine
-        monkeypatch.delenv(name.upper(), raising=False)
 
 
 def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
@@ -218,6 +212,15 @@ PRIVATE = [
 ]
 
 
+async def test_one_runtime_owns_the_data_directory(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)):
+        with pytest.raises(RuntimeError, match="already in use"):
+            async with running(make_settings(tmp_path)):
+                pass
+    async with running(make_settings(tmp_path)):
+        pass
+
+
 async def test_every_private_route_needs_a_session(tmp_path: Path) -> None:
     async with running(make_settings(tmp_path)) as (_, client):
         for method, path in PRIVATE:
@@ -275,6 +278,31 @@ async def test_events_send_every_slice_then_survive_a_failing_one(tmp_path: Path
         assert set(message) == SLICES - {"positions"} and message["clock"]["failed"] == ["positions"]
         overview = (await client.get("/api/overview")).json()
         assert "positions" not in overview and overview["clock"]["failed"] == ["positions"]
+
+
+async def test_invalid_login_never_reflects_the_password_or_uses_a_weak_hash(tmp_path: Path) -> None:
+    weak = VERIFIER.replace("$600000$", "$1000$")
+    async with running(make_settings(tmp_path, dashboard_password_hash=weak)) as (_, client):
+        login = await client.post("/api/auth/login", json={"password": PASSWORD})
+        assert login.status_code == 503
+        invalid = await client.post("/api/auth/login", json={"password": ["private-input"]})
+        assert invalid.status_code == 422 and "private-input" not in invalid.text
+        malformed = await client.post("/api/control/halt", content="{", headers={"Content-Type": "application/json"})
+        assert malformed.status_code == 401
+
+
+async def test_queued_login_attempts_cannot_bypass_the_ip_limit(tmp_path: Path, monkeypatch) -> None:
+    async def wrong(*_):
+        await asyncio.sleep(0.01)
+        return False
+
+    monkeypatch.setattr("polybot.web.api.verify_password_async", wrong)
+    async with running(make_settings(tmp_path)) as (_, client):
+        attempts = await asyncio.gather(*(
+            client.post("/api/auth/login", json={"password": "wrong"}) for _ in range(16)
+        ))
+        assert [r.status_code for r in attempts].count(401) == 8
+        assert [r.status_code for r in attempts].count(429) == 8
 
 
 async def test_spoofed_forwarded_for_is_ignored_from_an_untrusted_peer(tmp_path: Path) -> None:
@@ -614,6 +642,18 @@ def test_hash_password_from_stdin(tmp_path: Path) -> None:
     assert run.returncode == 0 and verifier.startswith("pbkdf2_sha256$600000$")
     assert verify_password(PASSWORD, verifier) and PASSWORD not in run.stdout + run.stderr
     assert run_cli("hash-password", "--password-stdin", cwd=tmp_path, stdin="short\n").returncode == 1
+
+
+def test_init_wallet_refuses_a_symlinked_parent_without_chmod(tmp_path: Path) -> None:
+    parent = tmp_path / "shared"
+    parent.mkdir()
+    parent.chmod(0o755)
+    link = tmp_path / "link"
+    link.symlink_to(parent)
+    result = run_cli("init-wallet", "--keystore", str(link / "wallet.json"), cwd=tmp_path)
+    assert result.returncode != 0
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o755
+    assert not list(parent.iterdir())
 
 
 def test_init_wallet_writes_private_files_and_never_overwrites(tmp_path: Path) -> None:

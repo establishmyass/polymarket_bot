@@ -172,17 +172,9 @@ async def run_with_retries[T](
     raise LLMTransientError("Retry loop terminated unexpectedly")
 
 
-def log_sanitized_http_error(provider: str, url: str, status_code: int, detail: str = "") -> None:
-    """Log upstream HTTP error with sanitized URL and no secret leakage."""
-    safe_url = sanitize_url(url)
-    snippet = detail[:200].replace("\n", " ").strip()
-    logger.warning(
-        "LLM provider=%s url=%s status=%d detail=%s",
-        provider,
-        safe_url,
-        status_code,
-        snippet,
-    )
+def log_sanitized_http_error(provider: str, url: str, status_code: int) -> None:
+    # Providers may echo credentials, prompts or request headers in an error body.
+    logger.warning("LLM provider=%s url=%s status=%d", provider, sanitize_url(url), status_code)
 
 
 class LLMClient(ABC):

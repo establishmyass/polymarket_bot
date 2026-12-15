@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import ipaddress
 import logging
 import re
+import socket
 from html import unescape
 from typing import Any
 from urllib.parse import quote_plus, urljoin, urlsplit
@@ -43,13 +45,15 @@ def is_safe_research_url(
         return False
     try:
         parts = urlsplit(url.strip())
+        if parts.username is not None or parts.password is not None or parts.port == 0:
+            return False
     except ValueError:
         return False
 
     if parts.scheme.lower() not in ("http", "https"):
         return False
-    host = (parts.hostname or "").strip().lower()
-    if not host:
+    host = (parts.hostname or "").strip().rstrip(".").lower()
+    if not host or "%" in host or "\\" in url or any(ch.isspace() for ch in url):
         return False
 
     if allow_private_host and host == allow_private_host.strip().lower():
@@ -61,17 +65,12 @@ def is_safe_research_url(
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        # Domain name (not an IP literal)
-        return True
-
-    return not (
-        ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    )
+        try:
+            # libc also accepts short or integer IPv4 literals.
+            ip = ipaddress.ip_address(socket.inet_aton(host))
+        except (OSError, UnicodeError):
+            return True
+    return ip.is_global and not ip.is_multicast and not ip.is_reserved
 
 
 async def safe_http_get(
@@ -91,36 +90,40 @@ async def safe_http_get(
         if not is_safe_research_url(current_url, allow_private_host=allow_private_host):
             raise ResearchSafetyError(f"Blocked unsafe research URL: {sanitize_url(current_url)}")
 
-        resp = await client.get(
+        async with client.stream(
+            "GET",
             current_url,
             headers=headers,
             params=current_params,
             follow_redirects=False,
-        )
-        current_params = None  # already encoded into Location if redirected
+        ) as resp:
+            current_params = None
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("location", "").strip()
+                if not location:
+                    raise ResearchSafetyError("Redirect response missing Location header")
+                next_url = urljoin(current_url, location)
+                # A provider key or private SearXNG exception belongs to its configured origin.
+                if urlsplit(next_url)[:2] != urlsplit(current_url)[:2]:
+                    raise ResearchSafetyError("Cross-origin research redirect refused")
+                current_url = next_url
+                continue
 
-        if resp.status_code in (301, 302, 303, 307, 308):
-            location = resp.headers.get("location", "").strip()
-            if not location:
-                raise ResearchSafetyError("Redirect response missing Location header")
-            next_url = urljoin(current_url, location)
-            if not is_safe_research_url(next_url, allow_private_host=allow_private_host):
-                raise ResearchSafetyError(
-                    f"Blocked unsafe redirect target: {sanitize_url(next_url)}"
-                )
-            current_url = next_url
-            continue
-
-        content_len = resp.headers.get("content-length")
-        if content_len and content_len.isdigit() and int(content_len) > max_bytes:
-            raise ResearchSafetyError(
-                f"Research payload too large ({content_len} bytes > {max_bytes})"
+            content_len = resp.headers.get("content-length")
+            if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+                raise ResearchSafetyError("Research payload too large")
+            body = bytearray()
+            async for chunk in resp.aiter_bytes():
+                if len(body) + len(chunk) > max_bytes:
+                    raise ResearchSafetyError("Research payload exceeded limit")
+                body.extend(chunk)
+            # aiter_bytes already decoded the HTTP content encoding.
+            decoded_headers = resp.headers.copy()
+            decoded_headers.pop("Content-Encoding", None)
+            decoded_headers.pop("Content-Length", None)
+            return httpx.Response(
+                resp.status_code, headers=decoded_headers, content=bytes(body), request=resp.request
             )
-        if len(resp.content) > max_bytes:
-            raise ResearchSafetyError(
-                f"Research payload exceeded limit ({len(resp.content)} bytes > {max_bytes})"
-            )
-        return resp
 
     raise ResearchSafetyError(f"Too many redirects (> {MAX_REDIRECT_HOPS})")
 
@@ -156,7 +159,8 @@ def parse_rss_entries(
     filter_terms: list[str] | None = None,
 ) -> list[ResearchSnippet]:
     """Parse RSS/Atom XML into safe ResearchSnippet objects (http/https links only)."""
-    parsed = feedparser.parse(xml_bytes)
+    # FeedParser also accepts paths and URLs. Feed bodies must always be treated as data.
+    parsed = feedparser.parse(io.BytesIO(xml_bytes.encode() if isinstance(xml_bytes, str) else xml_bytes))
     feed_title = ""
     if hasattr(parsed, "feed") and isinstance(parsed.feed, dict):
         feed_title = str(parsed.feed.get("title", "")).strip()
@@ -256,6 +260,6 @@ class RssNewsAdapter:
                     )
                 )
             except Exception as exc:
-                logger.warning("Extra RSS feed failed (%s): %s", sanitize_url(feed_url), exc)
+                logger.warning("Extra RSS feed failed (%s): %s", sanitize_url(feed_url), type(exc).__name__)
 
         return results[:max_results]

@@ -122,6 +122,8 @@ class Hub:
                 names, client.dirty = client.dirty, set()
                 client.wake.clear()  # clear before reading so concurrent mutations trigger next pass
                 out, failed = await self.snapshot(sorted(names))
+                if not signed_in() or self.closed:
+                    break
                 if failed:
                     client.dirty.update(failed)  # retry on next pass without killing stream
                 yield out | {"clock": self.clock(failed)}

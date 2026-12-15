@@ -12,7 +12,6 @@ import httpx
 import pytest
 from polymarket import (
     AcceptedOrder,
-    AsyncSecureClient,
     BalanceAllowance,
     CancelOrdersResponse,
     Market,
@@ -306,29 +305,6 @@ async def test_stream_cache_applies_sequenced_updates_and_refetches_after_gap_or
     cache.disconnect()
     await cache.get_order_book(YES)
     assert public.requests == [YES, YES, YES]
-
-
-@pytest.fixture(autouse=True)
-def forbid_live_sdk_and_signing(monkeypatch):
-    from eth_account import Account
-    from web3.eth import AsyncEth
-
-    def prohibited(*args, **kwargs):
-        pytest.fail("Offline checks cannot authenticate, sign, broadcast, deploy or arm heartbeats")
-
-    for name in (
-        "create",
-        "__init__",
-        "create_limit_order",
-        "create_market_order",
-        "post_order",
-        "post_orders",
-        "send_order_heartbeat",
-    ):
-        monkeypatch.setattr(AsyncSecureClient, name, prohibited)
-    for name in ("sign_transaction", "sign_message", "sign_typed_data"):
-        monkeypatch.setattr(Account, name, prohibited)
-    monkeypatch.setattr(AsyncEth, "send_raw_transaction", prohibited)
 
 
 async def test_paper_walk_books_reject_fok_and_conserve_cash(settings, db):

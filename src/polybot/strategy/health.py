@@ -84,7 +84,7 @@ class HealthDiagnostics:
                 ok=ok,
                 status="ok" if ok else "degraded",
                 detail=(
-                    "SQLite WAL + foreign keys active"
+                    "SQLite wal journal and foreign keys active"
                     if ok
                     else f"Unexpected SQLite pragmas: {pragmas}"
                 ),
@@ -95,7 +95,7 @@ class HealthDiagnostics:
                 name="database",
                 ok=False,
                 status="error",
-                detail=f"SQLite error: {exc}",
+                detail=f"SQLite error: {type(exc).__name__}",
             )
 
     async def check_polygon_rpc(self) -> ComponentHealth:
@@ -135,7 +135,7 @@ class HealthDiagnostics:
                 else:
                     errors.append(f"{safe}: missing result")
             except Exception as exc:
-                errors.append(f"{safe}: {exc}")
+                errors.append(f"{safe}: {type(exc).__name__}")
 
         comp = ComponentHealth(
             name="polygon_rpc",
@@ -158,7 +158,7 @@ class HealthDiagnostics:
             if not gamma_ok:
                 details.append(f"Gamma HTTP {r_gamma.status_code}")
         except Exception as exc:
-            details.append(f"Gamma unreachable: {exc}")
+            details.append(f"Gamma unreachable: {type(exc).__name__}")
 
         try:
             r_clob = await self._client.get(POLYMARKET_CLOB_PING_URL)
@@ -166,7 +166,7 @@ class HealthDiagnostics:
             if not clob_ok:
                 details.append(f"CLOB HTTP {r_clob.status_code}")
         except Exception as exc:
-            details.append(f"CLOB unreachable: {exc}")
+            details.append(f"CLOB unreachable: {type(exc).__name__}")
 
         ok = gamma_ok and clob_ok
         comp = ComponentHealth(
@@ -185,12 +185,12 @@ class HealthDiagnostics:
             resp = await self._client.get(GEOBLOCK_URL)
             resp.raise_for_status()
             data = resp.json()
-            if not isinstance(data, dict) or "blocked" not in data:
+            if not isinstance(data, dict) or type(data.get("blocked")) is not bool:
                 comp = ComponentHealth(
                     name="geoblock",
                     ok=False,
                     status="unverified",
-                    detail="Geoblock response missing 'blocked' field",
+                    detail="Unverified geoblock response",
                 )
             else:
                 blocked = bool(data.get("blocked"))
@@ -211,7 +211,7 @@ class HealthDiagnostics:
                 name="geoblock",
                 ok=False,
                 status="unverified",
-                detail=f"Geoblock check failed: {exc}",
+                detail=f"Geoblock check failed: {type(exc).__name__}",
             )
         self._last_geoblock = comp
         return comp

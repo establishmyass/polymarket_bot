@@ -83,16 +83,16 @@ class AnthropicLLMClient(LLMClient):
         async def _attempt() -> dict[str, Any]:
             resp = await self._client.post(url, headers=self._headers(), json=payload)
             if resp.status_code in TRANSIENT_HTTP_STATUSES or resp.status_code == 529:
-                log_sanitized_http_error(self.provider_name, url, resp.status_code, resp.text)
+                log_sanitized_http_error(self.provider_name, url, resp.status_code)
                 raise LLMTransientError(f"Anthropic transient HTTP {resp.status_code}")
             if resp.status_code in (400, 422):
-                log_sanitized_http_error(self.provider_name, url, resp.status_code, resp.text)
+                log_sanitized_http_error(self.provider_name, url, resp.status_code)
                 raise LLMRequestRejectedError(
                     f"Anthropic rejected request ({resp.status_code})",
                     status_code=resp.status_code,
                 )
             if resp.status_code >= 400:
-                log_sanitized_http_error(self.provider_name, url, resp.status_code, resp.text)
+                log_sanitized_http_error(self.provider_name, url, resp.status_code)
                 raise LLMError(f"Anthropic HTTP {resp.status_code}")
             try:
                 data = resp.json()

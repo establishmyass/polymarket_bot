@@ -40,7 +40,12 @@ from polybot.models import (
 )
 from polybot.polymarket.book import Number, decimal
 from polybot.polymarket.execution import pending_cash
-from polybot.security import resolve_password_verifier, verify_password_async
+from polybot.security import (
+    check_secret_path,
+    read_secret_file,
+    resolve_password_verifier,
+    verify_password_async,
+)
 
 # Reviewed Polygon proxies: https://docs.polymarket.com/resources/contracts
 CHAIN_ID = 137
@@ -84,30 +89,10 @@ CONTRACTS = {
 SCALE = 1_000_000
 
 
-def _check_path(path: Path) -> None:
-    if any(p.is_symlink() for p in (path, *path.parents)):
-        raise OSError("Refusing a symlink in the secret path")
-
-
-def _secret(path: Path) -> str:
-    _check_path(path)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, encoding="utf-8") as stream:
-        info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)
-            or info.st_nlink != 1
-        ):
-            raise PermissionError("Secrets must be regular owner-only files")
-        return stream.read(65536)
-
-
 def _password(settings: Settings, password: str | None) -> str:
     if password is None:
         password = (
-            _secret(Path(settings.wallet_password_file)).rstrip("\r\n")
+            read_secret_file(Path(settings.wallet_password_file)).rstrip("\r\n")
             if settings.wallet_password_file
             else os.getenv("WALLET_PASSWORD", "")
         )
@@ -119,7 +104,7 @@ def _password(settings: Settings, password: str | None) -> str:
 def create_keystore(settings: Settings, password: str | None = None) -> str:
     """Explicit setup only. Atomic no-replace publication, including concurrent setup."""
     path = settings.keystore_path
-    _check_path(path)
+    check_secret_path(path)
     if path.exists():
         raise FileExistsError("Refusing to replace an existing wallet")
     password = _password(settings, password)
@@ -164,7 +149,7 @@ def create_keystore(settings: Settings, password: str | None = None) -> str:
 def load_wallet(settings: Settings, password: str | None = None) -> LocalAccount:
     """Unlock an existing key. Corruption never selects a different credential."""
     path = settings.keystore_path
-    _check_path(path)
+    check_secret_path(path)
     if not path.exists():
         if (
             settings.polymarket_private_key
@@ -178,7 +163,7 @@ def load_wallet(settings: Settings, password: str | None = None) -> LocalAccount
         raise FileNotFoundError("Wallet keystore missing. Use explicit setup to create a wallet.")
     if stat.S_IMODE(path.parent.stat().st_mode) != 0o700:
         raise PermissionError("Wallet directory must have mode 0700")
-    data = _secret(path)
+    data = read_secret_file(path)
     password = _password(settings, password)
     try:
         keystore = json.loads(data)
@@ -449,7 +434,7 @@ class WalletChain:
         for suffix in ("", "-wal", "-shm"):
             path = Path(str(db.db_path) + suffix)
             if path.exists():
-                _check_path(path)
+                check_secret_path(path)
                 os.chmod(path, 0o600, follow_symlinks=False)
 
     def _check_live(self) -> None:
@@ -852,9 +837,7 @@ class WalletChain:
             self.settings.dashboard_password_hash,
             self.settings.dashboard_password,
         )
-        if int(verifier.split("$")[1]) < 600000 or not await verify_password_async(
-            password, verifier
-        ):
+        if not await verify_password_async(password, verifier):
             raise PermissionError("Dashboard password re-entry required")
         if not await claim_withdrawal(self.db, withdrawal_id, TradingMode.LIVE):
             return False

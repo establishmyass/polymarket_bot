@@ -8,19 +8,24 @@ arrive without the ``SameSite=Strict`` cookie) still load the page. Everything e
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
+import os
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from polybot.config import Settings
 from polybot.db import Database
-from polybot.web.api import Runtime, Trader, TradeRefused, refused, router
+from polybot.security import check_secret_path
+from polybot.web.api import Runtime, Trader, TradeRefused, guard, refused, router
 
 STATIC = Path(__file__).parent / "static"
 CSP = (
@@ -74,6 +79,15 @@ class SecurityHeaders:
                     headers["Cache-Control"] = "no-store"
             await send(message)
 
+        # Check access before FastAPI attempts to decode even a malformed request body.
+        if api and (scope["method"], scope["path"]) != ("POST", "/api/auth/login"):
+            request = Request(scope)
+            try:
+                request.state.session = await guard(request, request.app.state.rt)
+            except HTTPException as exc:
+                error = JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+                await error(scope, receive, send_with_headers)
+                return
         await self.app(scope, receive, send_with_headers)
 
 
@@ -97,33 +111,50 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         db = Database(settings.db_path, paper_starting_balance_usd=settings.paper_starting_balance_usd)
-        await db.connect()
+        check_secret_path(settings.data_path)
+        settings.data_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lease = os.open(settings.data_path, os.O_DIRECTORY | os.O_NOFOLLOW)
         rt = None
         try:
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("Trading data directory is already in use") from None
+            for suffix in ("", "-wal", "-shm"):
+                check_secret_path(Path(str(settings.db_path) + suffix))
+            await db.connect()
             rt = await Runtime.open(settings, db, build=build)
+            if rt.mode == "live" and rt.verifier is None:
+                raise RuntimeError("A working dashboard password is required for live mode")
             app.state.rt = rt
             if trader_factory is not None:
                 rt.trader = trader_factory(rt)
                 await rt.trader.start()
             yield
         finally:
-            if rt is not None:
-                rt.hub.close()
-                if rt.trader is not None:
-                    await rt.trader.stop()
-            await db.close()
+            try:
+                if rt is not None:
+                    rt.hub.close()
+                    if rt.trader is not None:
+                        await rt.trader.stop()
+            finally:
+                os.close(lease)
+                await db.close()
 
     app = FastAPI(
         title="polybot",
         lifespan=lifespan,
-        debug=debug,
-        docs_url="/docs" if debug else None,
-        redoc_url="/redoc" if debug else None,
-        openapi_url="/openapi.json" if debug else None,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
     )
     app.add_middleware(SecurityHeaders)
     app.add_exception_handler(TradeRefused, refused)
     app.include_router(router)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid_input(_request: Request, _exc: RequestValidationError) -> JSONResponse:
+        return JSONResponse({"detail": "Invalid input. Check the supplied values."}, status_code=422)
 
     @app.get("/healthz", include_in_schema=False)
     async def healthz() -> dict[str, object]:

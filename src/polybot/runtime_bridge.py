@@ -601,7 +601,7 @@ class BotTrader:
                 actor="dashboard",
             )
         except (ValueError, RuntimeError, KeyError) as exc:
-            raise TradeRefused(str(exc)) from exc
+            raise TradeRefused(f"Operation could not settle ({type(exc).__name__}). Check the ledger.") from None
         pnl = closed["realized_pnl_usd"] - position["realized_pnl_usd"]
         proceeds = position["cost_basis_usd"] + pnl
         fee = closed["fees_paid_usd"] - position["fees_paid_usd"]
@@ -617,7 +617,7 @@ class BotTrader:
         try:
             res = await self.engine.manual_merge_pair(str(legs[0]["id"]), actor="dashboard")
         except (ValueError, KeyError) as exc:
-            raise TradeRefused(str(exc)) from exc
+            raise TradeRefused(f"Operation could not settle ({type(exc).__name__}). Check the ledger.") from None
         if not res.merged:
             raise TradeRefused(res.reason or "Could not merge pair.")
         return {"pairs": res.merged_shares, "proceeds": res.proceeds_usd}
@@ -663,7 +663,7 @@ class BotTrader:
             self.engine.mode = restored.mode
             if self._auto_start_loops:
                 await self.engine.start()
-            raise TradeRefused(f"Could not connect in {mode} mode: {exc}") from exc
+            raise TradeRefused(f"Could not connect in {mode} mode ({type(exc).__name__}).") from None
 
         self.adapter = new_adapter
         self.engine.adapter = new_adapter

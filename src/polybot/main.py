@@ -60,7 +60,7 @@ def serve(settings: Settings, *, debug: bool = False) -> None:
         port=settings.port,
         proxy_headers=True,
         # Only the verified proxy may set the client address; never "*".
-        forwarded_allow_ips=",".join(sorted(settings.trusted_proxies)) or "127.0.0.1",
+        forwarded_allow_ips=",".join(sorted(settings.trusted_proxies)),
         server_header=False,
         timeout_graceful_shutdown=GRACE_SECONDS,
         log_level="debug" if debug else "info",

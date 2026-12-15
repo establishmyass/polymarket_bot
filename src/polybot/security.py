@@ -9,6 +9,7 @@ import hmac
 import ipaddress
 import os
 import secrets
+import stat
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Collection
@@ -49,8 +50,8 @@ def hash_password(password: str, iterations: int = DEFAULT_PBKDF2_ITERATIONS) ->
     """
     if not password or not password.strip():
         raise ValueError("Password must be non-empty")
-    if iterations < 1:
-        raise ValueError("Iterations must be positive")
+    if not DEFAULT_PBKDF2_ITERATIONS <= iterations <= 2**31 - 1:
+        raise ValueError("PBKDF2 requires at least 600,000 iterations")
     salt = secrets.token_bytes(SALT_BYTES)
     dk = hashlib.pbkdf2_hmac(
         "sha256",
@@ -64,22 +65,35 @@ def hash_password(password: str, iterations: int = DEFAULT_PBKDF2_ITERATIONS) ->
     return f"{PBKDF2_SCHEME}${iterations}${salt_b64}${dk_b64}"
 
 
+def _parse_verifier(verifier: str) -> tuple[int, bytes, bytes]:
+    try:
+        scheme, count, encoded_salt, encoded_key = verifier.strip().split("$")
+        iterations = int(count)
+        salt = base64.b64decode(encoded_salt, validate=True)
+        key = base64.b64decode(encoded_key, validate=True)
+        if (
+            scheme == PBKDF2_SCHEME
+            and count.isascii()
+            and count.isdigit()
+            and DEFAULT_PBKDF2_ITERATIONS <= iterations <= 2**31 - 1
+            and len(salt) >= SALT_BYTES
+            and len(key) == DERIVED_KEY_BYTES
+        ):
+            return iterations, salt, key
+    except (ValueError, TypeError):
+        pass
+    raise ValueError(
+        "Invalid DASHBOARD_PASSWORD_HASH. Use PBKDF2-SHA256 with at least 600,000 iterations."
+    )
+
+
 def verify_password(password: str, verifier: str) -> bool:
     """Constant-time verification against a versioned PBKDF2-HMAC-SHA256 verifier."""
     if not password or not verifier:
         return False
-    parts = verifier.strip().split("$")
-    if len(parts) != 4 or parts[0] != PBKDF2_SCHEME:
-        return False
     try:
-        iterations = int(parts[1])
-        if iterations < 1:
-            return False
-        salt = base64.b64decode(parts[2].encode("ascii"), validate=True)
-        expected_dk = base64.b64decode(parts[3].encode("ascii"), validate=True)
-    except (ValueError, TypeError):
-        return False
-    if len(salt) < 8 or len(expected_dk) < 16:
+        iterations, salt, expected_dk = _parse_verifier(verifier)
+    except ValueError:
         return False
     computed = hashlib.pbkdf2_hmac(
         "sha256",
@@ -107,9 +121,7 @@ def resolve_password_verifier(
         else (password_hash or "")
     ).strip()
     if hash_val:
-        parts = hash_val.split("$")
-        if len(parts) != 4 or parts[0] != PBKDF2_SCHEME:
-            raise ValueError("Invalid DASHBOARD_PASSWORD_HASH format")
+        _parse_verifier(hash_val)
         return hash_val
 
     plain_val = (
@@ -128,6 +140,27 @@ def resolve_password_verifier(
 # ---------------------------------------------------------------------------
 
 
+def check_secret_path(path: Path) -> None:
+    if any(p.is_symlink() for p in (path, *path.parents)):
+        raise OSError("Refusing a symlink in the secret path")
+
+
+def read_secret_file(path: Path) -> str:
+    check_secret_path(path)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)
+            or info.st_nlink != 1
+            or info.st_size > 65536
+        ):
+            raise PermissionError("Secrets must be regular owner-only files")
+        return stream.read(65536)
+
+
 def load_or_create_session_secret(
     secret_path: Path,
     configured_secret: str | SecretStr | None = None,
@@ -138,29 +171,22 @@ def load_or_create_session_secret(
         if isinstance(configured_secret, SecretStr)
         else (configured_secret or "")
     ).strip()
-    if raw:
-        return raw.encode("utf-8")
-
-    if secret_path.is_symlink():
-        raise OSError(f"Refusing to read symlinked session secret: {secret_path}")
-    if secret_path.exists():
-        content = secret_path.read_text(encoding="utf-8").strip()
-        if content:
-            return content.encode("utf-8")
-
-    secret_path.parent.mkdir(parents=True, exist_ok=True)
-    generated = secrets.token_hex(32)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    fd = os.open(secret_path, flags, 0o600)
-    try:
-        os.write(fd, (generated + "\n").encode("utf-8"))
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.chmod(secret_path, 0o600)
-    return generated.encode("utf-8")
+    if not raw:
+        check_secret_path(secret_path)
+        secret_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            fd = os.open(secret_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            raw = read_secret_file(secret_path).strip()
+        else:
+            raw = secrets.token_hex(32)
+            with os.fdopen(fd, "w", encoding="ascii") as stream:
+                stream.write(raw + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+    if len(raw.encode()) < 32:
+        raise ValueError("Session secret is missing or shorter than 32 bytes")
+    return raw.encode()
 
 
 # ---------------------------------------------------------------------------
@@ -243,7 +269,7 @@ class SessionManager:
         if not cookie_value or "." not in cookie_value:
             return None
         session_id, provided_sig = cookie_value.rsplit(".", 1)
-        if not session_id or not provided_sig:
+        if not session_id.isascii() or not provided_sig.isascii() or len(provided_sig) != 64:
             return None
         expected_sig = self._sign_session_id(session_id)
         if not hmac.compare_digest(provided_sig, expected_sig):
@@ -254,7 +280,7 @@ class SessionManager:
             return None
 
         ts = time.time() if now is None else now
-        if ts > record.abs_expires_at or ts > record.idle_expires_at:
+        if ts >= record.abs_expires_at or ts >= record.idle_expires_at:
             self._sessions.pop(session_id, None)
             return None
 
@@ -269,7 +295,7 @@ class SessionManager:
         if record is None:
             return False
         ts = time.time() if now is None else now
-        if ts > record.abs_expires_at or ts > record.idle_expires_at:
+        if ts >= record.abs_expires_at or ts >= record.idle_expires_at:
             self._sessions.pop(session_id, None)
             return False
         return True
@@ -293,9 +319,9 @@ class SessionManager:
             hashlib.sha256,
         ).hexdigest()
 
-    def verify_csrf_token(self, session_id: str, token: str | None) -> bool:
+    def verify_csrf_token(self, session_id: str, token: str | None, *, now: float | None = None) -> bool:
         """Verify that ``token`` matches the active session's bound CSRF token."""
-        if not token or not session_id or session_id not in self._sessions:
+        if not token or not token.isascii() or not self.is_session_active(session_id, now=now):
             return False
         expected = self.generate_csrf_token(session_id)
         return hmac.compare_digest(token.strip(), expected)

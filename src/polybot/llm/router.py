@@ -258,12 +258,12 @@ class FallbackLLMRouter:
                 "Primary LLM (%s/%s) failed: %s",
                 self.primary.provider_name,
                 self.primary.model_name,
-                exc,
+                type(exc).__name__,
             )
 
         if self.fallback is None:
-            self._record_failure(str(primary_err))
-            raise LLMError(f"Primary LLM failed with no fallback configured: {primary_err}") from primary_err
+            self._record_failure(type(primary_err).__name__)
+            raise LLMError(f"Primary LLM failed with no fallback configured: {self.last_error}") from None
 
         try:
             result = await self.fallback.forecast(
@@ -277,9 +277,9 @@ class FallbackLLMRouter:
             self._record_success(result)
             return result
         except (LLMError, httpx.HTTPError) as fallback_exc:
-            msg = f"Primary ({primary_err}) and fallback ({fallback_exc}) both failed"
+            msg = f"Primary ({type(primary_err).__name__}) and fallback ({type(fallback_exc).__name__}) both failed"
             self._record_failure(msg)
-            raise LLMError(msg) from fallback_exc
+            raise LLMError(msg) from None
 
     def _record_success(self, result: ForecastResult) -> None:
         self.last_call_at = datetime.now(UTC)

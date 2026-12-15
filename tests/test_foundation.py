@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import sys
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -187,6 +188,11 @@ async def test_pbkdf2_password_hashing_and_verification(tmp_path: Path) -> None:
     assert verify_password("wrong-password", verifier) is False
     assert verify_password("SuperSecret!2026", "bad$format") is False
     assert verify_password("", verifier) is False
+    with pytest.raises(ValueError):
+        hash_password("shortcuts", iterations=599999)
+    with pytest.raises(ValueError):
+        resolve_password_verifier(verifier.replace("$600000$", "$599999$"), None)
+    assert not verify_password("SuperSecret!2026", verifier.replace("$600000$", "$999999999999$"))
 
     # Ephemeral verifier resolution from plaintext
     ephemeral = resolve_password_verifier(None, "temp-pass-123")
@@ -218,17 +224,21 @@ def test_session_manager_rotation_revocation_ttl_and_csrf() -> None:
 
     # CSRF token bound to session_id
     csrf1 = mgr.generate_csrf_token(rec1.session_id)
-    assert mgr.verify_csrf_token(rec1.session_id, csrf1) is True
-    assert mgr.verify_csrf_token(rec1.session_id, "forged-token") is False
+    assert mgr.verify_csrf_token(rec1.session_id, csrf1, now=1020.0) is True
+    assert mgr.verify_csrf_token(rec1.session_id, "forged-token", now=1020.0) is False
 
     # Rotation on re-login invalidates previous session
     rec2, cookie2 = mgr.create_session("admin", previous_session_id=rec1.session_id, now=1020.0)
     assert rec2.session_id != rec1.session_id
     assert mgr.verify_session_cookie(cookie1, now=1025.0) is None
-    assert mgr.verify_csrf_token(rec1.session_id, csrf1) is False
-    assert mgr.verify_csrf_token(rec2.session_id, csrf1) is False
+    assert mgr.verify_csrf_token(rec1.session_id, csrf1, now=1020.0) is False
+    assert mgr.verify_csrf_token(rec2.session_id, csrf1, now=1020.0) is False
     csrf2 = mgr.generate_csrf_token(rec2.session_id)
-    assert mgr.verify_csrf_token(rec2.session_id, csrf2) is True
+    assert mgr.verify_csrf_token(rec2.session_id, csrf2, now=1020.0) is True
+
+    assert not mgr.verify_csrf_token(rec2.session_id, "é", now=1020.0)
+    assert not mgr.verify_session_cookie("é." + "a" * 64, now=1020.0)
+    assert not mgr.verify_csrf_token(rec2.session_id, csrf2, now=1080.0)
 
     # Idle expiry enforced
     assert mgr.verify_session_cookie(cookie2, now=1020.0 + 61.0) is None
@@ -244,6 +254,46 @@ def test_session_manager_rotation_revocation_ttl_and_csrf() -> None:
     assert flags["samesite"] == "strict"
     assert flags["secure"] is True
     assert flags["path"] == "/"
+
+
+def test_session_secret_rejects_links_permissive_or_truncated_files(tmp_path: Path) -> None:
+    path = tmp_path / "session.secret"
+    path.write_text("a" * 64)
+    path.chmod(0o644)
+    with pytest.raises(PermissionError):
+        load_or_create_session_secret(path)
+    path.chmod(0o600)
+    linked = tmp_path / "another.secret"
+    linked.hardlink_to(path)
+    with pytest.raises(PermissionError):
+        load_or_create_session_secret(linked)
+    linked.unlink()
+    path.write_text("")
+    with pytest.raises(ValueError):
+        load_or_create_session_secret(path)
+    assert not path.read_bytes()
+
+
+def test_redaction_covers_fresh_exception_chain_http_queries_and_stack_info() -> None:
+    secret = "actual-private-credential"
+    try:
+        try:
+            raise ValueError(f"https://user:pass@test.invalid/key/{secret}")
+        except ValueError as cause:
+            raise RuntimeError("Bearer UnconfiguredToken9876") from cause
+    except RuntimeError:
+        record = logging.LogRecord(
+            "uvicorn.access", logging.ERROR, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+            ("peer", "GET", "/api/log?key=private-query", "1.1", 500),
+            sys.exc_info(), sinfo=f"stack {secret}",
+        )
+    assert RedactingLogFilter([secret]).filter(record)
+    output = logging.Formatter().format(record)
+    for value in (secret, "UnconfiguredToken9876", "private-query", "user:pass"):
+        assert value not in output
+    assert "RuntimeError" in output
+    assert "short-token" not in sanitize_url("https://example.test/hook/short-token")
+    assert "password" not in sanitize_url("https://login:password@example.test:bad/token")
 
 
 async def test_login_rate_limiter_trusted_proxy_and_lockout() -> None:

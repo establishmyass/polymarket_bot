@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import re
 from collections.abc import Sequence
@@ -9,19 +10,19 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from polybot.models import LLMProviderKind, TradingMode, WalletType
 
-_PRIVATE_KEY_RE = re.compile(r"\b0x[a-fA-F0-9]{64}\b")
+_PRIVATE_KEY_RE = re.compile(r"(?i)\b0x[a-f0-9]{64,}\b")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
 _TELEGRAM_TOKEN_RE = re.compile(r"\bbot\d{6,}:[A-Za-z0-9_-]{20,}\b")
-_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
-_SENSITIVE_PATH_SEGMENT_RE = re.compile(
-    r"(?i)(/(?:v[0-9]+|api|webhooks|hooks|rpc|token|key|keys)/)([^/?#]+)"
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_CREDENTIAL_RE = re.compile(
+    r"""(?i)(\b(?:password|private[_-]?key|(?:x-)?api[_-]?key|x-csrf-token|poly_signature|"""
+    r"""poly_api_key|poly_passphrase|signature|raw_signed_hex|polybot_session)\b['"]?\s*[:=]\s*['"]?)[^\s'",;}]+"""
 )
-_HEX_OR_SECRET_SEGMENT_RE = re.compile(r"/[A-Za-z0-9_-]{24,}(?=/|$)")
 
 
 def mask_secret_value(value: str | SecretStr | None) -> str:
@@ -41,20 +42,25 @@ def sanitize_url(url: str) -> str:
         return ""
     try:
         parts = urlsplit(url)
+        host = parts.hostname
+        port = parts.port
     except ValueError:
         return "[REDACTED_URL]"
-    if not parts.scheme or not parts.hostname:
-        return url
-    host = parts.hostname
-    if parts.port:
-        host = f"{host}:{parts.port}"
-    path = parts.path or ""
-    path = _TELEGRAM_TOKEN_RE.sub("bot[REDACTED]", path)
-    path = _SENSITIVE_PATH_SEGMENT_RE.sub(r"\1[REDACTED]", path)
-    path = _HEX_OR_SECRET_SEGMENT_RE.sub("/[REDACTED]", path)
-    if parts.query:
-        return f"{parts.scheme}://{host}{path}?[REDACTED]"
-    return f"{parts.scheme}://{host}{path}"
+    if not host or parts.scheme not in ("http", "https"):
+        return "[REDACTED_URL]"
+    if ":" in host:
+        host = f"[{host}]"
+    if port:
+        host = f"{host}:{port}"
+    path = parts.path
+    if path.startswith("/bot") and host == "api.telegram.org":
+        path = "/bot[REDACTED]"
+    elif path not in ("", "/"):
+        version = re.match(r"^/v[0-9]+(?=/|$)", path)
+        prefix = version.group(0) if version else ""
+        path = prefix if path == prefix else prefix + "/[REDACTED]"
+    query = "?[REDACTED]" if parts.query else ""
+    return f"{parts.scheme}://{host}{path}{query}"
 
 
 def _secret_str_val(secret: SecretStr | None) -> str:
@@ -71,6 +77,7 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
         hide_input_in_errors=True,
+        allow_inf_nan=False,
     )
 
     # --- Deployment & Web Dashboard ------------------------------------------
@@ -217,14 +224,21 @@ class Settings(BaseSettings):
     def session_secret_path(self) -> Path:
         return self.data_path / "session.secret"
 
+    @field_validator("forwarded_allow_ips")
+    @classmethod
+    def validate_forwarded_peers(cls, value: str) -> str:
+        peers = []
+        for entry in value.split(","):
+            if entry.strip():
+                address = ipaddress.ip_address(entry.strip())
+                if address.is_unspecified or address.is_multicast:
+                    raise ValueError("Set FORWARDED_ALLOW_IPS to individual verified proxy peers")
+                peers.append(str(address))
+        return ",".join(peers)
+
     @property
     def trusted_proxies(self) -> set[str]:
-        proxies: set[str] = set()
-        for entry in self.forwarded_allow_ips.split(","):
-            val = entry.strip()
-            if val and val != "*":
-                proxies.add(val)
-        return proxies
+        return set(self.forwarded_allow_ips.split(",")) - {""}
 
     @property
     def is_secure_cookie(self) -> bool:
@@ -313,7 +327,7 @@ class Settings(BaseSettings):
             "readonly": {
                 "trading_mode": self.trading_mode.value,
                 "caddy_domain": self.caddy_domain,
-                "public_origin": self.public_origin,
+                "public_origin": sanitize_url(self.public_origin),
                 "caddy_mode": self.caddy_mode,
                 "dashboard_username": self.dashboard_username,
                 "has_password_hash": bool(_secret_str_val(self.dashboard_password_hash)),
@@ -373,6 +387,7 @@ class RedactingLogFilter(logging.Filter):
             if secret in out:
                 out = out.replace(secret, "[REDACTED]")
         out = _PRIVATE_KEY_RE.sub("[REDACTED_KEY]", out)
+        out = _CREDENTIAL_RE.sub(r"\1[REDACTED]", out)
         out = _BEARER_RE.sub("Bearer [REDACTED]", out)
         out = _TELEGRAM_TOKEN_RE.sub("bot[REDACTED]", out)
         out = _URL_RE.sub(lambda m: sanitize_url(m.group(0)), out)
@@ -386,13 +401,15 @@ class RedactingLogFilter(logging.Filter):
         return self.scrub_text(str(value))
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if isinstance(record.msg, str):
-            record.msg = self.scrub_text(record.msg)
         if record.args:
             if isinstance(record.args, dict):
                 record.args = {k: self._scrub_arg(v) for k, v in record.args.items()}
             elif isinstance(record.args, tuple):
                 record.args = tuple(self._scrub_arg(v) for v in record.args)
+                if record.name == "uvicorn.access" and len(record.args) == 5:
+                    peer, method, target, version, status = record.args
+                    if isinstance(target, str) and "?" in target:
+                        record.args = (peer, method, target.split("?", 1)[0] + "?[REDACTED]", version, status)
             else:
                 record.args = self._scrub_arg(record.args)
         try:
@@ -405,8 +422,14 @@ class RedactingLogFilter(logging.Filter):
         except Exception:
             record.msg = self.scrub_text(str(record.msg))
             record.args = ()
+        if record.exc_info:
+            # Format before handlers do it. Otherwise exception chains bypass message redaction.
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+            record.exc_info = None
         if record.exc_text:
             record.exc_text = self.scrub_text(record.exc_text)
+        if record.stack_info:
+            record.stack_info = self.scrub_text(record.stack_info)
         return True
 
 
@@ -415,6 +438,8 @@ def install_log_redaction(
     logger_names: Sequence[str] | None = None,
 ) -> RedactingLogFilter:
     """Attach RedactingLogFilter to the root logger, its handlers, and named loggers."""
+    if logger_names is None and not logging.getLogger().handlers:
+        logging.basicConfig()
     log_filter = RedactingLogFilter(settings.collect_secret_values())
     targets = list(logger_names) if logger_names is not None else [
         "",

@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
-import json
 import os
 import re
 import secrets
@@ -22,9 +21,14 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from polybot.config import Settings
+from polybot.config import Settings, install_log_redaction
 from polybot.models import ComponentHealth, DoctorReport, TradingMode
-from polybot.security import DEFAULT_PBKDF2_ITERATIONS, PBKDF2_SCHEME, hash_password
+from polybot.security import (
+    check_secret_path,
+    hash_password,
+    read_secret_file,
+    resolve_password_verifier,
+)
 
 TEMPLATES = {
     "Caddyfile.template": "Caddyfile",
@@ -41,14 +45,14 @@ DEFAULT_IMAGE = "localhost/polymarket-bot:latest"
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="polybot", description="Polymarket trading bot with a web console.")
     sub = parser.add_subparsers(dest="command", metavar="command")
-    run = sub.add_parser("run", help="serve the web console (the default)")
-    run.add_argument("--debug", action="store_true", help="debug logging and /docs")
+    run = sub.add_parser("run", aliases=["serve"], help="serve the web console (the default)")
+    run.add_argument("--debug", action="store_true", help="enable debug logging")
     doctor = sub.add_parser("doctor", help="check configuration and connections; changes and signs nothing")
     doctor.add_argument("--offline", action="store_true", help="skip the network checks")
     doctor.add_argument("--json", action="store_true", help="print the report as JSON")
     hp = sub.add_parser("hash-password", help="print a PBKDF2 hash for DASHBOARD_PASSWORD_HASH")
     hp.add_argument("--password-stdin", action="store_true", help="read the password from standard input")
-    wallet = sub.add_parser("init-wallet", help="create an encrypted wallet key file (explicit opt-in)")
+    wallet = sub.add_parser("init-wallet", aliases=["generate-wallet"], help="create an encrypted wallet key file (explicit opt-in)")
     wallet.add_argument("--keystore", help="key file to create (default: WALLET_KEYSTORE_PATH or DATA_DIR/wallet.json)")
     wallet.add_argument("--password-file", help="passphrase file; created with a random passphrase if missing")
     wallet.add_argument("--print-private-key", action="store_true", help="also print the private key; only on an offline machine")
@@ -73,9 +77,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Configuration is invalid:\n{exc}", file=sys.stderr)
         return 2
     if command == "doctor":
+        install_log_redaction(settings)
         return cmd_doctor(settings, offline=args.offline, as_json=args.json)
-    if command == "init-wallet":
-        return cmd_init_wallet(settings, args)
+    if command in ("init-wallet", "generate-wallet"):
+        try:
+            return cmd_init_wallet(settings, args)
+        except (ValueError, OSError) as exc:
+            print(f"Wallet setup failed ({type(exc).__name__}). Check the file paths and owner-only permissions.", file=sys.stderr)
+            return 1
     from polybot.main import serve
 
     serve(settings, debug=getattr(args, "debug", False))
@@ -112,23 +121,27 @@ def _write_new(path: Path, text: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 def cmd_init_wallet(settings: Settings, args: argparse.Namespace) -> int:
-    from eth_account import Account
+    from polybot.polymarket.wallet_chain import create_keystore, load_wallet
 
     keystore = Path(args.keystore) if args.keystore else settings.keystore_path
     password_file = Path(args.password_file or settings.wallet_password_file.strip() or keystore.with_name("wallet.password"))
-    if keystore.exists() or keystore.is_symlink():
+    check_secret_path(keystore)
+    check_secret_path(password_file)
+    if password_file.absolute() == keystore.absolute():
+        raise ValueError("Passphrase and keystore paths must be distinct")
+    if keystore.exists():
         print(f"{keystore} already exists. Nothing was changed; move it away first if you really want a new wallet.", file=sys.stderr)
         return 1
     keystore.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(keystore.parent, 0o700)
+    if keystore.parent.stat().st_mode & 0o077:
+        raise PermissionError("Wallet directory must have mode 0700")
     if password_file.exists():
-        if password_file.stat().st_mode & 0o077:
-            print(f"{password_file} is readable by others; run chmod 600 on it first.", file=sys.stderr)
-            return 1
-        passphrase = password_file.read_text(encoding="utf-8").strip()
+        passphrase = read_secret_file(password_file).rstrip("\r\n")
         if len(passphrase) < 12:
             print(f"{password_file} holds a passphrase shorter than 12 characters.", file=sys.stderr)
             return 1
@@ -136,17 +149,17 @@ def cmd_init_wallet(settings: Settings, args: argparse.Namespace) -> int:
         password_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         passphrase = secrets.token_urlsafe(32)
         _write_new(password_file, passphrase + "\n")
-    account = Account.create()
-    _write_new(keystore, json.dumps(Account.encrypt(account.key, passphrase)))
-    groups = " ".join([account.address[:2], *re.findall(".{1,4}", account.address[2:])])
+    settings.wallet_keystore_path = str(keystore)
+    address = create_keystore(settings, passphrase)
+    groups = " ".join([address[:2], *re.findall(".{1,4}", address[2:])])
     print(f"Created {keystore} (mode 0600), encrypted with the passphrase in {password_file}.")
-    print(f"Address: {account.address}")
+    print(f"Address: {address}")
     print(f"         {groups}")
     print("Put these in .env, then restart:")
-    print(f"  WALLET_KEYSTORE_PATH={keystore}\n  WALLET_PASSWORD_FILE={password_file}\n  POLYMARKET_FUNDER_ADDRESS={account.address}")
+    print(f"  WALLET_KEYSTORE_PATH={keystore}\n  WALLET_PASSWORD_FILE={password_file}\n  POLYMARKET_FUNDER_ADDRESS={address}")
     print("Back up both files. Anyone with both can spend from this wallet.")
     if args.print_private_key:
-        print(f"Private key (keep it offline): {account.key.hex()}")
+        print(f"Private key (keep it offline): {load_wallet(settings, passphrase).key.hex()}")
     return 0
 
 
@@ -238,7 +251,8 @@ def _check(name: str, ok: bool, detail: str, *, status: str | None = None, fatal
 
 
 def _private(path: Path) -> bool:
-    return not (path.stat().st_mode & 0o077)
+    return (not path.is_symlink() and path.is_file() and path.stat().st_uid == os.getuid()
+            and path.stat().st_nlink == 1 and not path.stat().st_mode & 0o077)
 
 
 def _wal_check(data: Path) -> ComponentHealth:
@@ -286,19 +300,22 @@ def _password_check(settings: Settings) -> ComponentHealth:
         if settings.dashboard_password and settings.dashboard_password.get_secret_value().strip():
             return _check("Dashboard password", False, "only DASHBOARD_PASSWORD is set; store a hash instead (polybot hash-password)")
         return _check("Dashboard password", False, "not set, so nobody can sign in; run ./setup.sh or polybot hash-password")
-    parts = value.split("$")
-    if len(parts) != 4 or parts[0] != PBKDF2_SCHEME or not parts[1].isdigit():
-        return _check("Dashboard password", False, "DASHBOARD_PASSWORD_HASH is not a pbkdf2_sha256 hash", fatal=True)
-    if int(parts[1]) < DEFAULT_PBKDF2_ITERATIONS:
-        return _check("Dashboard password", False, f"hash uses {parts[1]} iterations; make a new one (needs {DEFAULT_PBKDF2_ITERATIONS:,})")
-    return _check("Dashboard password", True, f"PBKDF2-SHA256, {int(parts[1]):,} iterations")
+    try:
+        resolve_password_verifier(value, None)
+    except ValueError as exc:
+        return _check("Dashboard password", False, str(exc), fatal=True)
+    return _check("Dashboard password", True, f"PBKDF2-SHA256, {int(value.split('$')[1]):,} iterations")
 
 
 def _files_check(settings: Settings) -> list[ComponentHealth]:
     out = []
-    for label, path in ((".env", Path(".env")), ("Session secret", settings.session_secret_path), ("Wallet key file", settings.keystore_path)):
-        if path.exists():
-            out.append(_check(label, _private(path), f"{path} is {'0600' if _private(path) else 'readable by others; chmod 600 it'}"))
+    paths = [(".env", Path(".env")), ("Session secret", settings.session_secret_path),
+             ("Wallet key file", settings.keystore_path)]
+    if settings.wallet_password_file:
+        paths.append(("Wallet passphrase", Path(settings.wallet_password_file)))
+    for label, path in paths:
+        if path.exists() or path.is_symlink():
+            out.append(_check(label, _private(path), f"{path} is {'0600' if _private(path) else 'not a private regular file owned by this user'}", fatal=True))
     data = settings.data_path
     if data.exists() and not os.access(data, os.W_OK | os.X_OK):
         out.append(_check("Data directory", False, f"{data} is not writable by this user", fatal=True))

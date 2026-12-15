@@ -115,6 +115,6 @@ class WebhookNotifier:
                 with attempt:
                     return await _deliver()
         except Exception as exc:
-            logger.warning("Webhook delivery failed (%s): %s", safe_target, exc)
+            logger.warning("Webhook delivery failed (%s): %s", safe_target, type(exc).__name__)
             return False
         return False

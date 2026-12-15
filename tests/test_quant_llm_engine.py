@@ -71,6 +71,7 @@ from polybot.research import (
     SearxngSearchAdapter,
     TavilySearchAdapter,
     compute_news_hash,
+    is_safe_research_url,
     safe_http_get,
 )
 from polybot.strategy import (
@@ -1063,6 +1064,32 @@ def test_exits_use_best_bid_preserve_arb_pairs_and_sweep_stale_post_only() -> No
 # ---------------------------------------------------------------------------
 # 7. BotEngine: Persistent Stop Across Restart, halt() Retries, Daily Loss Pause
 # ---------------------------------------------------------------------------
+
+
+async def test_research_bounds_streams_and_does_not_forward_provider_credentials() -> None:
+    for address in ("http://localhost./", "https://user:pass@example.com", "http://127.1/"):
+        assert not is_safe_research_url(address)
+    requests = []
+
+    class Large(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"abcd"
+            pytest.fail("Reading should stop as soon as the byte budget is exceeded")
+
+    def handler(request):
+        requests.append(request)
+        if request.url.path == "/large":
+            return httpx.Response(200, stream=Large())
+        return httpx.Response(302, headers={"Location": "https://unrelated.example/news"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(ResearchSafetyError):
+            await safe_http_get(client, "https://source.example/large", max_bytes=3)
+        with pytest.raises(ResearchSafetyError):
+            await safe_http_get(
+                client, "https://source.example/news", headers={"X-Subscription-Token": "fixture"}
+            )
+    assert len(requests) == 2
 
 
 async def test_bot_engine_persistent_stop_halt_not_cancelled_and_daily_loss_pause(

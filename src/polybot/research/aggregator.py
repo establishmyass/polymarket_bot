@@ -184,8 +184,8 @@ class ResearchAggregator:
 
         for provider, batch in zip(self.providers, raw_batches, strict=True):
             if isinstance(batch, BaseException):
-                logger.warning("Research provider %s failed: %s", provider.name, batch)
-                errors[provider.name] = str(batch)[:200]
+                logger.warning("Research provider %s failed: %s", provider.name, type(batch).__name__)
+                errors[provider.name] = type(batch).__name__
                 source_counts[provider.name] = 0
                 continue
 

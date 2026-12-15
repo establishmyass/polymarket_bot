@@ -147,7 +147,7 @@ class TelegramBotClient:
                 return False
             return True
         except Exception as exc:
-            logger.warning("Telegram sendMessage failed (%s): %s", sanitize_url(url), exc)
+            logger.warning("Telegram sendMessage failed (%s): %s", sanitize_url(url), type(exc).__name__)
             return False
 
     async def answer_callback_query(self, callback_query_id: str, text: str) -> None:
@@ -452,6 +452,6 @@ class TelegramBotClient:
             try:
                 await self.poll_once(timeout=20)
             except Exception as exc:
-                logger.warning("Telegram poll error (%s): %s", sanitize_url(self.api_base), exc)
+                logger.warning("Telegram poll error (%s): %s", sanitize_url(self.api_base), type(exc).__name__)
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stop_event.wait(), timeout=5.0)
