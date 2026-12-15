@@ -1,0 +1,48 @@
+# HTTPS with Caddy in a container, next to the bot. Needs CADDY_MODE=container and
+# CADDY_DOMAIN in .env, then deploy/rendered/Caddyfile from ./setup.sh or
+# `polybot render-deploy`:
+#   podman compose -f compose.yaml -f compose.caddy.yaml up -d
+# Rootless Podman can only publish 80/443 after:
+#   sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80
+services:
+  polymarket-bot:
+    environment:
+      # Only Caddy, at its fixed address below, may set X-Forwarded-For.
+      FORWARDED_ALLOW_IPS: 10.89.77.2
+    networks:
+      backplane:
+        ipv4_address: 10.89.77.10
+      egress: {}
+
+  caddy:
+    image: docker.io/library/caddy:2
+    container_name: polymarket-caddy
+    restart: always
+    depends_on:
+      - polymarket-bot
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/rendered/Caddyfile:/etc/caddy/Caddyfile:ro,Z
+      - caddy-data:/data:Z
+      - caddy-config:/config:Z
+    networks:
+      backplane:
+        ipv4_address: 10.89.77.2
+      egress: {}
+
+networks:
+  # Caddy to bot only: no route out, nothing else attached.
+  backplane:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.89.77.0/24
+  # The bot's way to Polymarket, Polygon and the AI; Caddy's way to clients and ACME.
+  egress: {}
+
+volumes:
+  caddy-data: {}
+  caddy-config: {}

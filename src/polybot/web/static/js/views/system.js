@@ -1,0 +1,229 @@
+import * as api from "../api.js";
+import { now } from "../clock.js";
+import { band } from "../components/header.js";
+import { closeSheet, h, sheet, stamp, sync } from "../dom.js";
+import { money, qty, span, words } from "../format.js";
+import { on, state } from "../state.js";
+import { meter } from "./desk.js";
+
+const WORD = { ok: "Working", warn: "Degraded", fail: "Failing", off: "Off", unknown: "Not checked" };
+const LEVELS = { "": "All", info: "Info and worse", warning: "Warnings and errors", error: "Errors only" };
+/** Settings in the order and words the page shows them. Fractions stay fractions: 0.06 is 6%. */
+const LABELS = {
+  max_trade_usd: ["Most per trade", "USD"],
+  max_market_exposure_usd: ["Most in one market", "USD"],
+  max_event_exposure_usd: ["Most in one event", "USD"],
+  max_category_exposure_pct: ["Most in one category", "fraction of equity, 0.35 = 35%"],
+  max_total_exposure_pct: ["Most in the market overall", "fraction of equity"],
+  max_daily_loss_usd: ["Stop for the day after losing", "USD, resets at midnight UTC"],
+  min_edge: ["Smallest edge after costs to trade", "fraction, 0.06 = 6 pts"],
+  min_confidence: ["Smallest AI confidence to trade", "fraction"],
+  kelly_fraction: ["Kelly fraction", "0.25 = a quarter of full Kelly"],
+  take_profit_pct: ["Take profit at a gain of", "fraction of the entry price"],
+  stop_loss_pct: ["Stop loss at a loss of", "fraction of the entry price"],
+  min_market_liquidity_usd: ["Skip markets with liquidity below", "USD"],
+  min_market_volume_24h_usd: ["Skip markets that traded less than this in a day", "USD"],
+  max_spread: ["Skip markets with a spread over", "price, 0.06 = 6¢"],
+  min_hours_to_resolution: ["Skip markets ending within", "hours"],
+  max_days_to_resolution: ["Skip markets ending after", "days"],
+  annual_capital_hurdle_rate: ["Yearly return the edge must beat", "fraction, 0.20 = 20% a year"],
+  prefer_maker_post_only: ["Prefer resting orders that pay no taker fee", ""],
+  resting_order_ttl_seconds: ["Cancel resting orders after", "seconds"],
+  max_markets_per_scan: ["Markets the AI looks at per scan", "count"],
+  llm_prior_shrinkage: ["Pull the AI's estimate toward the market by", "fraction"],
+  max_llm_calls_per_day: ["AI calls per day", "count"],
+  max_daily_llm_budget_usd: ["AI budget per day", "USD"],
+  llm_price_move_trigger: ["Ask the AI again after a price move of", "price, 0.05 = 5¢"],
+  enable_live_arb: ["Trade YES + NO pairs that cost less than $1", ""],
+  min_net_arb_edge_per_share: ["Smallest pair profit per share", "USD"],
+  profit_prompt_threshold_usd: ["Offer a payout when profit passes", "USD"],
+  min_pol_gas: ["Warn when POL falls below", "POL"],
+  auto_wrap_collateral: ["Wrap USDC.e into pUSD automatically", ""],
+  auto_redeem_positions: ["Redeem resolved positions automatically", ""],
+  scan_interval_seconds: ["Scan for markets every", "seconds"],
+  guardian_interval_seconds: ["Check exits every", "seconds"],
+  wallet_sync_interval_seconds: ["Sync the wallet every", "seconds"],
+};
+
+export function system(root) {
+  const checks = h("div.rows"), ai = h("div.meters"), aiNote = h("p.dim");
+  const mode = h("div"), golive = h("ul.checks"), record = h("p");
+  const form = h("form.settings"), formError = h("p.error", { role: "alert" }), saved = h("p.dim", { role: "status" }), readonly = h("dl.readonly");
+  const log = h("ol.log"), logError = h("p.error", { role: "alert" }), user = h("p"), outError = h("p.error", { role: "alert" });
+  const levels = h("select", { id: "log-level" }, Object.entries(LEVELS).map(([v, t]) => h("option", { value: v }, t)));
+  const older = h("button.quiet", { type: "button" }, "Show older");
+  const theme = h("select", { id: "theme" }, h("option", { value: "" }, "Same as this device"), h("option", { value: "light" }, "Light"), h("option", { value: "dark" }, "Dark"));
+  root.append(
+    h("section.wide", {}, h("h2", {}, "Connections"), checks),
+    h("section", {}, h("h2", {}, "AI usage today"), ai, aiNote),
+    h("section", {}, h("h2", {}, "Trading mode"), mode, h("h3", {}, "Before going live"), golive, h("h3", {}, "Paper record"), record),
+    h("section.wide", {}, h("h2", {}, "Settings"), form, formError, saved, h("h3", {}, "Set in .env (read-only)"), readonly),
+    h("section", {}, h("h2", {}, "Event log"), h("label", { for: "log-level" }, "Show"), levels, logError, log, h("div.actions", {}, older)),
+    h("section", {}, h("h2", {}, "This browser"), h("label", { for: "theme" }, "Colours"), theme, user,
+      h("div.actions", {}, h("button.quiet", { type: "button", onclick: () => api.logout().catch((err) => { outError.textContent = err.message; }) }, "Sign out")), outError));
+
+  // Built once and updated in place: the engine slice arrives every 15 s and must not steal focus.
+  const modeText = h("p"), envNote = h("p.flag", {}, "TRADING_MODE in .env is paper, so a restart returns to paper.");
+  const toLive = h("button.quiet", { type: "button", onclick: () => switchTo("live") }, "Switch to live…");
+  const toPaper = h("button.quiet", { type: "button", onclick: () => switchTo("paper") }, "Switch to paper…");
+  const notReady = h("p.dim", {}, "Every item below must pass first.");
+  mode.append(modeText, envNote, h("div.actions", {}, toLive, toPaper), notReady);
+  on("health", (hl) => {
+    sync(checks, hl.checks, (c) => c.id, check);
+    const a = hl.ai;
+    sync(ai, [
+      { name: "Calls", used: a.calls, cap: a.max_calls, fmt: (n) => qty(n, 0) },
+      { name: "Spend", used: a.spend, cap: a.budget, fmt: money },
+    ], (r) => r.name, meter);
+    aiNote.textContent = `${qty(a.tokens_in, 0)} tokens in, ${qty(a.tokens_out, 0)} out. New calls stop at either limit until midnight UTC.`;
+    golive.replaceChildren(...hl.golive.map((c) => h(`li.${c.ok ? "ok" : "warn"}`, {}, c.label, c.detail && h("span.dim", {}, c.detail))));
+    const r = hl.record;
+    record.textContent = `${r.closed} closed paper trade${r.closed === 1 ? "" : "s"}${r.closed ? `, ${r.wins} made money` : ""}. `
+      + (r.scored ? `Over ${r.scored} resolved forecasts the AI scored ${r.ai_brier.toFixed(3)} and the market ${r.market_brier.toFixed(3)} (Brier score; lower is closer to the results).`
+        : "No forecasts have resolved yet, so the AI can't be compared with the market.");
+    drawMode();
+  });
+  on("engine", drawMode);
+  function drawMode() {
+    const e = state.engine, hl = state.health;
+    if (!e || !hl) return;
+    const live = e.mode === "live", ready = hl.golive.every((c) => c.ok);
+    modeText.replaceChildren(h("b", {}, live ? "Live. " : "Paper. "), live ? "Trading with real money." : "Simulated money at live prices. Nothing is sent to the exchange.");
+    envNote.hidden = !(live && e.env_mode === "paper");
+    toLive.hidden = live;
+    toLive.disabled = !ready;
+    toPaper.hidden = !live;
+    notReady.hidden = live || ready;
+  }
+
+  // Settings: read once, edited in place, and a diff to approve before anything is saved.
+  let current = {};
+  const load = () => api.settings().then(draw, (err) => { formError.textContent = err.message; });
+  function draw(s) {
+    current = s.mutable;
+    form.replaceChildren(...Object.keys(LABELS).filter((k) => k in current).map((k) => {
+      const [label, hint] = LABELS[k], v = current[k], id = `set-${k}`;
+      return typeof v === "boolean"
+        ? h("label.check", { for: id }, h("input", { id, name: k, type: "checkbox", checked: v }), label)
+        : [h("label", { for: id }, h("b", {}, label), hint), h("input", { id, name: k, inputmode: "decimal", required: true, autocomplete: "off", value: String(v) })];
+    }).flat(), h("div.actions", {}, h("button.primary", { type: "submit" }, "Review changes")));
+    readonly.replaceChildren(...Object.entries(s.readonly).flatMap(([k, v]) => [h("dt", {}, words(k)),
+      h("dd.mono", {}, Array.isArray(v) ? v.join(", ") || "—" : v === true ? "yes" : v === false ? "no" : v == null || v === "" ? "—" : String(v))]));
+  }
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    formError.textContent = saved.textContent = "";
+    const changes = {};
+    for (const el of form.elements) {
+      if (!el.name || !(el.name in current)) continue;
+      const old = current[el.name];
+      const v = el.type === "checkbox" ? el.checked : Number(el.value.trim());
+      if (typeof v === "number" && !Number.isFinite(v)) { formError.textContent = `${LABELS[el.name][0]}: enter a number.`; el.focus(); return; }
+      if (v !== old) changes[el.name] = v;
+    }
+    if (!Object.keys(changes).length) { saved.textContent = "Nothing changed."; return; }
+    review(changes);
+  });
+  function review(changes) {
+    const live = state.engine?.mode === "live", error = h("p.error", { role: "alert" });
+    const pw = live && h("input", { id: "settings-pw", type: "password", autocomplete: "current-password" });
+    const go = h("button.primary", { type: "submit" }, "Save");
+    sheet(h("form", { onsubmit: async (e) => {
+      e.preventDefault();
+      go.disabled = true;
+      error.textContent = "";
+      try {
+        const r = await api.saveSettings(changes, pw ? pw.value : "");
+        draw(r.settings);
+        saved.textContent = `Saved ${r.changed.length} change${r.changed.length === 1 ? "" : "s"}.`;
+        closeSheet();
+      } catch (err) { error.textContent = err.message; go.disabled = false; }
+    } }, band(), h("h2", {}, "Save these changes?"),
+      h("table", {}, h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Setting"), h("th.num", { scope: "col" }, "Now"), h("th.num", { scope: "col" }, "New"))),
+        h("tbody", {}, Object.entries(changes).map(([k, v]) => h("tr", {}, h("th", { scope: "row" }, LABELS[k]?.[0] ?? words(k)), h("td.num", {}, String(current[k])), h("td.num", {}, String(v)))))),
+      pw && [h("label", { for: "settings-pw" }, "Dashboard password, needed if this loosens a risk limit"), pw],
+      error, h("div.actions", {}, go, h("button.quiet", { type: "button", onclick: closeSheet }, "Keep the old values"))));
+  }
+
+  function switchTo(next) {
+    const live = next === "live", error = h("p.error", { role: "alert" });
+    const pw = h("input", { id: "mode-pw", type: "password", required: true, autocomplete: "current-password" });
+    const go = h("button.primary", { type: "submit" }, live ? "Switch to live trading" : "Switch to paper");
+    sheet(h("form", { onsubmit: async (e) => {
+      e.preventDefault();
+      go.disabled = true;
+      error.textContent = "";
+      try { await api.switchMode(next, pw.value); closeSheet(); } catch (err) { error.textContent = err.message; go.disabled = false; }
+    } }, band(), h("h2", {}, live ? "Trade with real money?" : "Go back to paper?"),
+      h("p", {}, live
+        ? "The bot will place real orders from the wallet on the Wallet tab. Open paper requests are closed, and the views show live figures only."
+        : "New trades become simulated. Open live requests are closed, and the views show paper figures only."),
+      h("label", { for: "mode-pw" }, "Dashboard password"), pw, error,
+      h("div.actions", {}, go, h("button.quiet", { type: "button", onclick: closeSheet }, `Stay in ${state.engine?.mode ?? "this mode"}`))));
+  }
+
+  // The live slice holds the newest events; a level filter or "Show older" reads the log directly.
+  let level = "", paged = false, rows = [];
+  const drawLog = (done) => {
+    log.replaceChildren(...rows.map((r) => h(`li.${r.level}`, {}, stamp(r.at), " ", h("b", {}, r.actor || r.source), ` ${r.message}`)));
+    older.hidden = done;
+  };
+  async function fetchLog(more) {
+    older.disabled = true;
+    logError.textContent = "";
+    try {
+      const got = await api.log({ level, before: more ? rows.at(-1)?.id : null, limit: 50 });
+      rows = more ? [...rows, ...got] : got;
+      paged ||= more;
+      drawLog(got.length < 50);
+    } catch (err) { logError.textContent = err.message; }
+    older.disabled = false;
+  }
+  on("log", (latest) => {
+    if (level || paged) return;
+    rows = latest;
+    drawLog(latest.length < 50);
+  });
+  levels.addEventListener("change", () => {
+    level = levels.value;
+    paged = false;
+    if (level) fetchLog(false);
+    else { rows = state.log ?? []; drawLog(rows.length < 50); }
+  });
+  older.addEventListener("click", () => fetchLog(true));
+
+  theme.value = localStorage.getItem("theme") ?? "";
+  theme.addEventListener("change", () => {
+    if (theme.value) localStorage.setItem("theme", theme.value);
+    else localStorage.removeItem("theme");
+    applyTheme();
+  });
+  api.me().then((m) => { user.textContent = `Signed in as ${m.username}.`; }, () => {});
+  load();
+}
+
+export function applyTheme() {
+  const t = localStorage.getItem("theme");
+  if (t) document.documentElement.dataset.theme = t;
+  else delete document.documentElement.dataset.theme;
+}
+
+function check(c) {
+  const name = h("h3"), detail = h("p"), st = h("b"), at = h("span.dim"), error = h("p.error", { role: "alert" });
+  const test = c.testable && h("button.quiet", { type: "button", onclick: async () => {
+    test.disabled = true;
+    error.textContent = "";
+    try { await api.testConnection(c.id); } catch (err) { error.textContent = err.message; }
+    test.disabled = false;
+  } }, "Test");
+  const el = h("article.check", {}, h("div", {}, name, detail, error), h("div.actions", {}, st, test), at);
+  el.update = (v) => {
+    el.dataset.state = v.state;
+    name.textContent = v.name;
+    detail.textContent = v.detail;
+    st.textContent = WORD[v.state] ?? v.state;
+    at.textContent = v.at ? `Checked ${span(now() - v.at)} ago${v.ms != null ? `, ${v.ms} ms` : ""}` : "";
+    if (test) test.setAttribute("aria-label", `Test ${v.name}`);
+  };
+  return el;
+}

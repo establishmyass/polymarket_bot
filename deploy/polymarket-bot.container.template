@@ -1,0 +1,31 @@
+# Rendered from deploy/polymarket-bot.container.template by ./setup.sh or `polybot render-deploy`.
+# Podman >= 4.4 (Quadlet). Rootless: ~/.config/containers/systemd/  Root: /etc/containers/systemd/
+[Unit]
+Description=Polymarket bot and web console
+Wants=network-online.target
+After=network-online.target
+# No default dependencies, so the unit is not tied to a login session; these two lines keep
+# the clean stop at shutdown that the defaults would have given.
+DefaultDependencies=false
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Container]
+ContainerName=polymarket-bot
+Image=__IMAGE__
+# Loopback only: Caddy or an SSH tunnel is the way in.
+PublishPort=127.0.0.1:__HOST_PORT__:8080
+Volume=__DATA_DIR__:/app/data:Z
+Volume=__ENV_FILE__:/app/.env:ro,Z
+# Your user is uid 1000 in the container, so data/ and .env stay yours on the host.
+UserNS=keep-id:uid=1000,gid=1000
+StopTimeout=20
+
+[Service]
+Restart=always
+RestartSec=5
+TimeoutStartSec=300
+TimeoutStopSec=30
+
+[Install]
+WantedBy=__WANTED_BY__

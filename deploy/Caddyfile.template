@@ -1,0 +1,32 @@
+# Rendered from deploy/Caddyfile.template by ./setup.sh or `polybot render-deploy`.
+# Host Caddy: add `import /path/to/deploy/rendered/Caddyfile` to /etc/caddy/Caddyfile.
+__CADDY_DOMAIN__ {
+	# Compression buffers, so never on the live-update stream.
+	@compressible not path /api/events
+	encode @compressible zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		X-Frame-Options DENY
+		-Server
+	}
+
+	# Live updates (SSE): pass each event on at once.
+	handle /api/events {
+		reverse_proxy __UPSTREAM__ {
+			flush_interval -1
+			lb_try_duration 15s
+			lb_try_interval 250ms
+		}
+	}
+
+	# Hold requests for up to 15 s while the bot restarts instead of failing them.
+	handle {
+		reverse_proxy __UPSTREAM__ {
+			lb_try_duration 15s
+			lb_try_interval 250ms
+		}
+	}
+}
