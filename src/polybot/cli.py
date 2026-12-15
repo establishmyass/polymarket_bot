@@ -70,6 +70,10 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_hash_password(args)
     if command == "render-deploy":
         return cmd_render_deploy(args)
+    env = Path(".env")
+    if command != "doctor" and (env.is_symlink() or (env.exists() and not _private(env))):
+        print("Use a private, owner-only .env file (chmod 600).", file=sys.stderr)
+        return 2
     try:
         settings = Settings()
     except ValidationError as exc:
@@ -169,18 +173,25 @@ def cmd_init_wallet(settings: Settings, args: argparse.Namespace) -> int:
 def read_env(path: Path) -> dict[str, str]:
     from dotenv import dotenv_values
 
-    return {k: v for k, v in dotenv_values(path).items() if v is not None}
+    return {k: v for k, v in dotenv_values(path, interpolate=False).items() if v is not None}
 
 
 def deploy_values(env_file: Path) -> dict[str, str]:
     """Token values for the templates. setup.sh --render-only computes the same ones."""
+    if env_file.is_symlink():
+        raise ValueError("Refusing a linked environment file")
     env = read_env(env_file)
     port = (env.get("HOST_PORT") or "8090").strip()
     domain = (env.get("CADDY_DOMAIN") or "localhost").strip()
     mode = (env.get("CADDY_MODE") or "host").strip().lower()
     env_path = env_file.resolve()
     image = os.environ.get("IMAGE", DEFAULT_IMAGE)
-    if not port.isdigit() or not 1 <= int(port) <= 65535:
+    if mode not in ("host", "container", "local"):
+        raise ValueError("Invalid CADDY_MODE")
+    podman = shutil.which("podman") or "/usr/bin/podman"
+    if not SAFE_PATH.fullmatch(podman):
+        raise ValueError("Unsafe Podman executable path")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
         raise ValueError(f"HOST_PORT must be a port number, not {port!r}")
     if not DOMAIN.match(domain):
         raise ValueError(f"CADDY_DOMAIN must be a plain host name, not {domain!r}")
@@ -197,12 +208,16 @@ def deploy_values(env_file: Path) -> dict[str, str]:
         "__ENV_FILE__": str(env_path),
         "__DATA_DIR__": str(env_path.parent / "data"),
         "__WANTED_BY__": "multi-user.target" if os.geteuid() == 0 else "default.target",
-        "__PODMAN__": shutil.which("podman") or "/usr/bin/podman",
+        "__PODMAN__": podman,
     }
 
 
 def render_deploy(env_file: Path, templates: Path, out: Path) -> list[Path]:
     values = deploy_values(env_file)
+    check_secret_path(out)
+    for filename in (".gitignore", *TEMPLATES.values()):
+        if (out / filename).is_symlink():
+            raise ValueError("Refusing a linked output path")
     out.mkdir(parents=True, exist_ok=True)
     (out / ".gitignore").write_text("*\n")  # rendered files hold host paths; keep them out of git
     written = []

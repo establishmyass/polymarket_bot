@@ -87,7 +87,7 @@ class Settings(BaseSettings):
     caddy_domain: str = ""
     public_origin: str = "http://127.0.0.1:8090"
     caddy_mode: str = "host"
-    forwarded_allow_ips: str = "127.0.0.1,::1"
+    forwarded_allow_ips: str = ""
     data_dir: str = "data"
 
     # --- Auth & Sessions -----------------------------------------------------

@@ -697,7 +697,7 @@ def test_render_deploy_matches_setup_sh(tmp_path: Path) -> None:
     assert (tmp_path / "py" / ".gitignore").read_text() == "*\n"
 
 
-@pytest.mark.parametrize(("line", "why"), [("CADDY_DOMAIN=evil.test {\n", "CADDY_DOMAIN"), ("HOST_PORT=80; rm\n", "HOST_PORT")])
+@pytest.mark.parametrize(("line", "why"), [("CADDY_DOMAIN=evil.test {\n", "CADDY_DOMAIN"), ("HOST_PORT=80; rm\n", "HOST_PORT"), ("CADDY_MODE=unknown\n", "CADDY_MODE")])
 def test_render_refuses_values_that_would_inject(tmp_path: Path, line: str, why: str) -> None:
     env = tmp_path / ".env"
     env.write_text(line)
@@ -708,12 +708,30 @@ def test_render_refuses_values_that_would_inject(tmp_path: Path, line: str, why:
     assert sh.returncode == 1 and why in sh.stderr
 
 
+def test_render_cannot_overwrite_a_linked_file(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    env.write_text("CADDY_MODE=local\nHOST_PORT=8090\n")
+    out = tmp_path / "rendered"
+    out.mkdir()
+    (out / "Caddyfile").symlink_to(env)
+    with pytest.raises(ValueError):
+        cli.render_deploy(env, ROOT / "deploy", out)
+    run = subprocess.run(
+        [str(ROOT / "setup.sh"), "--render-only"],
+        env=os.environ | {"ENV_FILE": str(env), "RENDER_DIR": str(out)}, capture_output=True,
+    )
+    assert run.returncode == 1
+    assert env.read_text() == "CADDY_MODE=local\nHOST_PORT=8090\n"
+
+
 def test_deploy_files_keep_the_invariants() -> None:
     compose = (ROOT / "compose.yaml").read_text()
     assert '"127.0.0.1:${HOST_PORT:-8090}:8080"' in compose and compose.count("8080") == 1
-    assert "./data:/app/data:Z" in compose
+    assert "./data}:/app/data:Z" in compose
+    assert "./.env}:/app/.env:ro,Z" in compose and "env_file:" not in compose
+    assert "keep-id:uid=1000,gid=1000" in compose
     quadlet = (ROOT / "deploy" / "polymarket-bot.container.template").read_text()
-    for line in ("DefaultDependencies=false", "UserNS=keep-id", "Restart=always", "TimeoutStopSec=30", "StopTimeout=20",
+    for line in ("DefaultDependencies=false", "UserNS=keep-id", "Restart=always", "TimeoutStopSec=30", "PodmanArgs=--stop-timeout=20",
                  "PublishPort=127.0.0.1:__HOST_PORT__:8080", "/app/data:Z"):
         assert line in quadlet, line
     service = (ROOT / "deploy" / "polymarket-bot.service.template").read_text()

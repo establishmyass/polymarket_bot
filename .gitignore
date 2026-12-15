@@ -4,6 +4,8 @@
 data/
 *.key
 wallet.json
+wallet.password
+session.secret
 __pycache__/
 *.py[cod]
 .pytest_cache/

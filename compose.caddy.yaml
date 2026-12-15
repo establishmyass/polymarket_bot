@@ -25,7 +25,7 @@ services:
       - "443:443"
       - "443:443/udp"
     volumes:
-      - ./deploy/rendered/Caddyfile:/etc/caddy/Caddyfile:ro,Z
+      - "${POLYBOT_CADDYFILE:-./deploy/rendered/Caddyfile}:/etc/caddy/Caddyfile:ro,Z"
       - caddy-data:/data:Z
       - caddy-config:/config:Z
     networks:

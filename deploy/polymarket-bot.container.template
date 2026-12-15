@@ -19,7 +19,8 @@ Volume=__DATA_DIR__:/app/data:Z
 Volume=__ENV_FILE__:/app/.env:ro,Z
 # Your user is uid 1000 in the container, so data/ and .env stay yours on the host.
 UserNS=keep-id:uid=1000,gid=1000
-StopTimeout=20
+# StopTimeout= is a Podman 5 addition.
+PodmanArgs=--stop-timeout=20
 
 [Service]
 Restart=always

@@ -62,7 +62,7 @@ env_set() {
 
 # Same values as `polybot render-deploy` (src/polybot/cli.py), so both give identical files.
 render() {
-	[[ -f $ENV_FILE ]] || die "$ENV_FILE not found; copy .env.example to .env first"
+	[[ -f $ENV_FILE && ! -L $ENV_FILE ]] || die "Expected a regular environment file at $ENV_FILE"
 	local port domain mode env_abs upstream wanted podman_bin src text
 	port=$(env_get HOST_PORT)
 	port=${port:-8090}
@@ -70,9 +70,13 @@ render() {
 	domain=${domain:-localhost}
 	mode=$(env_get CADDY_MODE)
 	mode=${mode:-host}
-	[[ $port =~ ^[0-9]+$ ]] && ((port >= 1 && port <= 65535)) || die "HOST_PORT must be a port number, not '$port'"
-	[[ $domain =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] && ((${#domain} <= 253)) ||
-		die "CADDY_DOMAIN must be a plain host name, not '$domain'"
+	if [[ ! $port =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
+		die "HOST_PORT must be a port number"
+	fi
+	if [[ ! $domain =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || ((${#domain} > 253)); then
+		die "CADDY_DOMAIN must be a plain host name"
+	fi
+	case ${mode,,} in host | local | container) ;; *) die "Invalid CADDY_MODE" ;; esac
 	[[ $IMAGE =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || die "IMAGE '$IMAGE' is not an image name"
 	env_abs=$(readlink -f "$ENV_FILE")
 	[[ $env_abs =~ ^/[A-Za-z0-9._/+-]*$ ]] || die "$env_abs has characters systemd can't take (spaces, quotes, \$ or %); move it"
@@ -80,9 +84,12 @@ render() {
 	wanted=default.target
 	((EUID == 0)) && wanted=multi-user.target
 	podman_bin=$(command -v podman || echo /usr/bin/podman)
+	[[ $podman_bin =~ ^/[A-Za-z0-9._/+-]+$ ]] || die "Unsafe Podman executable path"
+	[[ ! -L $RENDER_DIR && ! -L $RENDER_DIR/.gitignore ]] || die "Refusing a linked output path"
 	mkdir -p "$RENDER_DIR"
 	printf '*\n' >"$RENDER_DIR/.gitignore"
 	for src in Caddyfile polymarket-bot.container polymarket-bot.service; do
+		[[ ! -L $RENDER_DIR/$src ]] || die "Refusing to overwrite a link in $RENDER_DIR"
 		text=$(<"deploy/$src.template")
 		text=${text//__CADDY_DOMAIN__/"$domain"}
 		text=${text//__UPSTREAM__/"$upstream"}
@@ -104,13 +111,9 @@ render() {
 
 check_os() {
 	[[ -r /etc/os-release ]] || die "no /etc/os-release; this script supports Debian and Ubuntu"
-	local id like
-	id=$(. /etc/os-release && echo "${ID:-}")
-	like=$(. /etc/os-release && echo "${ID_LIKE:-}")
-	case " $id $like " in
-	*" debian "* | *" ubuntu "*) ;;
-	*) die "this script supports Debian and Ubuntu, not '$id'; use compose.yaml by hand" ;;
-	esac
+	if ! grep -Eq '^ID(_LIKE)?=[" ]*(debian|ubuntu)([ "]+|$)' /etc/os-release; then
+		die "This script supports Debian and Ubuntu. Use compose.yaml on other systems."
+	fi
 }
 
 pick_engine() {
@@ -133,17 +136,24 @@ pick_engine() {
 }
 
 prepare_env() {
+	[[ ! -L $ENV_FILE ]] || die "Refusing a symlinked environment file"
 	if [[ ! -f $ENV_FILE ]]; then
 		cp .env.example "$ENV_FILE"
 		say "Created $ENV_FILE from .env.example."
 	fi
+	[[ -f $ENV_FILE && $(stat -c %h "$ENV_FILE") == 1 ]] || die "Expected a private environment file"
 	chmod 600 "$ENV_FILE"
 	DATA=$(dirname "$(readlink -f "$ENV_FILE")")/data
+	[[ ! -L $DATA ]] || die "Refusing a symlinked data directory"
 	mkdir -p "$DATA"
 	chmod 700 "$DATA"
 	local f
-	for f in "$DATA/session.secret" "$DATA/wallet.json"; do
-		if [[ -e $f ]]; then chmod 600 "$f"; fi
+	for f in "$DATA/session.secret" "$DATA/wallet.json" "$DATA/wallet.password"; do
+		[[ ! -L $f ]] || die "Refusing a symlinked secret at $f"
+		if [[ -e $f ]]; then
+			[[ -f $f && $(stat -c %h "$f") == 1 ]] || die "Unsafe secret file at $f"
+			chmod 600 "$f"
+		fi
 	done
 	[[ -n $(env_get SESSION_SECRET) ]] || env_set SESSION_SECRET "$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')"
 	[[ -n $(env_get TRADING_MODE) ]] || env_set TRADING_MODE paper
@@ -184,14 +194,20 @@ set_password() {
 # Host Caddy reaches the container through the loopback port. The address the bot then sees
 # depends on Podman's networking (pasta, slirp4netns, rootful bridge), so measure it.
 detect_proxy_peer() {
-	local port=18093 cid peer=""
-	cid=$("$ENGINE" run -d --rm -p "127.0.0.1:$port:8080" "$IMAGE" python -c 'import http.server as s
+	local port cid peer=""
+	cid=$("$ENGINE" run -d --rm -p "127.0.0.1::8080" "$IMAGE" python -c 'import http.server as s
 class H(s.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
         self.wfile.write(self.client_address[0].encode())
-s.HTTPServer(("0.0.0.0", 8080), H).serve_forever()') || true
+s.HTTPServer(("0.0.0.0", 8080), H).serve_forever()') || die "Could not start the proxy peer check"
+	port=$("$ENGINE" port "$cid" 8080/tcp | head -n 1) || true
+	port=${port##*:}
+	if [[ ! $port =~ ^[0-9]{1,5}$ ]]; then
+		"$ENGINE" rm -f "$cid" >/dev/null || true
+		die "Could not identify the proxy check port"
+	fi
 	for _ in 1 2 3 4 5 6 7 8 9 10; do
 		sleep 1
 		peer=$( (exec 3<>"/dev/tcp/127.0.0.1/$port" && printf 'GET / HTTP/1.0\r\n\r\n' >&3 && tail -n 1 <&3) 2>/dev/null) || true
@@ -202,7 +218,8 @@ s.HTTPServer(("0.0.0.0", 8080), H).serve_forever()') || true
 		env_set FORWARDED_ALLOW_IPS "$peer"
 		say "The bot trusts X-Forwarded-For only from $peer, which is how it sees Caddy."
 	else
-		say "Could not measure the proxy address; FORWARDED_ALLOW_IPS stays '$(env_get FORWARDED_ALLOW_IPS)'."
+		env_set FORWARDED_ALLOW_IPS ""
+		die "Could not measure the proxy address. No peer is trusted."
 	fi
 }
 
@@ -220,12 +237,13 @@ set_proxy() {
 	case $mode in host | container | local) ;; *) die "choose host, container or local" ;; esac
 	if [[ $mode == local ]]; then
 		env_set PUBLIC_ORIGIN "http://127.0.0.1:$port"
-		env_set FORWARDED_ALLOW_IPS "127.0.0.1,::1"
+		env_set FORWARDED_ALLOW_IPS ""
+		env_set CADDY_DOMAIN ""
 	else
 		domain=$(env_get CADDY_DOMAIN)
 		read -r -p "Domain name pointing at this server${domain:+ [$domain]}: " answer
 		domain=${answer:-$domain}
-		[[ -n $domain ]] || die "HTTPS needs a domain name"
+		[[ $domain =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "HTTPS needs a valid domain name"
 		env_set CADDY_DOMAIN "$domain"
 		env_set PUBLIC_ORIGIN "https://$domain"
 	fi
@@ -237,24 +255,29 @@ set_proxy() {
 }
 
 quadlet_accepts() { # quadlet_accepts DIR: does this Podman's Quadlet understand every key?
-	local bin
-	for bin in /usr/libexec/podman/quadlet /usr/lib/podman/quadlet; do
+	local bin result
+	local args=(-dryrun)
+	((EUID == 0)) || args+=(-user)
+	for bin in /usr/libexec/podman/quadlet /usr/lib/podman/quadlet /usr/lib/systemd/system-generators/podman-system-generator; do
 		[[ -x $bin ]] || continue
-		if ((EUID == 0)); then
-			QUADLET_UNIT_DIRS=$1 "$bin" -dryrun >/dev/null 2>&1
-		else
-			QUADLET_UNIT_DIRS=$1 "$bin" -dryrun -user >/dev/null 2>&1
-		fi
-		return
+		result=$(QUADLET_UNIT_DIRS=$(readlink -f "$1") "$bin" "${args[@]}" 2>&1) || return 1
+		[[ $result == *polymarket-bot.service* && $result == *ExecStart=* ]]
+		return $?
 	done
+	return 1
 }
 
 compose_up() {
-	local files=(-f compose.yaml)
+	local files=(--env-file "$ENV_FILE" -f compose.yaml)
 	[[ $(env_get CADDY_MODE) == container ]] && files+=(-f compose.caddy.yaml)
+	export IMAGE POLYBOT_ENV_FILE POLYBOT_DATA_DIR POLYBOT_CADDYFILE POLYBOT_USERNS POLYBOT_USER
+	POLYBOT_ENV_FILE=$(readlink -f "$ENV_FILE")
+	POLYBOT_DATA_DIR=$DATA
+	POLYBOT_CADDYFILE=$(readlink -f "$RENDER_DIR/Caddyfile")
 	if [[ $ENGINE == podman ]]; then
-		# compose runs without keep-id: uid 1000 in the container is a subordinate uid when rootless
-		if ((EUID == 0)); then chown -R 1000:1000 "$DATA"; else podman unshare chown -R 1000:1000 "$DATA"; fi
+		if ((EUID != 0)) && (($(</proc/sys/net/ipv4/ip_unprivileged_port_start) > 80)) && [[ ${files[*]} == *caddy* ]]; then
+			die "Rootless Caddy cannot bind ports 80/443 on this host. Choose host Caddy or configure permission to bind those ports first."
+		fi
 		if podman compose version >/dev/null 2>&1; then
 			podman compose "${files[@]}" up -d
 		elif command -v podman-compose >/dev/null; then
@@ -263,36 +286,61 @@ compose_up() {
 			die "install podman-compose (>= 1.1) to run compose.yaml"
 		fi
 		"${SYSTEMCTL[@]}" enable podman-restart.service || say "Enable podman-restart.service to start the containers at boot."
-		if ((EUID != 0)) && (($(</proc/sys/net/ipv4/ip_unprivileged_port_start) > 80)) && [[ ${files[*]} == *caddy* ]]; then
-			say "Rootless Caddy can't use ports 80/443 yet: sudo sysctl -w net.ipv4.ip_unprivileged_port_start=80"
-		fi
 	else
-		((EUID != 0)) || chown -R 1000:1000 "$DATA"
 		docker compose "${files[@]}" up -d
 	fi
 }
 
 install_unit() {
-	local dir
+	local dir uid gid
+	POLYBOT_USERNS=host
+	if ((EUID == 0)); then
+		# UID 1000 on the host often belongs to a human. Never assign that user the wallet.
+		if ! id -u polybot >/dev/null 2>&1; then
+			useradd --system --user-group --no-create-home --shell /usr/sbin/nologin polybot
+		fi
+		uid=$(id -u polybot)
+		gid=$(id -g polybot)
+		[[ $uid != 0 && $(getent passwd polybot) =~ /(nologin|false)$ ]] || die "Expected a dedicated non-login polybot user"
+		[[ -z $(find "$DATA" -type f -links +1 -print -quit) ]] || die "Refusing to change ownership of linked data files"
+		chown -hR "$uid:$gid" "$DATA"
+		chown "$uid:$gid" "$ENV_FILE"
+		sed -i "/^\[Container\]$/a User=$uid\nGroup=$gid" "$RENDER_DIR/polymarket-bot.container"
+		sed -i "/--name polymarket-bot /s/--name/--user $uid:$gid --name/" "$RENDER_DIR/polymarket-bot.service"
+	else
+		uid=$(id -u)
+		gid=$(id -g)
+		if [[ $ENGINE == podman ]]; then
+			if version_ge "$PODMAN_VERSION" 4.3; then
+				uid=1000
+				gid=1000
+				POLYBOT_USERNS=keep-id:uid=1000,gid=1000
+			else
+				POLYBOT_USERNS=keep-id
+				sed -i "s/keep-id:uid=1000,gid=1000/keep-id --user $uid:$gid/" "$RENDER_DIR/polymarket-bot.service"
+			fi
+			# Early Quadlet supports PodmanArgs but has no UserNS key.
+			if ((QUADLET)) && ! version_ge "$PODMAN_VERSION" 4.6; then
+				sed -i '/^UserNS=/d; s/^PodmanArgs=/PodmanArgs=--userns=keep-id:uid=1000,gid=1000 /' "$RENDER_DIR/polymarket-bot.container"
+			fi
+			loginctl enable-linger "$(id -un)" 2>/dev/null ||
+				say "To keep the bot running after logout: sudo loginctl enable-linger $(id -un)"
+		fi
+	fi
+	POLYBOT_USER=$uid:$gid
 	if [[ $ENGINE == docker || $(env_get CADDY_MODE) == container ]]; then
 		compose_up
 		return
-	fi
-	if ((EUID == 0)); then
-		# Rootful containers omit UserNS=keep-id and run directly as uid 1000.
-		chown -R 1000:1000 "$DATA"
-		chown 1000:1000 "$ENV_FILE"
 	fi
 	if ((QUADLET)); then
 		dir=/etc/containers/systemd
 		((EUID == 0)) || dir=$HOME/.config/containers/systemd
 		mkdir -p "$dir"
-		install -m 644 "$RENDER_DIR/polymarket-bot.container" "$dir/"
-		if quadlet_accepts "$dir"; then
+		if quadlet_accepts "$RENDER_DIR"; then
+			install -m 644 "$RENDER_DIR/polymarket-bot.container" "$dir/"
 			"${SYSTEMCTL[@]}" daemon-reload
 			"${SYSTEMCTL[@]}" restart polymarket-bot.service
 		else
-			rm -f "$dir/polymarket-bot.container"
 			QUADLET=0
 			say "This Podman's Quadlet rejected the unit; installing the classic unit instead."
 		fi
@@ -302,17 +350,9 @@ install_unit() {
 		((EUID == 0)) || dir=$HOME/.config/systemd/user
 		mkdir -p "$dir"
 		install -m 644 "$RENDER_DIR/polymarket-bot.service" "$dir/"
-		if ! version_ge "$PODMAN_VERSION" 4.3; then
-			((EUID != 0)) || die "Podman $PODMAN_VERSION can't run this as root; run ./setup.sh as a regular user"
-			sed -i 's/keep-id:uid=1000,gid=1000/keep-id/' "$dir/polymarket-bot.service" # options came in 4.3
-		fi
 		"${SYSTEMCTL[@]}" daemon-reload
 		"${SYSTEMCTL[@]}" enable polymarket-bot.service
 		"${SYSTEMCTL[@]}" restart polymarket-bot.service
-	fi
-	if ((EUID != 0)); then
-		loginctl enable-linger "$USER" 2>/dev/null ||
-			say "To keep the bot running after you log out: sudo loginctl enable-linger $USER"
 	fi
 }
 
@@ -326,8 +366,8 @@ summary() {
 	say "Done. The bot runs in $(env_get TRADING_MODE) mode; the console listens on 127.0.0.1:$port only."
 	case $mode in
 	host)
-		say "Add this line to /etc/caddy/Caddyfile, then: sudo systemctl reload caddy"
-		say "  import $(readlink -f "$RENDER_DIR")/Caddyfile"
+		say "Install the site file: sudo install -m 644 $(readlink -f "$RENDER_DIR")/Caddyfile /etc/caddy/polybot.caddy"
+		say "Add 'import /etc/caddy/polybot.caddy' to /etc/caddy/Caddyfile, then run sudo systemctl reload caddy."
 		say "Then open https://$domain"
 		;;
 	container) say "Caddy serves https://$domain once DNS points here." ;;

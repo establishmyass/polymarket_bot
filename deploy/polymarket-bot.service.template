@@ -17,6 +17,7 @@ Restart=always
 RestartSec=5
 TimeoutStartSec=300
 TimeoutStopSec=30
+ExecStartPre=/usr/bin/rm -f %t/%n.ctr-id
 ExecStart=__PODMAN__ run --cidfile=%t/%n.ctr-id --cgroups=no-conmon --rm --sdnotify=conmon --replace -d \
 	--name polymarket-bot \
 	--publish 127.0.0.1:__HOST_PORT__:8080 \
