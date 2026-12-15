@@ -317,6 +317,8 @@ async def test_live_stop_goes_through_the_trader_and_resume_needs_the_password(t
         r = (await client.post("/api/control/halt", headers=csrf)).json()
         assert r["cancelled"] == 1 and app.state.rt.trader.cancelled == ["o1"]
         assert app.state.rt.trader.states[-1]["state"] == "stopped"
+        assert (await client.post("/api/control/pause", headers=csrf)).status_code == 409
+        assert (await app.state.rt.db.get_engine_state())["state"] == "stopped"
         assert (await client.post("/api/control/resume", headers=csrf, json={"password": "nope"})).status_code == 403
         assert (await client.post("/api/control/resume", headers=csrf, json={"password": PASSWORD})).json()["state"] == "running"
         assert (await client.post("/api/control/scan", headers=csrf)).json() == {"ok": True}

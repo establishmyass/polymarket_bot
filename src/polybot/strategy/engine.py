@@ -28,12 +28,11 @@ from polybot.models import (
     OrderRecord,
     OrderSide,
     OutcomeSide,
-    PositionRecord,
     SettlementRoute,
-    StrategyKind,
     TradingMode,
     WalletBalances,
 )
+from polybot.polymarket.execution import CANCELLABLE
 from polybot.research.aggregator import ResearchAggregator
 from polybot.strategy.arbitrage import quote_binary_arbitrage
 from polybot.strategy.exits import evaluate_position_exit, find_stale_resting_orders
@@ -128,6 +127,10 @@ class TradingAdapterProtocol(Protocol):
         orderbook: OrderBookSnapshot | None = None,
     ) -> OrderExecutionResult: ...
 
+    async def execute_pair(self, market: MarketCandidate, shares: float, gas: float) -> bool: ...
+
+    async def reconcile_resting(self) -> None: ...
+
     async def cancel_order(
         self,
         order_id: str,
@@ -140,12 +143,6 @@ class TradingAdapterProtocol(Protocol):
     ) -> CancelAllResult: ...
 
     async def get_wallet_balances(self) -> WalletBalances: ...
-
-    async def check_market_resolution(
-        self,
-        condition_id: str,
-        settlement_route: SettlementRoute,
-    ) -> dict[str, Any] | None: ...
 
     async def redeem_position(self, position: dict[str, Any]) -> RedeemResult: ...
 
@@ -206,7 +203,6 @@ class BotEngine:
         self.latest_balances: WalletBalances | None = None
 
         self._scan_lock = asyncio.Lock()
-        self._state_loaded = False
         self._stop_event = asyncio.Event()
         self._tasks: list[asyncio.Task[Any]] = []
         self._pending_cancel_retry: dict[str, dict[str, Any]] = {}
@@ -238,7 +234,6 @@ class BotEngine:
             self.state = EngineStateName.STOPPED
         self.reason = str(raw.get("reason", "") or "")
         self.resumes_at = _parse_dt(raw.get("resumes_at"))
-        self._state_loaded = True
         return self.status
 
     async def start(self) -> None:
@@ -266,12 +261,10 @@ class BotEngine:
         if self.settings.cancel_open_orders_on_shutdown:
             open_orders = await self.db.list_orders(
                 self.mode,
-                statuses=("pending", "open", "resting", "partially_filled"),
+                statuses=CANCELLABLE, limit=-1,
             )
             if open_orders:
-                result = await self.adapter.cancel_all_open_orders(open_orders)
-                for oid in result.cancelled:
-                    await self.db.update_order_status(oid, "cancelled", reason="shutdown")
+                await self.adapter.cancel_all_open_orders(open_orders)
 
     async def pause(
         self,
@@ -281,14 +274,13 @@ class BotEngine:
         actor: str = "operator",
     ) -> EngineStatus:
         """Pause new trade entries while keeping exits and wallet sync active."""
-        self.state = EngineStateName.PAUSED
-        self.reason = reason
-        self.resumes_at = resumes_at
         await self.db.set_engine_state(
             EngineStateName.PAUSED,
             reason=reason,
             resumes_at=resumes_at,
         )
+        if (await self.load_state()).state != EngineStateName.PAUSED:
+            return self.status
         await self.db.log_event(
             "WARNING",
             "engine",
@@ -301,10 +293,18 @@ class BotEngine:
 
     async def resume(self, *, actor: str = "operator") -> EngineStatus:
         """Resume autonomous trading."""
-        self.state = EngineStateName.RUNNING
-        self.reason = ""
-        self.resumes_at = None
-        await self.db.set_engine_state(EngineStateName.RUNNING, reason="", resumes_at=None)
+        current = await self.db.get_engine_state()
+        if (
+            self.mode == TradingMode.LIVE and current["state"] == "stopped"
+            or actor == "system" and (
+                current["state"] != "paused" or not self.resumes_at
+                or _parse_dt(current["resumes_at"]) != self.resumes_at
+            )
+        ):
+            return await self.load_state()
+        await self.db.set_engine_state(EngineStateName.RUNNING, expected=current)
+        if (await self.load_state()).state != EngineStateName.RUNNING:
+            return self.status
         await self.db.log_event("INFO", "engine", "Trading resumed", actor=actor)
         self._emit("engine", "log")
         return self.status
@@ -325,8 +325,7 @@ class BotEngine:
         # 2. Cancel all owned open/resting orders
         open_orders = await self.db.list_orders(
             self.mode,
-            statuses=("pending", "open", "resting", "partially_filled"),
-            limit=200,
+            statuses=CANCELLABLE, limit=-1,
         )
         order_by_id = {str(o["id"]): o for o in open_orders}
 
@@ -340,11 +339,10 @@ class BotEngine:
             except Exception as exc:
                 logger.exception("Bulk cancel failed during halt: %s", exc)
                 not_cancelled = [
-                    {"id": str(o["id"]), "reason": str(exc)} for o in open_orders
+                    {"id": str(o["id"]), "reason": type(exc).__name__} for o in open_orders
                 ]
 
         for oid in cancelled:
-            await self.db.update_order_status(oid, "cancelled", reason=reason)
             self._pending_cancel_retry.pop(oid, None)
 
         for entry in not_cancelled:
@@ -474,8 +472,7 @@ class BotEngine:
         now: datetime | None = None,
     ) -> dict[str, Any]:
         """Execute one full discovery -> filter -> research -> LLM -> quant -> execution pass."""
-        if not self._state_loaded:
-            await self.load_state()
+        await self.load_state()
         if self._scan_lock.locked():
             raise ScanAlreadyRunningError("A market scan is already in progress")
 
@@ -583,7 +580,6 @@ class BotEngine:
 
                 for market, filter_checks in selected:
                     yes_book = await self.adapter.get_orderbook(market.yes_token_id)
-                    no_book = await self.adapter.get_orderbook(market.no_token_id)
 
                     research = await self.researcher.gather(market.question)
                     steps["researched"] += 1
@@ -620,6 +616,13 @@ class BotEngine:
 
                     steps["llm_evaluated"] += 1
 
+                    if self.state != EngineStateName.RUNNING:
+                        break
+                    # Research may outlive both snapshots.
+                    yes_book, no_book = await asyncio.gather(
+                        self.adapter.get_orderbook(market.yes_token_id),
+                        self.adapter.get_orderbook(market.no_token_id),
+                    )
                     # Refresh live exposure numbers before sizing
                     account = await self.db.get_account(self.mode)
                     cash_usd = float(account["cash_usd"])
@@ -692,11 +695,6 @@ class BotEngine:
                     token_id = (
                         market.yes_token_id if chosen_side == OutcomeSide.YES else market.no_token_id
                     )
-                    pos_id_v2 = (
-                        market.yes_position_id
-                        if chosen_side == OutcomeSide.YES
-                        else market.no_position_id
-                    )
                     chosen_book = yes_book if chosen_side == OutcomeSide.YES else no_book
 
                     order = OrderRecord(
@@ -722,63 +720,16 @@ class BotEngine:
                         created_at=ts_now,
                         updated_at=ts_now,
                     )
-                    await self.db.create_order(order)
                     exec_res = await self.adapter.place_order(order, orderbook=chosen_book)
-                    await self.db.update_order_status(
-                        order.id,
-                        exec_res.status,
-                        exchange_order_id=exec_res.exchange_order_id,
-                        filled_size=exec_res.filled_size,
-                        fee_usd=exec_res.fee_usd,
-                        reason=exec_res.reason or order.reason,
-                    )
-
-                    if exec_res.accepted and exec_res.filled_size > 0.0:
-                        fill_price = exec_res.avg_fill_price or evaluation.order_price
-                        cost_basis = fill_price * exec_res.filled_size + exec_res.fee_usd
-                        pos = PositionRecord(
-                            id=f"pos_{uuid.uuid4().hex[:12]}",
-                            mode=self.mode,
-                            market_id=market.market_id,
-                            condition_id=market.condition_id,
-                            event_id=market.event_id,
-                            event_title=market.event_title,
-                            category=market.category,
-                            market_slug=market.slug,
-                            question=market.question,
-                            outcome=chosen_side,
-                            token_id=token_id,
-                            position_id_v2=pos_id_v2,
-                            protocol_version=market.protocol_version,
-                            settlement_route=market.settlement_route,
-                            strategy=StrategyKind.AI,
-                            decision_id=decision_id,
-                            status="open",
-                            shares=exec_res.filled_size,
-                            avg_entry_price=fill_price,
-                            current_bid=chosen_book.best_bid or fill_price,
-                            cost_basis_usd=round(cost_basis, 4),
-                            fees_paid_usd=round(exec_res.fee_usd, 4),
-                            entry_slippage_bps=exec_res.slippage_bps,
-                            take_profit_price=min(0.99, fill_price * (1.0 + self.settings.take_profit_pct)),
-                            stop_loss_price=max(0.01, fill_price * (1.0 - self.settings.stop_loss_pct)),
-                            end_date=market.end_date,
-                            resolution_status=market.resolution_status,
-                            marked_at=ts_now,
-                            opened_at=ts_now,
-                        )
-                        await self.db.upsert_position(pos)
-                        new_cash = max(0.0, cash_usd - cost_basis)
-                        await self.db.update_account_balances(self.mode, cash_usd=round(new_cash, 4))
-                        open_positions.append(pos.model_dump())
-                        open_market_ids.add(market.market_id)
+                    if exec_res.accepted:
                         steps["traded"] += 1
-                    elif exec_res.accepted and exec_res.status in ("open", "resting"):
-                        steps["traded"] += 1
+                        if exec_res.filled_size:
+                            open_positions = await self.db.list_positions(self.mode, status="open")
+                            open_market_ids.add(market.market_id)
                     else:
-                        _bump_skip("order_rejected")
+                        _bump_skip(exec_res.reason or exec_res.status)
             except Exception as exc:
-                error_msg = str(exc)
+                error_msg = type(exc).__name__
                 logger.exception("Scan run %d failed: %s", scan_id, exc)
             finally:
                 await self.db.finish_scan_run(
@@ -820,8 +771,7 @@ class BotEngine:
 
     async def run_guardian_once(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Mark open positions to best_bid, retry halt cancels, sweep stale orders, run exits & arb."""
-        if not self._state_loaded:
-            await self.load_state()
+        await self.load_state()
         ts_now = now or datetime.now(UTC)
         self.loop_heartbeats["guardian"] = time.time()
 
@@ -841,7 +791,6 @@ class BotEngine:
                     order.get("exchange_order_id"),
                 )
                 if ok:
-                    await self.db.update_order_status(oid, "cancelled", reason="halt_retry")
                     self._pending_cancel_retry.pop(oid, None)
                     summary["retried_cancels"] += 1
 
@@ -850,11 +799,12 @@ class BotEngine:
                 self._emit("orders", "engine", "log")
             return summary
 
+        await self.adapter.reconcile_resting()
+
         # 1. Sweep stale resting post_only orders
         open_orders = await self.db.list_orders(
             self.mode,
-            statuses=("pending", "open", "resting", "partially_filled"),
-            limit=200,
+            statuses=CANCELLABLE, limit=-1,
         )
         stale_orders = find_stale_resting_orders(open_orders, self.settings, now=ts_now)
         for stale in stale_orders:
@@ -863,11 +813,6 @@ class BotEngine:
                 stale.get("exchange_order_id"),
             )
             if ok:
-                await self.db.update_order_status(
-                    str(stale["id"]),
-                    "cancelled",
-                    reason="stale_post_only_ttl",
-                )
                 summary["stale_cancelled"] += 1
 
         # 2. Mark open positions to best_bid & evaluate automatic exits
@@ -883,7 +828,14 @@ class BotEngine:
             if book.best_bid is not None:
                 pos["current_bid"] = book.best_bid
                 pos["marked_at"] = ts_now.isoformat()
-                await self.db.upsert_position(pos)
+                async with self.db.write_tx() as conn:
+                    cur = await conn.execute(
+                        """UPDATE positions SET current_bid=?, marked_at=?
+                           WHERE id=? AND mode=? AND status='open' AND shares=?""",
+                        (book.best_bid, pos["marked_at"], pos["id"], self.mode, pos["shares"]),
+                    )
+                    if cur.rowcount != 1:
+                        continue
                 summary["marked_positions"] += 1
 
             market = self._market_cache.get(str(pos["market_id"]))
@@ -927,7 +879,9 @@ class BotEngine:
                 )
                 if not arb.feasible:
                     continue
-                executed = await self._execute_arb_pair(market, arb, yes_book, no_book, ts_now)
+                executed = await self.adapter.execute_pair(
+                    market, arb.target_shares, arb.gas_reserve_usd
+                )
                 if executed:
                     summary["arbs_executed"] += 1
                     account = await self.db.get_account(self.mode)
@@ -978,37 +932,14 @@ class BotEngine:
             created_at=ts_now,
             updated_at=ts_now,
         )
-        await self.db.create_order(order)
         res = await self.adapter.place_order(order, orderbook=ob)
-        await self.db.update_order_status(
-            order.id,
-            res.status,
-            exchange_order_id=res.exchange_order_id,
-            filled_size=res.filled_size,
-            fee_usd=res.fee_usd,
-            reason=res.reason or reason,
-        )
         if not res.accepted or res.filled_size <= 0.0:
             return None
-
-        fill_price = res.avg_fill_price or bid
-        proceeds = max(0.0, fill_price * res.filled_size - res.fee_usd)
-        cost_basis = float(pos["cost_basis_usd"])
-        realized_pnl = proceeds - cost_basis
-
-        pos["status"] = "closed"
-        pos["current_bid"] = fill_price
-        pos["realized_pnl_usd"] = round(realized_pnl, 4)
-        pos["fees_paid_usd"] = round(float(pos.get("fees_paid_usd", 0.0)) + res.fee_usd, 4)
-        pos["closed_at"] = ts_now.isoformat()
-        pos["marked_at"] = ts_now.isoformat()
-        await self.db.upsert_position(pos)
-
-        account = await self.db.get_account(self.mode)
-        await self.db.update_account_balances(
-            self.mode,
-            cash_usd=round(float(account["cash_usd"]) + proceeds, 4),
-        )
+        closed = await self.db.get_position(order.position_id)
+        if not closed or closed["mode"] != self.mode or closed["status"] != "closed":
+            raise RuntimeError("Position has not fully settled. Check the remaining shares.")
+        realized_pnl = closed["realized_pnl_usd"] - pos["realized_pnl_usd"]
+        proceeds = pos["cost_basis_usd"] + realized_pnl
 
         if block_reentry:
             await self.db.block_market(
@@ -1026,149 +957,7 @@ class BotEngine:
             data={"position_id": pos["id"], "proceeds_usd": proceeds, "realized_pnl_usd": realized_pnl},
         )
         self._emit("positions", "orders", "account", "exposure", "log")
-        return pos
-
-    async def _execute_arb_pair(
-        self,
-        market: MarketCandidate,
-        arb: Any,
-        yes_book: OrderBookSnapshot,
-        no_book: OrderBookSnapshot,
-        ts_now: datetime,
-    ) -> bool:
-        pair_id = f"pair_{uuid.uuid4().hex[:12]}"
-        yes_order = OrderRecord(
-            id=f"ord_{uuid.uuid4().hex[:12]}",
-            client_intent_id=f"arb_yes_{uuid.uuid4().hex[:12]}",
-            pair_id=pair_id,
-            mode=self.mode,
-            market_id=market.market_id,
-            condition_id=market.condition_id,
-            token_id=market.yes_token_id,
-            protocol_version=market.protocol_version,
-            settlement_route=market.settlement_route,
-            side=OrderSide.BUY,
-            outcome=OutcomeSide.YES,
-            order_type="FOK",
-            post_only=False,
-            price=arb.yes_quote.worst_price,
-            requested_size=arb.target_shares,
-            reserved_usd=arb.yes_quote.notional_usd + arb.yes_quote.fee_usd,
-            status="pending",
-            reason="binary_arb_yes",
-            created_at=ts_now,
-            updated_at=ts_now,
-        )
-        no_order = OrderRecord(
-            id=f"ord_{uuid.uuid4().hex[:12]}",
-            client_intent_id=f"arb_no_{uuid.uuid4().hex[:12]}",
-            pair_id=pair_id,
-            mode=self.mode,
-            market_id=market.market_id,
-            condition_id=market.condition_id,
-            token_id=market.no_token_id,
-            protocol_version=market.protocol_version,
-            settlement_route=market.settlement_route,
-            side=OrderSide.BUY,
-            outcome=OutcomeSide.NO,
-            order_type="FOK",
-            post_only=False,
-            price=arb.no_quote.worst_price,
-            requested_size=arb.target_shares,
-            reserved_usd=arb.no_quote.notional_usd + arb.no_quote.fee_usd,
-            status="pending",
-            reason="binary_arb_no",
-            created_at=ts_now,
-            updated_at=ts_now,
-        )
-        await self.db.create_order(yes_order)
-        await self.db.create_order(no_order)
-
-        yes_res, no_res = await asyncio.gather(
-            self.adapter.place_order(yes_order, orderbook=yes_book),
-            self.adapter.place_order(no_order, orderbook=no_book),
-        )
-        await self.db.update_order_status(
-            yes_order.id,
-            yes_res.status,
-            exchange_order_id=yes_res.exchange_order_id,
-            filled_size=yes_res.filled_size,
-            fee_usd=yes_res.fee_usd,
-        )
-        await self.db.update_order_status(
-            no_order.id,
-            no_res.status,
-            exchange_order_id=no_res.exchange_order_id,
-            filled_size=no_res.filled_size,
-            fee_usd=no_res.fee_usd,
-        )
-
-        yes_filled = yes_res.accepted and yes_res.filled_size > 0
-        no_filled = no_res.accepted and no_res.filled_size > 0
-        if yes_filled and no_filled:
-            account = await self.db.get_account(self.mode)
-            total_cost = 0.0
-            for outcome, res, token_id, pos_v2, book in (
-                (OutcomeSide.YES, yes_res, market.yes_token_id, market.yes_position_id, yes_book),
-                (OutcomeSide.NO, no_res, market.no_token_id, market.no_position_id, no_book),
-            ):
-                fill_price = res.avg_fill_price or (book.best_ask or 0.5)
-                cost = fill_price * res.filled_size + res.fee_usd
-                total_cost += cost
-                await self.db.upsert_position(
-                    PositionRecord(
-                        id=f"pos_{uuid.uuid4().hex[:12]}",
-                        mode=self.mode,
-                        market_id=market.market_id,
-                        condition_id=market.condition_id,
-                        event_id=market.event_id,
-                        event_title=market.event_title,
-                        category=market.category,
-                        market_slug=market.slug,
-                        question=market.question,
-                        outcome=outcome,
-                        token_id=token_id,
-                        position_id_v2=pos_v2,
-                        protocol_version=market.protocol_version,
-                        settlement_route=market.settlement_route,
-                        strategy=StrategyKind.ARB,
-                        pair_id=pair_id,
-                        status="open",
-                        shares=res.filled_size,
-                        avg_entry_price=fill_price,
-                        current_bid=book.best_bid or fill_price,
-                        cost_basis_usd=round(cost, 4),
-                        fees_paid_usd=round(res.fee_usd, 4),
-                        end_date=market.end_date,
-                        marked_at=ts_now,
-                        opened_at=ts_now,
-                    )
-                )
-            await self.db.update_account_balances(
-                self.mode,
-                cash_usd=round(max(0.0, float(account["cash_usd"]) - total_cost), 4),
-            )
-            return True
-
-        # Unmatched single-leg arb fill: quarantine market & alert operator
-        if yes_filled ^ no_filled:
-            await self.db.block_market(
-                market.market_id,
-                self.mode,
-                blocked_until=ts_now + timedelta(hours=6),
-                reason="unmatched_arb_leg_quarantine",
-            )
-            await self._raise_action_request(
-                kind=ActionRequestKind.UNMATCHED_ARB_LEG,
-                title=f"Unmatched arbitrage leg on {market.question[:60]}",
-                payload={
-                    "pair_id": pair_id,
-                    "market_id": market.market_id,
-                    "yes_filled": yes_res.filled_size,
-                    "no_filled": no_res.filled_size,
-                },
-            )
-        return False
+        return closed
 
     # -----------------------------------------------------------------------
     # Loop 3: Wallet Sync, Equity Curve, Redemptions & Profit Prompts
@@ -1188,20 +977,14 @@ class BotEngine:
 
     async def run_wallet_sync_once(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Sync 4 wallet balances, snapshot equity, check gas, auto-redeem, and prompt profits."""
-        if not self._state_loaded:
-            await self.load_state()
+        await self.load_state()
         ts_now = now or datetime.now(UTC)
         self.loop_heartbeats["wallet"] = time.time()
 
         balances = await self.adapter.get_wallet_balances()
         self.latest_balances = balances
 
-        if self.mode == TradingMode.LIVE:
-            await self.db.update_account_balances(self.mode, cash_usd=round(balances.pusd, 4))
-
-        account = await self.db.get_account(self.mode)
         open_positions = await self.db.list_positions(self.mode, status="open")
-        closed_positions = await self.db.list_positions(self.mode, status="closed")
 
         redeemed_count = 0
         if self.state != EngineStateName.STOPPED and self.settings.auto_redeem_positions:
@@ -1209,30 +992,14 @@ class BotEngine:
                 end_dt = _parse_dt(pos.get("end_date"))
                 if end_dt is not None and ts_now < end_dt:
                     continue
-                resolution = await self.adapter.check_market_resolution(
-                    str(pos["condition_id"]),
-                    SettlementRoute(pos.get("settlement_route", "v1_standard")),
-                )
-                if resolution and resolution.get("finalized"):
-                    res = await self.adapter.redeem_position(pos)
-                    if res.redeemed:
-                        pnl = res.payout_usd - float(pos["cost_basis_usd"])
-                        pos["status"] = "closed"
-                        pos["resolution_status"] = "resolved"
-                        pos["realized_pnl_usd"] = round(pnl, 4)
-                        pos["closed_at"] = ts_now.isoformat()
-                        await self.db.upsert_position(pos)
-                        account = await self.db.get_account(self.mode)
-                        await self.db.update_account_balances(
-                            self.mode,
-                            cash_usd=round(float(account["cash_usd"]) + res.payout_usd, 4),
-                        )
-                        redeemed_count += 1
+                res = await self.adapter.redeem_position(pos)
+                if res.redeemed:
+                    redeemed_count += 1
 
         # Recompute equity snapshot
         account = await self.db.get_account(self.mode)
         open_positions = await self.db.list_positions(self.mode, status="open")
-        closed_positions = await self.db.list_positions(self.mode, status="closed")
+        positions = await self.db.list_positions(self.mode)
 
         cash_usd = float(account["cash_usd"])
         positions_usd = sum(float(p["shares"]) * float(p["current_bid"]) for p in open_positions)
@@ -1241,7 +1008,7 @@ class BotEngine:
             float(p["shares"]) * float(p["current_bid"]) - float(p["cost_basis_usd"])
             for p in open_positions
         )
-        realized = sum(float(p["realized_pnl_usd"]) for p in closed_positions)
+        realized = sum(float(p["realized_pnl_usd"]) for p in positions)
         daily_pnl = await self._compute_daily_pnl_usd()
 
         await self.db.record_equity_snapshot(
@@ -1340,19 +1107,6 @@ class BotEngine:
 
         result = await self.adapter.merge_pair(yes_leg, no_leg)
         if result.merged:
-            now_iso = datetime.now(UTC).isoformat()
-            total_cost = float(yes_leg["cost_basis_usd"]) + float(no_leg["cost_basis_usd"])
-            pnl_each = (result.proceeds_usd - total_cost) / 2.0
-            for leg in (yes_leg, no_leg):
-                leg["status"] = "closed"
-                leg["realized_pnl_usd"] = round(pnl_each, 4)
-                leg["closed_at"] = now_iso
-                await self.db.upsert_position(leg)
-            account = await self.db.get_account(self.mode)
-            await self.db.update_account_balances(
-                self.mode,
-                cash_usd=round(float(account["cash_usd"]) + result.proceeds_usd, 4),
-            )
             await self.db.log_event(
                 "INFO",
                 "positions",
@@ -1370,7 +1124,6 @@ class BotEngine:
             return False
         ok, reason = await self.adapter.cancel_order(order_id, target.get("exchange_order_id"))
         if ok:
-            await self.db.update_order_status(order_id, "cancelled", reason=f"cancelled_by_{actor}")
             self._pending_cancel_retry.pop(order_id, None)
             await self.db.log_event("INFO", "orders", f"Cancelled order {order_id}", actor=actor)
             self._emit("orders", "log")

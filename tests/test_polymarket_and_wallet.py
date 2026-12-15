@@ -26,7 +26,13 @@ from web3.exceptions import TransactionNotFound
 
 from polybot.config import Settings
 from polybot.db import Database
-from polybot.models import FeeScheduleModel, OrderBookSnapshot, PositionRecord, SettlementRoute
+from polybot.models import (
+    FeeScheduleModel,
+    OrderBookSnapshot,
+    OrderRecord,
+    PositionRecord,
+    SettlementRoute,
+)
 from polybot.polymarket.book import (
     fee_usd,
     normalize_book,
@@ -60,7 +66,9 @@ from polybot.polymarket.wallet_chain import (
     raw_units,
     validate_destination,
 )
+from polybot.runtime_bridge import PolymarketEngineAdapter
 from polybot.security import hash_password
+from polybot.strategy.engine import BotEngine
 
 CONDITION = "0x" + "ab" * 32
 YES, NO = str(2**170 + 2**45), str(2**171 + 2**46)
@@ -1161,6 +1169,64 @@ def new_live(settings, db, chain, venue, public=None, **kwargs):
     )
 
 
+async def test_runtime_uses_journal_and_quarantines_an_ambiguous_post(
+    live_settings, db, chain, venue
+):
+    raw = new_live(live_settings, db, chain, venue)
+    runtime = PolymarketEngineAdapter(raw, settings=live_settings, db=db)
+    await runtime.connect()
+    try:
+        venue.on_post = "timeout_missing"
+        order = OrderRecord(
+            id="runtime",
+            client_intent_id="runtime-once",
+            mode="live",
+            market_id="42",
+            condition_id=CONDITION,
+            token_id=YES,
+            side="BUY",
+            outcome="YES",
+            order_type="LIMIT",
+            post_only=True,
+            price=0.479,
+            requested_size=5.009,
+            reserved_usd=2.40,
+        )
+        result = await runtime.place_order(order)
+        assert result.status == "quarantined" and not raw.risk_enabled
+        await runtime.place_order(order)
+        (stored,) = await db.list_orders("live")
+        assert stored["exchange_order_id"] and stored["reserved_usd"] == 2.35
+        assert stored["requested_size"] == 5 and stored["price"] == 0.47
+        assert stored["order_type"] == "GTC" and len(venue.submissions) == 1
+    finally:
+        await runtime.close()
+
+
+async def test_runtime_guardian_submits_one_journaled_pair(live_settings, db, chain, venue):
+    live_settings.enable_live_arb = True
+    public, market = paired_public(sdk_market())
+    raw = new_live(live_settings, db, chain, venue, public)
+    bridge = PolymarketEngineAdapter(raw, settings=live_settings, db=db)
+    await bridge.connect()
+    try:
+        venue.on_post = "full"
+        engine = BotEngine(
+            settings=live_settings, db=db, adapter=bridge, llm_router=None, researcher=None
+        )
+        engine._last_markets = [market]
+        result = await engine.run_guardian_once()
+        assert result["arbs_executed"] == 1
+        (batch,) = venue.submissions
+        assert [o.order_type for o in batch] == ["FOK", "FOK"]
+        positions = await db.list_positions("live", status="open")
+        assert len(positions) == 2
+        assert positions[0]["pair_id"] and positions[0]["pair_id"] == positions[1]["pair_id"]
+        assert (await db.get_account("live"))["cash_usd"] == 81.6
+    finally:
+        await bridge.close()
+
+
 async def test_live_holder_verification_and_default_deny_paper(settings, db):
     with pytest.raises(PermissionError):
         LivePolymarketAdapter(settings, db)
@@ -1226,6 +1292,42 @@ async def test_cancel_owned_only_and_stop_reports_unconfirmed_cancels(
     assert "external" not in venue.cancellations
     assert (await db.get_engine_state())["state"] == "stopped"
     await live.close()
+
+
+async def test_runtime_single_cancel_does_not_cancel_other_live_orders(
+    live_settings, db, chain, venue
+):
+    raw = new_live(live_settings, db, chain, venue)
+    adapter = PolymarketEngineAdapter(raw, settings=live_settings, db=db)
+    await adapter.connect()
+    try:
+        market = map_market(sdk_market())
+        for side in ("YES", "NO"):
+            await raw.place_order(market, side, "BUY", 5, 0.47, post_only=True)
+        selected, other = await db.list_orders("live")
+        report = await adapter.cancel_all_open_orders([selected])
+        assert report.cancelled == [selected["id"]]
+        assert venue.cancellations == [selected["exchange_order_id"]]
+        assert list(venue.orders) == [other["exchange_order_id"]]
+    finally:
+        await adapter.close()
+
+
+async def test_stop_prevents_new_chain_sends_and_rebroadcasts(chain, db):
+    wallet, rpc = chain
+    rpc.allowances[USDCE, COLLATERAL_ONRAMP] = 2_000_000
+    await db.set_engine_state("stopped")
+    with pytest.raises(PermissionError, match="stopped"):
+        await wallet.wrap_collateral(1, request_id="blocked")
+    assert not rpc.sent and not wallet.account.envelopes
+    await db.set_engine_state("running")
+    rpc.crash = "before"
+    with pytest.raises(RuntimeError, match="pending"):
+        await wallet.wrap_collateral(1, request_id="pending")
+    await db.set_engine_state("stopped")
+    with pytest.raises(PermissionError, match="stopped"):
+        await wallet.reconcile_pending()
+    assert len(rpc.sent) == 1
 
 
 async def test_unowned_order_or_custody_mismatch_blocks_new_live_risk(

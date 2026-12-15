@@ -35,11 +35,21 @@ ACTIVE = (
     "submitting",
     "open",
     "partial",
+    "resting",
+    "partially_filled",
     "matched",
     "delayed",
     "quarantined",
     "cancelling",
 )
+
+CANCELLABLE = tuple(status for status in ACTIVE if status != "matched")
+
+
+def can_submit(state: str, mode: TradingMode, side: OrderSide) -> bool:
+    return state == "running" or (
+        side == OrderSide.SELL and (state == "paused" or mode == TradingMode.PAPER)
+    )
 
 
 def order_intent(
@@ -195,9 +205,9 @@ async def reserve_orders(
         return False
     reason = ""
     cash = decimal((await db.get_account(mode))["cash_usd"]) - await pending_cash(db, mode)
-    if (await db.get_engine_state())["state"] != "running":
+    if not can_submit((await db.get_engine_state())["state"], mode, orders[0].side):
         reason = "engine_not_running"
-    elif sum(decimal(o.reserved_usd) for o in orders) > cash:
+    elif orders[0].side == OrderSide.BUY and sum(decimal(o.reserved_usd) for o in orders) > cash:
         reason = "insufficient_cash"
     elif any(o.reserved_usd > settings.max_trade_usd for o in orders):
         reason = "max_trade_usd"

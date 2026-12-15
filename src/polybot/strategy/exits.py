@@ -203,7 +203,7 @@ def find_stale_resting_orders(
     for raw in orders:
         order = raw.model_dump() if isinstance(raw, OrderRecord) else dict(raw)
         status = str(order.get("status", "")).lower()
-        if status not in ("open", "pending", "resting", "partially_filled"):
+        if status not in ("open", "pending", "resting", "partial", "partially_filled"):
             continue
         post_only = bool(order.get("post_only"))
         filled = float(order.get("filled_size", 0.0))

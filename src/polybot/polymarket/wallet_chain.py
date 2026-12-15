@@ -585,10 +585,15 @@ class WalletChain:
             nonce=await self._next_nonce(eth),
         )
 
+    async def _check_send_state(self) -> None:
+        self.require_sender()
+        if (await self.db.get_engine_state())["state"] == "stopped":
+            raise PermissionError("Engine stopped. Polygon sends are disabled.")
+
     async def _send_locked(
         self, kind: str, tx_id: str, call: TransactionCall, metadata: dict
     ) -> dict:
-        self.require_sender()
+        await self._check_send_state()
         if not self.lock.locked():
             raise RuntimeError("Missing Polygon queue ownership")
         if await self._journal(tx_id):
@@ -609,7 +614,7 @@ class WalletChain:
             status="pending",
             metadata=metadata,
         )
-        self.require_sender()
+        await self._check_send_state()
         signed = self.account.sign_transaction(tx)
         raw = bytes(signed.raw_transaction)
         tx_hash = Web3.to_hex(Web3.keccak(raw))
@@ -632,7 +637,7 @@ class WalletChain:
             raise RuntimeError("Polygon receipt pending. Reconciliation required.") from None
 
     async def _broadcast(self, eth: AsyncEth, row: dict) -> None:
-        self.require_sender()
+        await self._check_send_state()
         raw = bytes.fromhex(row["raw_signed_hex"][2:])
         if Web3.to_hex(Web3.keccak(raw)) != row["tx_hash"]:
             await self._review(row, "Journal fingerprint mismatch")

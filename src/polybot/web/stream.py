@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 
 from polybot.notify.sse import DATA_SLICE_NAMES, SliceReader
 from polybot.notify.sse import Hub as Hub
+from polybot.polymarket.execution import CANCELLABLE
 
 if TYPE_CHECKING:
     from polybot.web.api import Runtime
@@ -34,7 +35,7 @@ log = logging.getLogger(__name__)
 
 SLICES = DATA_SLICE_NAMES  # plus "clock", which the Hub adds to every message
 PING_SECONDS = 15.0  # FastAPI's own keep-alive is a comment that page code never sees
-OPEN_ORDER_STATUSES = ("pending", "open", "resting", "partial", "partially_filled")
+OPEN_ORDER_STATUSES = CANCELLABLE
 FUNNEL = (
     ("open", "Open markets"),
     ("passed_filters", "Passed your filters"),

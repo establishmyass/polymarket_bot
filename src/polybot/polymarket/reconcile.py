@@ -18,11 +18,10 @@ from polybot.models import (
     utc_now,
 )
 from polybot.polymarket.book import condition_key, decimal, fee_usd
-from polybot.polymarket.execution import ACTIVE, book_fill, context_key, save_order
+from polybot.polymarket.execution import ACTIVE, CANCELLABLE, book_fill, context_key, save_order
 from polybot.polymarket.wallet_chain import EXCHANGES, SCALE, WalletChain
 
 LIVE = TradingMode.LIVE
-CANCELLABLE = ("open", "partial", "delayed", "submitting", "quarantined", "cancelling")
 
 
 @dataclass

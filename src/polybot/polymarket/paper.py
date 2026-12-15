@@ -14,6 +14,7 @@ from polybot.models import (
 from polybot.polymarket.book import Number, decimal, fee_usd, is_fresh, validate_book
 from polybot.polymarket.client import PolymarketAdapter
 from polybot.polymarket.execution import (
+    CANCELLABLE,
     book_fill,
     context_key,
     find_order,
@@ -168,15 +169,17 @@ class PaperPolymarketAdapter(PolymarketAdapter):
     async def cancel_order(self, order_id: str) -> bool:
         async with self._lock, self.db.write_tx() as conn:
             order = await find_order(self.db, self.mode, order_id=order_id)
-            if not order or order.status not in ("open", "partial"):
+            if not order or order.status not in CANCELLABLE:
                 return False
             await save_order(conn, order, "cancelled")
             return True
 
-    async def cancel_owned_orders(self) -> dict[str, list[str]]:
+    async def cancel_owned_orders(self, *, order_ids: set[str] | None = None) -> dict[str, list[str]]:
         cancelled = []
         async with self._lock, self.db.write_tx() as conn:
-            for row in await self.db.list_orders(self.mode, statuses=["open", "partial"], limit=-1):
+            for row in await self.db.list_orders(self.mode, statuses=CANCELLABLE, limit=-1):
+                if order_ids is not None and row["id"] not in order_ids:
+                    continue
                 order = OrderRecord.model_validate(row)
                 await save_order(conn, order, "cancelled")
                 cancelled.append(order.id)

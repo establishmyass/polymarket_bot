@@ -39,6 +39,7 @@ from polybot.polymarket.client import PolymarketAdapter, check_geoblock
 from polybot.polymarket.discovery import validate_tradable
 from polybot.polymarket.execution import (
     ACTIVE,
+    can_submit,
     context_key,
     find_order,
     freeze_pair,
@@ -115,9 +116,8 @@ class LivePolymarketAdapter(PolymarketAdapter):
         self._verify_holder()
         if geographic:
             await check_geoblock()
-        closed_only = getattr(self._client, "get_closed_only_mode", None)
         try:
-            restricted = await closed_only() if closed_only else False
+            restricted = await self._client.get_closed_only_mode()
         except Exception:
             raise PermissionError("Account eligibility check unavailable") from None
         if restricted is not False:
@@ -239,6 +239,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
             self._enable_heartbeat
             and not self._closing
             and (self._heartbeat is None or self._heartbeat.done())
+            and (await self.db.get_engine_state())["state"] != "stopped"
             and await self.db.list_orders(self.mode, statuses=["open", "partial"], limit=1)
         ):
             self._heartbeat = asyncio.create_task(self._send_heartbeats())
@@ -248,6 +249,8 @@ class LivePolymarketAdapter(PolymarketAdapter):
         try:
             while not self._closing and self._enable_heartbeat:
                 self._verify_holder()
+                if (await self.db.get_engine_state())["state"] == "stopped":
+                    return
                 if not await self.db.list_orders(self.mode, statuses=["open", "partial"], limit=1):
                     return
                 started = monotonic()
@@ -268,10 +271,12 @@ class LivePolymarketAdapter(PolymarketAdapter):
             self._dirty.set()
             return bool(result["cancelled"])
 
-    async def cancel_owned_orders(self) -> dict[str, list[str]]:
+    async def cancel_owned_orders(self, *, order_ids: set[str] | None = None) -> dict[str, list[str]]:
         async with self._lock:
             self.risk_enabled = False
-            result = await cancel_owned_orders(self.db, self._client)
+            if self._client:
+                self._verify_holder()
+            result = await cancel_owned_orders(self.db, self._client, order_ids=order_ids)
             self._dirty.set()
             if result["not_cancelled"]:
                 await self.db.log_event(
@@ -295,8 +300,14 @@ class LivePolymarketAdapter(PolymarketAdapter):
             if self.wallet:
                 await self.wallet.close()
 
+    async def _check_state(self, order: OrderRecord) -> None:
+        state = (await self.db.get_engine_state())["state"]
+        if self._closing or not can_submit(state, self.mode, order.side):
+            raise PermissionError("Engine stopped during order preparation")
+
     async def _sign(self, order: OrderRecord, book: OrderBookSnapshot) -> SignedOrder:
         self._verify_holder()
+        await self._check_state(order)
         price, qty = decimal(order.price), decimal(order.requested_size)
         args = dict(asset_id=order.token_id, side=order.side.value)
         if order.order_type == "GTC":
@@ -471,6 +482,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
         if (
             not unwind
             and not self.risk_enabled
+            and not (orders[0].side == "SELL" and self.issues == {"engine_not_running"})
             and not await find_order(self.db, self.mode, intent=orders[0].client_intent_id)
         ):
             raise PermissionError("New risk disabled until account reconciliation succeeds")
@@ -484,8 +496,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
                 await self._eligibility()
             signed = await self._prepare(market, orders, gas_reserve_usd)
             async with self.db.write_tx() as conn:
-                if (await self.db.get_engine_state())["state"] != "running" or self._closing:
-                    raise PermissionError("Engine stopped during order preparation")
+                await self._check_state(orders[0])
                 for order, envelope in zip(orders, signed, strict=True):
                     order.exchange_order_id = order_hash(envelope, order)
                     context = await self.db.get_runtime_setting(context_key(order))
@@ -501,6 +512,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
             raise
         try:
             self._verify_holder()
+            await self._check_state(orders[0])
             async with asyncio.timeout(min(10, self.settings.max_unhedged_ms / 1000)):
                 replies = (
                     await self._client.post_orders(signed)

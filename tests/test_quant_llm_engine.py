@@ -7,6 +7,7 @@ import json
 import math
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +61,7 @@ from polybot.notify import (
     format_sse_frame,
     validate_withdrawal_destination,
 )
+from polybot.polymarket.execution import book_fill, insert, save_order
 from polybot.research import (
     BraveSearchAdapter,
     ExaSearchAdapter,
@@ -169,12 +171,14 @@ class FakeTradingAdapter:
     def __init__(
         self,
         *,
+        db: Database,
         mode: TradingMode = TradingMode.PAPER,
         markets: list[MarketCandidate] | None = None,
         books: dict[str, OrderBookSnapshot] | None = None,
         fail_cancel_ids: set[str] | None = None,
         balances: WalletBalances | None = None,
     ) -> None:
+        self.db = db
         self.mode = mode
         self.markets = list(markets or [])
         self.books = dict(books or {})
@@ -202,6 +206,9 @@ class FakeTradingAdapter:
             raw_asks=[(0.53, 200.0)],
         )
 
+    async def reconcile_resting(self) -> None:
+        pass
+
     async def place_order(
         self,
         order: OrderRecord,
@@ -215,6 +222,15 @@ class FakeTradingAdapter:
                 fill_price = min(order.price, orderbook.best_ask) if order.post_only else orderbook.best_ask
             elif order.side == OrderSide.SELL and orderbook.best_bid is not None:
                 fill_price = orderbook.best_bid
+        order.position_id = order.position_id or f"pos-{order.id}"
+        qty = Decimal(str(order.requested_size))
+        async with self.db.write_tx() as conn:
+            await insert(conn, order)
+            await book_fill(
+                self.db, order, self.markets[0] if self.markets else make_market(),
+                qty, qty * Decimal(str(fill_price)), Decimal(0), current_bid=fill_price,
+            )
+            await save_order(conn, order, "filled")
         return OrderExecutionResult(
             accepted=True,
             status="filled",
@@ -233,6 +249,7 @@ class FakeTradingAdapter:
     ) -> tuple[bool, str]:
         if order_id in self.fail_cancel_ids:
             return False, "already_matching"
+        await self.db.update_order_status(order_id, "cancelled")
         return True, "cancelled"
 
     async def cancel_all_open_orders(
@@ -1072,7 +1089,7 @@ async def test_bot_engine_persistent_stop_halt_not_cancelled_and_daily_loss_paus
             raw_asks=[(0.50, 200.0)],
         )
         adapter = FakeTradingAdapter(
-            markets=[market],
+            db=db, markets=[market],
             books={market.yes_token_id: yes_book, market.no_token_id: no_book},
             fail_cancel_ids={"ord-stuck"},
         )
@@ -1332,7 +1349,7 @@ async def test_inbox_and_telegram_strict_auth_known_address_and_stop(tmp_path: P
         )
         assert build_dashboard_link(settings, "inbox/act_1") == "https://bot.example.com/#/inbox/act_1"
 
-        adapter = FakeTradingAdapter()
+        adapter = FakeTradingAdapter(db=db)
         router = FallbackLLMRouter(
             primary=OpenAICompatLLMClient(api_key="sk-test"),
             settings=settings,
@@ -1537,7 +1554,7 @@ async def test_health_go_live_checklist_wallet_sync_and_manual_close_while_stopp
         )
 
         adapter = FakeTradingAdapter(
-            books={
+            db=db, books={
                 "tok-close": OrderBookSnapshot.from_levels(
                     "tok-close",
                     raw_bids=[(0.62, 100.0)],

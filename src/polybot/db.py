@@ -279,11 +279,15 @@ class Database:
         self.paper_starting_balance_usd = paper_starting_balance_usd
         self._conn: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
+        self._reader: aiosqlite.Connection | None = None
+        self._writer: asyncio.Task | None = None
 
     @property
     def conn(self) -> aiosqlite.Connection:
         if self._conn is None:
             raise RuntimeError("Database is not connected; call await db.connect() first")
+        if self._reader is not None and self._writer is not asyncio.current_task():
+            return self._reader
         return self._conn
 
     async def __aenter__(self) -> Database:
@@ -297,47 +301,60 @@ class Database:
         """Open SQLite connection, apply durability pragmas, and initialize schema."""
         if self._conn is not None:
             return
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = await aiosqlite.connect(str(self.db_path), isolation_level=None)
-        conn.row_factory = aiosqlite.Row
-        self._conn = conn
-
-        await conn.execute("PRAGMA journal_mode=WAL;")
-        await conn.execute("PRAGMA synchronous=FULL;")
-        await conn.execute("PRAGMA foreign_keys=ON;")
-        await conn.execute("PRAGMA busy_timeout=5000;")
-
-        await self._init_schema()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._conn = await aiosqlite.connect(str(self.db_path), isolation_level=None)
+        try:
+            if str(self.db_path) != ":memory:":
+                self._reader = await aiosqlite.connect(str(self.db_path), isolation_level=None)
+            for conn in (self._conn, self._reader):
+                if conn is None:
+                    continue
+                conn.row_factory = aiosqlite.Row
+                await conn.execute("PRAGMA busy_timeout=5000")
+                await conn.execute("PRAGMA journal_mode=WAL")
+                await conn.execute("PRAGMA synchronous=FULL")
+                await conn.execute("PRAGMA foreign_keys=ON")
+            if self._reader:
+                await self._reader.execute("PRAGMA query_only=ON")
+            await self._init_schema()
+        except BaseException:
+            await self.close()
+            raise
 
     async def close(self) -> None:
-        """Close the SQLite connection."""
+        if self._reader is not None:
+            await self._reader.close()
+            self._reader = None
         if self._conn is not None:
             await self._conn.close()
             self._conn = None
 
     @asynccontextmanager
     async def write_tx(self) -> AsyncIterator[aiosqlite.Connection]:
-        """Acquire exclusive writer lock and run an atomic BEGIN IMMEDIATE transaction."""
+        """Only the owning task sees uncommitted intents and engine-state transitions."""
+        if self._writer is asyncio.current_task():
+            raise RuntimeError("Nested SQLite write transaction")
         async with self._write_lock:
-            conn = self.conn
-            for attempt in range(5):
-                try:
-                    await conn.execute("BEGIN IMMEDIATE")
-                    break
-                except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc).lower() or attempt == 4:
-                        raise
-                    await asyncio.sleep(0.05 * (attempt + 1))
+            self._writer = asyncio.current_task()
             try:
+                conn = self.conn
+                for attempt in range(5):
+                    try:
+                        await conn.execute("BEGIN IMMEDIATE")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        if "locked" not in str(exc).lower() or attempt == 4:
+                            raise
+                        await asyncio.sleep(0.05 * (attempt + 1))
                 yield conn
+                await conn.commit()
             except BaseException:
-                try:
-                    await conn.execute("ROLLBACK")
-                except Exception:
-                    pass
+                # BEGIN may already be queued in aiosqlite even if its await was cancelled.
+                if self._conn is not None:
+                    await self._conn.rollback()
                 raise
-            else:
-                await conn.execute("COMMIT")
+            finally:
+                self._writer = None
 
     async def _init_schema(self) -> None:
         now = _utc_iso()
@@ -475,15 +492,13 @@ class Database:
         return {row["key"]: json.loads(row["value_json"]) for row in rows}
 
     async def get_engine_state(self) -> dict[str, Any]:
-        val = await self.get_runtime_setting("engine_state")
-        if not isinstance(val, dict):
-            return {
-                "state": EngineStateName.RUNNING.value,
-                "reason": "",
-                "resumes_at": None,
-            }
+        try:
+            val = await self.get_runtime_setting("engine_state")
+            state = EngineStateName(val["state"])
+        except (KeyError, TypeError, ValueError):
+            return {"state": "stopped", "reason": "Invalid engine state", "resumes_at": None}
         return {
-            "state": val.get("state", EngineStateName.RUNNING.value),
+            "state": state.value,
             "reason": val.get("reason", ""),
             "resumes_at": val.get("resumes_at"),
         }
@@ -494,13 +509,25 @@ class Database:
         *,
         reason: str = "",
         resumes_at: datetime | str | None = None,
+        expected: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         payload = {
-            "state": _enum_str(state),
+            "state": EngineStateName(state).value,
             "reason": reason,
             "resumes_at": _utc_iso(resumes_at) if resumes_at is not None else None,
         }
-        await self.set_runtime_setting("engine_state", payload)
+        async with self.write_tx() as conn:
+            current = await self.get_engine_state()
+            if (expected is not None and current != expected) or (
+                current["state"] == "stopped" and state == "paused"
+            ):
+                return current
+            await conn.execute(
+                """INSERT INTO runtime_settings VALUES ('engine_state', ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,
+                   updated_at=excluded.updated_at""",
+                (_json_dumps(payload), _utc_iso()),
+            )
         return payload
 
     # -----------------------------------------------------------------------
@@ -540,6 +567,7 @@ class Database:
                     resolution_status = excluded.resolution_status,
                     marked_at = excluded.marked_at,
                     closed_at = excluded.closed_at
+                WHERE positions.mode = excluded.mode
                 """,
                 (
                     data["id"],

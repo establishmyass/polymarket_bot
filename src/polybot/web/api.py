@@ -509,8 +509,12 @@ async def event_log(
 # --- Engine control ----------------------------------------------------------------------
 
 
-async def set_state(rt: RT, state: str, reason: str, actor: str) -> dict[str, Any]:
-    saved = await rt.db.set_engine_state(state, reason=reason)
+async def set_state(
+    rt: RT, state: str, reason: str, actor: str, expected: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    saved = await rt.db.set_engine_state(state, reason=reason, expected=expected)
+    if saved["state"] != state:
+        raise HTTPException(409, "Trading state changed. Check the current state before resuming.")
     if rt.trader is not None:
         await rt.trader.engine_state_changed(saved)
     rt.changed("engine")
@@ -529,9 +533,10 @@ class PasswordBody(BaseModel):
 
 @private.post("/control/resume")
 async def resume(request: Request, user: User, rt: RT, body: PasswordBody | None = None) -> dict[str, Any]:
-    if rt.mode == "live" and (await rt.db.get_engine_state())["state"] == "stopped":
+    current = await rt.db.get_engine_state()
+    if rt.mode == "live" and current["state"] == "stopped":
         await rt.require_password(request, user.username, body.password if body else "", wrong="That password is not right. Trading is still stopped.")
-    return await set_state(rt, "running", "", user.username)
+    return await set_state(rt, "running", "", user.username, expected=current)
 
 
 @private.post("/control/halt")

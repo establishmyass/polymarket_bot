@@ -389,6 +389,24 @@ async def test_database_pragmas_and_engine_state_persistence(tmp_path: Path) -> 
         await db2.close()
 
 
+async def test_other_tasks_never_read_an_uncommitted_resume(tmp_path: Path) -> None:
+    async with Database(tmp_path / "polybot.sqlite3") as db:
+        await db.set_engine_state("stopped")
+        with pytest.raises(asyncio.CancelledError):
+            async with db.write_tx() as conn:
+                await conn.execute(
+                    """UPDATE runtime_settings SET value_json='{"state":"running"}'
+                       WHERE key='engine_state'"""
+                )
+                assert (await db.get_engine_state())["state"] == "running"
+                observer = asyncio.create_task(db.get_engine_state())
+                assert (await observer)["state"] == "stopped"
+                raise asyncio.CancelledError
+        assert (await db.get_engine_state())["state"] == "stopped"
+        await db.set_engine_state("running")
+        assert (await db.get_engine_state())["state"] == "running"
+
+
 async def test_database_atomic_single_winner_withdrawal_claim(tmp_path: Path) -> None:
     async with Database(tmp_path / "polybot.sqlite3") as db:
         now = datetime.now(UTC)

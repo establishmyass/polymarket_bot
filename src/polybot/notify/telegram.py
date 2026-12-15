@@ -255,14 +255,14 @@ class TelegramBotClient:
             return {"handled": True, "command": "/stop", "result": halt_res, "reply": reply}
 
         if cmd == "/pause":
-            await self.engine.pause(reason="Paused via Telegram /pause", actor=actor)
-            reply = "Trading PAUSED. Automatic exits remain active."
+            status = await self.engine.pause(reason="Paused via Telegram /pause", actor=actor)
+            reply = "Trading PAUSED. Automatic exits remain active." if status.state == "paused" else "Trading is still stopped."
             await self.send_message(reply, chat_id=str(chat_id))
             return {"handled": True, "command": "/pause", "reply": reply}
 
         if cmd == "/resume":
-            await self.engine.resume(actor=actor)
-            reply = "Trading RESUMED."
+            status = await self.engine.resume(actor=actor)
+            reply = "Trading RESUMED." if status.state == "running" else "Use the dashboard to resume stopped live trading."
             await self.send_message(reply, chat_id=str(chat_id))
             return {"handled": True, "command": "/resume", "reply": reply}
 

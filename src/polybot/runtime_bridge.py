@@ -25,15 +25,15 @@ from polybot.models import (
     MarketCandidate,
     OrderBookSnapshot,
     OrderRecord,
-    SettlementRoute,
     TradingMode,
     WalletBalances,
 )
 from polybot.notify.inbox import InboxService
 from polybot.notify.telegram import TelegramBotClient
 from polybot.notify.webhook import WebhookNotifier
-from polybot.polymarket.book import decimal, fee_usd
+from polybot.polymarket.book import decimal, fee_usd, quantize_price
 from polybot.polymarket.client import PolymarketAdapter
+from polybot.polymarket.discovery import asset_id
 from polybot.polymarket.live import LivePolymarketAdapter
 from polybot.polymarket.paper import PaperPolymarketAdapter
 from polybot.polymarket.wallet_chain import (
@@ -79,7 +79,7 @@ class PolymarketEngineAdapter:
     - Paper mode NEVER instantiates ``AsyncSecureClient``, deploys wallets, signs, broadcasts,
       or sends CLOB heartbeats.
     - Paper fills walk the normalized L2 orderbook in ``Decimal`` with exact non-linear
-      ``FeeScheduleModel`` fees while letting ``BotEngine`` remain the single DB writer.
+      ``FeeScheduleModel`` fees under a single ledger transaction.
     - Live mode delegates execution, bounded approvals, reconciliation, heartbeats, and
       single-sender ``WalletChain`` custody to ``LivePolymarketAdapter``.
     """
@@ -95,7 +95,6 @@ class PolymarketEngineAdapter:
         self.settings = settings
         self.db = db
         self._markets_by_id: dict[str, MarketCandidate] = {}
-        self._markets_by_condition: dict[str, MarketCandidate] = {}
 
     @property
     def mode(self) -> TradingMode:
@@ -111,8 +110,6 @@ class PolymarketEngineAdapter:
         markets = await self.raw.discover_markets(limit=limit)
         for m in markets:
             self._markets_by_id[m.market_id] = m
-            if m.condition_id:
-                self._markets_by_condition[m.condition_id] = m
         return markets
 
     async def get_orderbook(self, token_id: str) -> OrderBookSnapshot:
@@ -131,8 +128,6 @@ class PolymarketEngineAdapter:
         except Exception:
             return None
         self._markets_by_id[fetched.market_id] = fetched
-        if fetched.condition_id:
-            self._markets_by_condition[fetched.condition_id] = fetched
         return fetched
 
     async def place_order(
@@ -141,173 +136,78 @@ class PolymarketEngineAdapter:
         *,
         orderbook: OrderBookSnapshot | None = None,
     ) -> OrderExecutionResult:
-        book = orderbook or await self.get_orderbook(order.token_id)
-        if isinstance(self.raw, PaperPolymarketAdapter):
-            return self._simulate_paper_fill(order, book)
-        if isinstance(self.raw, LivePolymarketAdapter):
-            return await self._execute_live_order(order, book)
-        raise RuntimeError(f"Unsupported adapter type: {type(self.raw).__name__}")
-
-    def _simulate_paper_fill(
-        self,
-        order: OrderRecord,
-        book: OrderBookSnapshot,
-    ) -> OrderExecutionResult:
-        """Exact Decimal L2 book walk + non-linear FeeScheduleModel without double DB writes."""
-        buy = order.side.value == "BUY"
-        limit = decimal(order.price)
-        remaining = decimal(order.requested_size)
-        levels = book.asks if buy else book.bids
-        schedule = self._market_fee_schedule(order.market_id)
-
-        if order.post_only:
-            best = levels[0].price_dec if levels else None
-            if best is not None and (best <= limit if buy else best >= limit):
-                return OrderExecutionResult(
-                    accepted=False,
-                    status="rejected",
-                    reason="post_only_would_cross",
-                )
-            return OrderExecutionResult(
-                accepted=True,
-                status="open",
-                exchange_order_id=f"paper_{order.id}",
-                filled_size=0.0,
-                avg_fill_price=order.price,
-                fee_usd=0.0,
-                slippage_bps=0.0,
-                reason="resting_post_only",
+        market = await self._resolve_market(order.market_id)
+        if (
+            order.mode != self.mode
+            or order.pair_id
+            or market is None
+            or order.condition_id != market.condition_id
+            or order.protocol_version != market.protocol_version
+            or order.settlement_route != market.settlement_route
+            or order.token_id != asset_id(market, order.outcome)
+        ):
+            raise ValueError("Order identity changed or requires paired execution")
+        qty = decimal(order.requested_size)
+        if order.side == "BUY":
+            limit = quantize_price(order.price, market.tick_size, order.side)
+            # Reserve the worst executable spend, including fees, even on a multi-level walk.
+            unit = limit + fee_usd(
+                1, min(limit, Decimal("0.5")), market.fee_schedule, post_only=order.post_only
             )
-
-        qty = Decimal(0)
-        notional = Decimal(0)
-        fees = Decimal(0)
-        for level in levels:
-            if (level.price_dec > limit) if buy else (level.price_dec < limit):
-                break
-            take = min(remaining - qty, level.size_dec)
-            if take <= 0:
-                continue
-            qty += take
-            notional += take * level.price_dec
-            fees += fee_usd(take, level.price_dec, schedule, post_only=False)
-            if qty >= remaining:
-                break
-
-        if qty <= 0 or (order.order_type == "FOK" and qty < remaining):
-            return OrderExecutionResult(
-                accepted=False,
-                status="rejected",
-                reason="insufficient_depth_at_limit",
-            )
-
-        best_px = levels[0].price_dec
-        avg_px = notional / qty
-        slippage_bps = float(abs(avg_px - best_px) * Decimal(10000) / best_px) if best_px > 0 else 0.0
-        status = "filled" if qty >= remaining else "partially_filled"
+            qty = min(qty, decimal(order.reserved_usd) / unit)
+        placed = await self.raw.place_order(
+            market,
+            order.outcome,
+            order.side,
+            qty,
+            order.price,
+            post_only=order.post_only,
+            order_type=order.order_type,
+            client_intent_id=order.client_intent_id,
+            position_id=order.position_id,
+            decision_id=order.decision_id,
+        )
         return OrderExecutionResult(
-            accepted=True,
-            status=status,
-            exchange_order_id=f"paper_{order.id}",
-            filled_size=float(qty),
-            avg_fill_price=float(avg_px),
-            fee_usd=float(fees),
-            slippage_bps=round(slippage_bps, 2),
-            reason="paper_l2_fill",
+            accepted=placed.status in ("filled", "open", "partial"),
+            status=placed.status,
+            exchange_order_id=placed.exchange_order_id,
+            filled_size=placed.filled_size,
+            fee_usd=placed.fee_usd,
+            reason=placed.reason,
         )
 
-    async def _execute_live_order(
-        self,
-        order: OrderRecord,
-        book: OrderBookSnapshot,
-    ) -> OrderExecutionResult:
-        """Delegate live execution through LivePolymarketAdapter's verified CLOB + WalletChain."""
-        live = self.raw
-        assert isinstance(live, LivePolymarketAdapter)
-        live._verify_holder()
-        if not live.risk_enabled:
-            return OrderExecutionResult(
-                accepted=False,
-                status="rejected",
-                reason="Live risk disabled until account reconciliation succeeds",
-            )
-        market = await self._resolve_market(order.market_id)
-        if market is None:
-            return OrderExecutionResult(
-                accepted=False,
-                status="rejected",
-                reason="Market metadata unavailable for live submission",
-            )
-        try:
-            await live._check_market(market)
-            await live.wallet.ensure_trading_approval(
-                market.settlement_route,
-                order.side,
-                order.reserved_usd,
-                allow_approvals=live.allow_approvals,
-                allow_operator_approvals=live.allow_operator_approvals,
-            )
-            signed = await live._sign(order, book)
-            reply = await live._client.post_order(signed)
-            if not reply.ok:
-                return OrderExecutionResult(
-                    accepted=False,
-                    status="rejected",
-                    reason=str(getattr(reply, "code", "exchange_rejected")),
-                )
-            raw_status = str(getattr(reply, "status", "open")).lower()
-            status = "open" if raw_status == "live" else raw_status
-            matched_raw = getattr(reply, "taking_amount", 0) if order.side.value == "BUY" else getattr(reply, "making_amount", 0)
-            filled = float(Decimal(str(matched_raw)) / Decimal(SCALE)) if matched_raw else (
-                order.requested_size if status in ("filled", "matched") else 0.0
-            )
-            await live._arm_heartbeat()
-            return OrderExecutionResult(
-                accepted=True,
-                status="filled" if status == "matched" else status,
-                exchange_order_id=str(getattr(reply, "order_id", "") or ""),
-                filled_size=filled,
-                avg_fill_price=order.price,
-                fee_usd=0.0,
-                slippage_bps=0.0,
-                reason="live_clob_submitted",
-            )
-        except Exception as exc:
-            logger.warning("Live order %s rejected: %s", order.id, exc)
-            return OrderExecutionResult(
-                accepted=False,
-                status="rejected",
-                reason=str(exc)[:240],
-            )
+    async def execute_pair(self, market: MarketCandidate, shares: float, gas: float) -> bool:
+        orders = await self.raw.execute_pair(market, shares, gas_reserve_usd=gas)
+        return all(o.status == "filled" for o in orders)
+
+    async def reconcile_resting(self) -> None:
+        if self.mode == TradingMode.PAPER:
+            await self.raw.reconcile()
 
     async def cancel_order(
         self,
         order_id: str,
         exchange_order_id: str | None = None,
     ) -> tuple[bool, str]:
-        if isinstance(self.raw, PaperPolymarketAdapter):
-            return True, ""
         try:
             ok = await self.raw.cancel_order(order_id)
             return (True, "") if ok else (False, "exchange_cancel_rejected")
         except Exception as exc:
-            return False, str(exc)[:200]
+            return False, type(exc).__name__
 
     async def cancel_all_open_orders(
         self,
         open_orders: Sequence[dict[str, Any]],
     ) -> CancelAllResult:
-        if isinstance(self.raw, PaperPolymarketAdapter):
-            return CancelAllResult(
-                cancelled=[str(o["id"]) for o in open_orders],
-                not_cancelled=[],
-            )
-        report = await self.raw.cancel_owned_orders()
+        ids = {str(o["id"]) for o in open_orders if o["mode"] == self.mode}
+        report = await self.raw.cancel_owned_orders(order_ids=ids)
+        # CLOB reports exchange hashes. The engine retries using local order IDs.
+        local = {o["exchange_order_id"]: o["id"] for o in open_orders if o["exchange_order_id"]}
         return CancelAllResult(
-            cancelled=list(report.get("cancelled", [])),
+            cancelled=[local.get(oid, oid) for oid in report["cancelled"]],
             not_cancelled=[
-                {"id": str(oid), "reason": "exchange_cancel_failed"}
-                for oid in report.get("not_cancelled", [])
+                {"id": local.get(oid, oid), "reason": "exchange_cancel_failed"}
+                for oid in report["not_cancelled"]
             ],
         )
 
@@ -324,44 +224,22 @@ class PolymarketEngineAdapter:
             )
         return await self.raw.get_balances()
 
-    async def check_market_resolution(
-        self,
-        condition_id: str,
-        settlement_route: SettlementRoute,
-    ) -> dict[str, Any] | None:
-        market = self._markets_by_condition.get(condition_id)
-        if market is None:
-            return None
-        try:
-            fresh = await self.raw.get_market(market.market_id)
-            self._markets_by_id[fresh.market_id] = fresh
-            self._markets_by_condition[fresh.condition_id] = fresh
-            finalized = fresh.resolution_status in ("resolved", "settled")
-            return {
-                "finalized": finalized,
-                "resolution_status": fresh.resolution_status,
-                "yes_price": fresh.yes_price,
-                "no_price": fresh.no_price,
-            }
-        except Exception:
-            return None
-
     async def redeem_position(self, position: dict[str, Any]) -> RedeemResult:
-        market = await self._resolve_market(str(position["market_id"]))
-        if isinstance(self.raw, PaperPolymarketAdapter):
-            outcome = str(position.get("outcome", "YES")).upper()
-            winning = False
-            if market is not None:
-                winning = (market.yes_price >= 0.99) if outcome == "YES" else (market.no_price >= 0.99)
-            payout = float(position["shares"]) if winning else 0.0
-            return RedeemResult(redeemed=True, payout_usd=round(payout, 4), reason="paper_redeem")
-        if market is None:
-            return RedeemResult(redeemed=False, reason="market_not_found")
         try:
+            market = await self.raw.get_market(str(position["market_id"]))
+            if (
+                market.condition_id != position["condition_id"]
+                or market.settlement_route != position["settlement_route"]
+                or market.resolution_status not in ("resolved", "settled")
+            ):
+                return RedeemResult(redeemed=False, reason="unverified_resolution")
+            old = await self.db.get_position(position["id"])
+            if not old or old["status"] != "open":
+                return RedeemResult(redeemed=False, reason="already_settled")
             payout = await self.raw.redeem_positions(market)
-            return RedeemResult(redeemed=True, payout_usd=float(payout), reason="onchain_redeem")
+            return RedeemResult(redeemed=True, payout_usd=float(payout))
         except Exception as exc:
-            return RedeemResult(redeemed=False, reason=str(exc)[:200])
+            return RedeemResult(redeemed=False, reason=type(exc).__name__)
 
     async def merge_pair(
         self,
@@ -371,13 +249,14 @@ class PolymarketEngineAdapter:
         pairs = min(float(yes_position["shares"]), float(no_position["shares"]))
         if pairs <= 0.0:
             return MergeResult(merged=False, reason="no_matched_shares")
-        if isinstance(self.raw, PaperPolymarketAdapter):
-            return MergeResult(
-                merged=True,
-                merged_shares=pairs,
-                proceeds_usd=round(pairs, 4),
-                reason="paper_merge",
-            )
+        if (
+            not yes_position.get("pair_id")
+            or any(yes_position[k] != no_position[k] for k in (
+                "market_id", "condition_id", "protocol_version", "settlement_route", "pair_id", "mode"
+            ))
+            or yes_position["mode"] != self.mode
+        ):
+            return MergeResult(merged=False, reason="pair_identity_mismatch")
         market = await self._resolve_market(str(yes_position["market_id"]))
         if market is None:
             return MergeResult(merged=False, reason="market_not_found")
@@ -388,13 +267,13 @@ class PolymarketEngineAdapter:
                 pair_id=yes_position.get("pair_id"),
             )
             return MergeResult(
-                merged=True,
+                merged=proceeds > 0,
                 merged_shares=pairs,
                 proceeds_usd=float(proceeds),
                 reason="onchain_merge",
             )
         except Exception as exc:
-            return MergeResult(merged=False, reason=str(exc)[:200])
+            return MergeResult(merged=False, reason=type(exc).__name__)
 
     async def execute_withdrawal(
         self,
@@ -563,8 +442,8 @@ class BotTrader:
                 )
 
     async def start(self) -> None:
-        await self.adapter.connect()
         await self.engine.load_state()
+        await self.adapter.connect()
         if self._auto_start_loops:
             await self.engine.start()
         if self.telegram.is_configured:
@@ -752,8 +631,6 @@ class BotTrader:
         if not orders:
             return []
         res = await self.adapter.cancel_all_open_orders(orders)
-        for oid in res.cancelled:
-            await self.rt.db.update_order_status(oid, "cancelled", reason="cancelled_by_operator")
         return list(res.not_cancelled)
 
     async def quote_close(self, position: dict[str, Any]) -> dict[str, Any]:
@@ -787,11 +664,13 @@ class BotTrader:
             )
         except (ValueError, RuntimeError, KeyError) as exc:
             raise TradeRefused(str(exc)) from exc
-        proceeds = round(float(closed["cost_basis_usd"]) + float(closed["realized_pnl_usd"]), 4)
+        pnl = closed["realized_pnl_usd"] - position["realized_pnl_usd"]
+        proceeds = position["cost_basis_usd"] + pnl
+        fee = closed["fees_paid_usd"] - position["fees_paid_usd"]
         return {
-            "shares": float(closed["shares"]),
-            "price": float(closed["current_bid"]),
-            "proceeds": proceeds,
+            "shares": position["shares"],
+            "price": round((proceeds + fee) / position["shares"], 4),
+            "proceeds": round(proceeds, 4),
         }
 
     async def merge_pair(self, legs: list[dict[str, Any]]) -> dict[str, Any]:
