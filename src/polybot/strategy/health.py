@@ -1,0 +1,683 @@
+"""Shared diagnostics for CLI doctor, GET /api/overview health slice, and Go-Live checklist."""
+
+from __future__ import annotations
+
+import logging
+import time
+from datetime import UTC, datetime
+from typing import Any
+
+import httpx
+
+from polybot.config import Settings, sanitize_url
+from polybot.db import Database
+from polybot.llm.router import FallbackLLMRouter
+from polybot.models import ComponentHealth, DoctorReport, TradingMode, WalletBalances
+from polybot.research.aggregator import ResearchAggregator
+from polybot.strategy.quant import compute_brier_scores
+
+logger = logging.getLogger(__name__)
+
+POLYGON_CHAIN_ID = 137
+GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
+POLYMARKET_GAMMA_PING_URL = "https://gamma-api.polymarket.com/markets?limit=1"
+POLYMARKET_CLOB_PING_URL = "https://clob.polymarket.com/time"
+
+
+def _human_elapsed(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    if secs < 60:
+        return f"{secs}s ago"
+    mins, rem = divmod(secs, 60)
+    if mins < 60:
+        return f"{mins}m ago" if rem == 0 else f"{mins}m {rem}s ago"
+    hours, rem_m = divmod(mins, 60)
+    return f"{hours}h {rem_m}m ago"
+
+
+class HealthDiagnostics:
+    """Single source of truth for subsystem health, connection tests, and Go-Live readiness.
+
+    NEVER instantiates ``AsyncSecureClient``, deploys wallets, signs, broadcasts,
+    sends order heartbeats, or makes paid LLM probe calls.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        db: Database | None = None,
+        llm_router: FallbackLLMRouter | None = None,
+        researcher: ResearchAggregator | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.llm_router = llm_router
+        self.researcher = researcher
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.AsyncClient(timeout=8.0)
+
+        self._last_geoblock: ComponentHealth | None = None
+        self._last_rpc: ComponentHealth | None = None
+        self._last_polymarket: ComponentHealth | None = None
+
+    async def aclose(self) -> None:
+        if self._owns_client:
+            await self._client.aclose()
+
+    async def check_database(self) -> ComponentHealth:
+        if self.db is None:
+            return ComponentHealth(
+                name="database",
+                ok=False,
+                status="disconnected",
+                detail="Database handle not attached",
+            )
+        try:
+            pragmas = await self.db.get_pragmas()
+            wal_ok = str(pragmas.get("journal_mode", "")).lower() == "wal"
+            fk_ok = int(pragmas.get("foreign_keys", 0) or 0) == 1
+            ok = wal_ok and fk_ok
+            return ComponentHealth(
+                name="database",
+                ok=ok,
+                status="ok" if ok else "degraded",
+                detail=(
+                    "SQLite WAL + foreign keys active"
+                    if ok
+                    else f"Unexpected SQLite pragmas: {pragmas}"
+                ),
+                metadata=pragmas,
+            )
+        except Exception as exc:
+            return ComponentHealth(
+                name="database",
+                ok=False,
+                status="error",
+                detail=f"SQLite error: {exc}",
+            )
+
+    async def check_polygon_rpc(self) -> ComponentHealth:
+        urls = self.settings.rpc_urls
+        if not urls:
+            return ComponentHealth(
+                name="polygon_rpc",
+                ok=False,
+                status="unconfigured",
+                detail="No POLYGON_RPC_URL configured",
+            )
+
+        errors: list[str] = []
+        for url in urls:
+            safe = sanitize_url(url)
+            try:
+                resp = await self._client.post(
+                    url,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []},
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                raw_hex = payload.get("result") if isinstance(payload, dict) else None
+                if isinstance(raw_hex, str):
+                    chain_id = int(raw_hex, 16)
+                    if chain_id == POLYGON_CHAIN_ID:
+                        comp = ComponentHealth(
+                            name="polygon_rpc",
+                            ok=True,
+                            status="ok",
+                            detail=f"Connected to Polygon chain {chain_id}",
+                            metadata={"url": safe, "chain_id": chain_id},
+                        )
+                        self._last_rpc = comp
+                        return comp
+                    errors.append(f"{safe}: wrong chain_id={chain_id}")
+                else:
+                    errors.append(f"{safe}: missing result")
+            except Exception as exc:
+                errors.append(f"{safe}: {exc}")
+
+        comp = ComponentHealth(
+            name="polygon_rpc",
+            ok=False,
+            status="error",
+            detail="; ".join(errors[:2]),
+            metadata={"urls_tried": [sanitize_url(u) for u in urls]},
+        )
+        self._last_rpc = comp
+        return comp
+
+    async def check_polymarket_public(self) -> ComponentHealth:
+        """Check public Polymarket Gamma & CLOB reachability (strictly read-only, no signing)."""
+        gamma_ok = False
+        clob_ok = False
+        details: list[str] = []
+        try:
+            r_gamma = await self._client.get(POLYMARKET_GAMMA_PING_URL)
+            gamma_ok = r_gamma.status_code == 200
+            if not gamma_ok:
+                details.append(f"Gamma HTTP {r_gamma.status_code}")
+        except Exception as exc:
+            details.append(f"Gamma unreachable: {exc}")
+
+        try:
+            r_clob = await self._client.get(POLYMARKET_CLOB_PING_URL)
+            clob_ok = r_clob.status_code == 200
+            if not clob_ok:
+                details.append(f"CLOB HTTP {r_clob.status_code}")
+        except Exception as exc:
+            details.append(f"CLOB unreachable: {exc}")
+
+        ok = gamma_ok and clob_ok
+        comp = ComponentHealth(
+            name="polymarket_public",
+            ok=ok,
+            status="ok" if ok else ("degraded" if (gamma_ok or clob_ok) else "error"),
+            detail="Gamma & CLOB public APIs reachable" if ok else "; ".join(details),
+            metadata={"gamma_ok": gamma_ok, "clob_ok": clob_ok},
+        )
+        self._last_polymarket = comp
+        return comp
+
+    async def check_geoblock(self) -> ComponentHealth:
+        """Query Polymarket's public geoblock endpoint; surface unverified on error."""
+        try:
+            resp = await self._client.get(GEOBLOCK_URL)
+            resp.raise_for_status()
+            data = resp.json()
+            if not isinstance(data, dict) or "blocked" not in data:
+                comp = ComponentHealth(
+                    name="geoblock",
+                    ok=False,
+                    status="unverified",
+                    detail="Geoblock response missing 'blocked' field",
+                )
+            else:
+                blocked = bool(data.get("blocked"))
+                country = str(data.get("country", "") or "")
+                comp = ComponentHealth(
+                    name="geoblock",
+                    ok=not blocked,
+                    status="blocked" if blocked else "ok",
+                    detail=(
+                        f"Region blocked ({country or 'unknown'})"
+                        if blocked
+                        else f"Region allowed ({country or 'verified'})"
+                    ),
+                    metadata={"blocked": blocked, "country": country},
+                )
+        except Exception as exc:
+            comp = ComponentHealth(
+                name="geoblock",
+                ok=False,
+                status="unverified",
+                detail=f"Geoblock check failed: {exc}",
+            )
+        self._last_geoblock = comp
+        return comp
+
+    async def check_llm_status(self) -> ComponentHealth:
+        """Report LLM status strictly from real calls & config (NEVER makes paid probe calls)."""
+        spend_usd, calls_today = (0.0, 0)
+        if self.db is not None:
+            spend_usd, calls_today = await self.db.get_daily_llm_spend_and_calls(mode=None)
+
+        telemetry = self.llm_router.telemetry_snapshot() if self.llm_router else {}
+        last_ok = telemetry.get("last_call_ok")
+        last_err = telemetry.get("last_error")
+
+        has_key_or_local = self._has_llm_credentials()
+        if not has_key_or_local and last_ok is None:
+            return ComponentHealth(
+                name="llm",
+                ok=False,
+                status="unconfigured",
+                detail="No LLM API key configured for primary cloud provider",
+                metadata={
+                    "calls_today": calls_today,
+                    "max_calls": self.settings.max_llm_calls_per_day,
+                    "spend_usd": round(spend_usd, 4),
+                    "budget_usd": self.settings.max_daily_llm_budget_usd,
+                    **telemetry,
+                },
+            )
+
+        if last_ok is False:
+            status = "error"
+            ok = False
+            detail = f"Last real AI call failed: {last_err}"
+        elif last_ok is True:
+            status = "ok"
+            ok = True
+            detail = (
+                f"Last call succeeded via {telemetry.get('last_provider')}/"
+                f"{telemetry.get('last_model')} ({telemetry.get('last_latency_ms', 0)}ms)"
+            )
+        else:
+            status = "ready"
+            ok = True
+            detail = "Configured (awaiting first real scan call; no paid probe sent)"
+
+        return ComponentHealth(
+            name="llm",
+            ok=ok,
+            status=status,
+            detail=detail,
+            metadata={
+                "calls_today": calls_today,
+                "max_calls": self.settings.max_llm_calls_per_day,
+                "spend_usd": round(spend_usd, 4),
+                "budget_usd": self.settings.max_daily_llm_budget_usd,
+                **telemetry,
+            },
+        )
+
+    def _has_llm_credentials(self) -> bool:
+        provider = self.settings.llm_provider.value
+        if provider == "anthropic":
+            return bool(self.settings.anthropic_api_key or self.settings.llm_primary_api_key)
+        if provider == "gemini":
+            return bool(self.settings.gemini_api_key or self.settings.llm_primary_api_key)
+        lower_url = self.settings.llm_base_url.lower()
+        if any(h in lower_url for h in ("127.0.0.1", "localhost", "::1", ":11434")):
+            return True
+        return bool(self.settings.llm_primary_api_key)
+
+    def check_research_status(self) -> ComponentHealth:
+        """Report configured news/search sources and article counts from last gather."""
+        if self.researcher is None:
+            return ComponentHealth(
+                name="research",
+                ok=bool(self.settings.enable_rss_news),
+                status="ready" if self.settings.enable_rss_news else "unconfigured",
+                detail="Research aggregator not attached",
+                metadata={"source_counts": {}},
+            )
+
+        counts = dict(self.researcher.last_source_counts)
+        errors = dict(self.researcher.last_errors)
+        providers = [p.name for p in self.researcher.providers]
+        total_articles = sum(counts.values())
+
+        if not providers:
+            return ComponentHealth(
+                name="research",
+                ok=False,
+                status="unconfigured",
+                detail="No news or search providers enabled",
+                metadata={"providers": [], "source_counts": {}},
+            )
+
+        if self.researcher.last_fetched_at is None:
+            return ComponentHealth(
+                name="research",
+                ok=True,
+                status="ready",
+                detail=f"{len(providers)} news provider(s) configured (awaiting first scan)",
+                metadata={"providers": providers, "source_counts": counts},
+            )
+
+        if total_articles == 0:
+            return ComponentHealth(
+                name="research",
+                ok=False,
+                status="degraded",
+                detail="0 articles returned in last research run; AI would forecast blind",
+                metadata={
+                    "providers": providers,
+                    "source_counts": counts,
+                    "errors": errors,
+                    "last_fetched_at": self.researcher.last_fetched_at.isoformat(),
+                },
+            )
+
+        return ComponentHealth(
+            name="research",
+            ok=True,
+            status="ok",
+            detail=f"{total_articles} article(s) across {len(providers)} source(s)",
+            metadata={
+                "providers": providers,
+                "source_counts": counts,
+                "errors": errors,
+                "last_fetched_at": self.researcher.last_fetched_at.isoformat(),
+            },
+        )
+
+    def check_wallet_readiness(
+        self,
+        *,
+        balances: WalletBalances | None = None,
+        approvals_complete: bool | None = None,
+        closed_only: bool | None = None,
+    ) -> ComponentHealth:
+        """Inspect wallet/gas/approvals readiness without triggering any live SDK side effects."""
+        if balances is None:
+            if self.settings.trading_mode == TradingMode.PAPER:
+                return ComponentHealth(
+                    name="wallet",
+                    ok=True,
+                    status="paper",
+                    detail="Paper trading mode active (no live wallet signing)",
+                    metadata={"mode": "paper"},
+                )
+            keystore_exists = self.settings.keystore_path.exists()
+            has_key = bool(self.settings.polymarket_private_key) or keystore_exists
+            return ComponentHealth(
+                name="wallet",
+                ok=has_key,
+                status="unverified" if has_key else "missing",
+                detail=(
+                    "Wallet credentials present; balances & approvals not yet synced"
+                    if has_key
+                    else "No wallet keystore or private key configured for live mode"
+                ),
+                metadata={"keystore_exists": keystore_exists, "approvals_complete": approvals_complete},
+            )
+
+        issues: list[str] = []
+        if balances.pol < self.settings.min_pol_gas:
+            issues.append(
+                f"{balances.pol:.2f} POL left (below {self.settings.min_pol_gas:.2f} POL minimum)"
+            )
+        if balances.pusd <= 0.0 and self.settings.trading_mode == TradingMode.LIVE:
+            issues.append("pUSD balance is 0.00")
+        if approvals_complete is False:
+            issues.append("Trading approvals incomplete")
+        if closed_only is True:
+            issues.append("Account is in closed-only mode")
+
+        ok = len(issues) == 0
+        return ComponentHealth(
+            name="wallet",
+            ok=ok,
+            status="ok" if ok else "degraded",
+            detail="Wallet balances & gas ready" if ok else "; ".join(issues),
+            metadata={
+                "wallet_address": balances.wallet_address,
+                "wallet_type": balances.wallet_type.value,
+                "is_proxy": balances.is_proxy,
+                "pusd": balances.pusd,
+                "usdce": balances.usdce,
+                "usdc_native": balances.usdc_native,
+                "pol": balances.pol,
+                "approvals_complete": approvals_complete,
+                "closed_only": closed_only,
+            },
+        )
+
+    def check_loops(
+        self,
+        loop_heartbeats: dict[str, float] | None = None,
+        *,
+        now_epoch: float | None = None,
+    ) -> ComponentHealth:
+        """Check whether scan, guardian, and wallet loops ran within 3x their configured interval."""
+        if not loop_heartbeats:
+            return ComponentHealth(
+                name="loops",
+                ok=True,
+                status="idle",
+                detail="All checks on time (loops starting)",
+                metadata={"heartbeats": {}, "stale": []},
+            )
+
+        now_ts = time.time() if now_epoch is None else now_epoch
+        specs = (
+            ("scan", "Market scan", self.settings.scan_interval_seconds),
+            ("guardian", "Exit checks", self.settings.guardian_interval_seconds),
+            ("wallet", "Wallet sync", self.settings.wallet_sync_interval_seconds),
+        )
+        stale_messages: list[str] = []
+        ages: dict[str, float] = {}
+        for key, label, interval in specs:
+            last_ts = loop_heartbeats.get(key)
+            if last_ts is None:
+                continue
+            age = max(0.0, now_ts - float(last_ts))
+            ages[key] = round(age, 1)
+            if age > (3.0 * interval):
+                stale_messages.append(f"{label} last ran {_human_elapsed(age)}")
+
+        if stale_messages:
+            return ComponentHealth(
+                name="loops",
+                ok=False,
+                status="stale",
+                detail="; ".join(stale_messages),
+                metadata={"ages_seconds": ages, "stale": stale_messages},
+            )
+        return ComponentHealth(
+            name="loops",
+            ok=True,
+            status="ok",
+            detail="All checks on time",
+            metadata={"ages_seconds": ages, "stale": []},
+        )
+
+    async def check_paper_calibration(self) -> ComponentHealth:
+        """Evaluate paper-mode Brier Score calibration record."""
+        if self.db is None:
+            return ComponentHealth(
+                name="paper_calibration",
+                ok=True,
+                status="no_data",
+                detail="No database attached",
+                metadata={"resolved_count": 0, "closed_trades": 0},
+            )
+
+        decisions = await self.db.list_ai_decisions(TradingMode.PAPER, limit=500)
+        positions = await self.db.list_positions(TradingMode.PAPER, status="closed")
+        brier = compute_brier_scores(decisions)
+        closed_count = len(positions)
+
+        if brier["resolved_count"] == 0:
+            detail = f"{closed_count} closed paper trade(s); awaiting resolved markets for Brier score"
+        else:
+            verdict = "beating market" if brier["ai_beats_market"] else "trailing market"
+            detail = (
+                f"{closed_count} closed paper trade(s); AI Brier {brier['ai_brier']:.4f} vs "
+                f"Market {brier['market_brier']:.4f} ({verdict}, n={brier['resolved_count']})"
+            )
+
+        return ComponentHealth(
+            name="paper_calibration",
+            ok=True,
+            status="ok" if brier["ai_beats_market"] else "info",
+            detail=detail,
+            metadata={"closed_trades": closed_count, **brier},
+        )
+
+    async def test_connection(self, target: str) -> ComponentHealth:
+        """Run a targeted health check for POST /api/health/test."""
+        name = target.strip().lower()
+        if name == "database":
+            return await self.check_database()
+        if name in ("polygon_rpc", "rpc", "polygon"):
+            return await self.check_polygon_rpc()
+        if name in ("polymarket", "polymarket_public", "clob", "gamma"):
+            return await self.check_polymarket_public()
+        if name == "geoblock":
+            return await self.check_geoblock()
+        if name == "llm":
+            return await self.check_llm_status()
+        if name in ("research", "news", "rss"):
+            return self.check_research_status()
+        if name == "wallet":
+            return self.check_wallet_readiness()
+        return ComponentHealth(
+            name=name,
+            ok=False,
+            status="unknown",
+            detail=f"Unknown health check target: {target}",
+        )
+
+    async def evaluate_go_live_checklist(
+        self,
+        *,
+        balances: WalletBalances | None = None,
+        approvals_complete: bool | None = None,
+        closed_only: bool | None = None,
+        geoblock_ok: bool | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate server-enforced Go-Live readiness checklist for POST /api/mode."""
+        if geoblock_ok is None and self._last_geoblock is not None:
+            geoblock_ok = self._last_geoblock.ok
+
+        wallet_loaded = balances is not None and bool(balances.wallet_address)
+        pusd_ok = balances is not None and balances.pusd > 0.0
+        pol_ok = balances is not None and balances.pol >= self.settings.min_pol_gas
+
+        llm_health = await self.check_llm_status()
+        research_health = self.check_research_status()
+        ai_and_news_ok = bool(
+            (llm_health.metadata.get("last_call_ok") is True)
+            and research_health.ok
+            and sum(research_health.metadata.get("source_counts", {}).values()) > 0
+        )
+
+        paper_cal = await self.check_paper_calibration()
+
+        checks = [
+            {
+                "id": "wallet_funded",
+                "label": "Wallet loaded, pUSD > 0, and sufficient POL gas",
+                "ok": wallet_loaded and pusd_ok and pol_ok,
+                "detail": (
+                    f"pUSD={balances.pusd:.2f}, POL={balances.pol:.2f}"
+                    if balances is not None
+                    else "Live wallet not loaded"
+                ),
+            },
+            {
+                "id": "trading_approvals",
+                "label": "Trading approvals complete",
+                "ok": approvals_complete is True,
+                "detail": (
+                    "Approvals verified"
+                    if approvals_complete is True
+                    else ("Approvals incomplete" if approvals_complete is False else "Unverified")
+                ),
+            },
+            {
+                "id": "account_eligibility",
+                "label": "Account not closed-only and region not geoblocked",
+                "ok": (closed_only is False) and (geoblock_ok is True),
+                "detail": (
+                    "Eligible"
+                    if (closed_only is False and geoblock_ok is True)
+                    else f"closed_only={closed_only}, geoblock_ok={geoblock_ok}"
+                ),
+            },
+            {
+                "id": "ai_and_news",
+                "label": "AI and news both succeeded in last scan",
+                "ok": ai_and_news_ok,
+                "detail": f"AI={llm_health.status}, News={research_health.status}",
+            },
+        ]
+
+        blocking = [c["id"] for c in checks if not c["ok"]]
+        return {
+            "ready": len(blocking) == 0,
+            "checks": checks,
+            "blocking_reasons": blocking,
+            "paper_record": paper_cal.metadata,
+        }
+
+    async def run_doctor(
+        self,
+        *,
+        check_network: bool = True,
+        balances: WalletBalances | None = None,
+        approvals_complete: bool | None = None,
+        closed_only: bool | None = None,
+        loop_heartbeats: dict[str, float] | None = None,
+    ) -> DoctorReport:
+        """Run full diagnostic report shared by `polybot doctor` CLI and web overview."""
+        components: list[ComponentHealth] = []
+        warnings: list[str] = []
+
+        if self.db is not None:
+            components.append(await self.check_database())
+        if check_network:
+            components.append(await self.check_polygon_rpc())
+            components.append(await self.check_polymarket_public())
+            components.append(await self.check_geoblock())
+        components.append(
+            self.check_wallet_readiness(
+                balances=balances,
+                approvals_complete=approvals_complete,
+                closed_only=closed_only,
+            )
+        )
+        components.append(await self.check_llm_status())
+        components.append(self.check_research_status())
+        components.append(self.check_loops(loop_heartbeats))
+        components.append(await self.check_paper_calibration())
+
+        for comp in components:
+            if not comp.ok:
+                warnings.append(f"{comp.name}: {comp.detail}")
+
+        # In paper mode, only database failure is fatal for overall doctor ok; warn on network/unconfigured
+        critical_names = (
+            {"database"}
+            if self.settings.trading_mode == TradingMode.PAPER
+            else {"database", "polygon_rpc", "polymarket_public", "geoblock", "wallet"}
+        )
+        overall_ok = all(comp.ok for comp in components if comp.name in critical_names)
+
+        return DoctorReport(
+            ok=overall_ok,
+            mode=self.settings.trading_mode,
+            components=components,
+            warnings=warnings,
+            checked_at=datetime.now(UTC),
+        )
+
+    async def build_health_slice(
+        self,
+        *,
+        balances: WalletBalances | None = None,
+        approvals_complete: bool | None = None,
+        closed_only: bool | None = None,
+        loop_heartbeats: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
+        """Build the ``health`` SSE/overview slice without triggering network probes."""
+        db_health = await self.check_database()
+        llm_health = await self.check_llm_status()
+        research_health = self.check_research_status()
+        wallet_health = self.check_wallet_readiness(
+            balances=balances,
+            approvals_complete=approvals_complete,
+            closed_only=closed_only,
+        )
+        loop_health = self.check_loops(loop_heartbeats)
+        go_live = await self.evaluate_go_live_checklist(
+            balances=balances,
+            approvals_complete=approvals_complete,
+            closed_only=closed_only,
+        )
+
+        connections = [
+            db_health.model_dump(mode="json"),
+            wallet_health.model_dump(mode="json"),
+            llm_health.model_dump(mode="json"),
+            research_health.model_dump(mode="json"),
+        ]
+        if self._last_rpc is not None:
+            connections.append(self._last_rpc.model_dump(mode="json"))
+        if self._last_polymarket is not None:
+            connections.append(self._last_polymarket.model_dump(mode="json"))
+        if self._last_geoblock is not None:
+            connections.append(self._last_geoblock.model_dump(mode="json"))
+
+        return {
+            "connections": connections,
+            "ai_usage": llm_health.metadata,
+            "news_sources": research_health.metadata,
+            "loops": loop_health.model_dump(mode="json"),
+            "go_live_checklist": go_live,
+            "checked_at": datetime.now(UTC).isoformat(),
+        }
