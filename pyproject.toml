@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "polymarket-bot"
+version = "0.1.0"
+description = "24/7 AI-driven Polymarket trading, autonomous wallet manager, and Caddy HTTPS web dashboard for Podman."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "polymarket-client>=0.24.0,<0.25.0",
+    "web3>=7.16.0,<8.0.0",
+    "eth-account>=0.13.7,<0.14.0",
+    "fastapi>=0.135.0,<1.0.0",
+    "uvicorn[standard]>=0.32.0",
+    "httpx>=0.28.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "aiosqlite>=0.20.0",
+    "feedparser>=6.0.11",
+    "segno>=1.6.1",
+    "orjson>=3.10.0",
+    "tenacity>=9.0.0",
+]
+
+[project.scripts]
+polybot = "polybot.cli:cli_entry"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "ruff>=0.8.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/polybot"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501", "B008", "SIM105", "SIM108"]

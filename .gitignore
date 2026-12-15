@@ -1,0 +1,16 @@
+.env
+.env.*
+!.env.example
+data/
+*.key
+wallet.json
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv/
+dist/
+build/
+*.egg-info/
+deploy/Caddyfile
+deploy/polymarket-bot.container

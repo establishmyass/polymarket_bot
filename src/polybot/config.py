@@ -1,0 +1,409 @@
+"""Application configuration, secret handling, and log redaction."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+
+from pydantic import AliasChoices, Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from polybot.models import LLMProviderKind, TradingMode, WalletType
+
+_PRIVATE_KEY_RE = re.compile(r"\b0x[a-fA-F0-9]{64}\b")
+_BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
+_TELEGRAM_TOKEN_RE = re.compile(r"\bbot\d{6,}:[A-Za-z0-9_-]{20,}\b")
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
+_SENSITIVE_PATH_SEGMENT_RE = re.compile(
+    r"(?i)(/(?:v[0-9]+|api|webhooks|hooks|rpc|token|key|keys)/)([^/?#]+)"
+)
+_HEX_OR_SECRET_SEGMENT_RE = re.compile(r"/[A-Za-z0-9_-]{24,}(?=/|$)")
+
+
+def mask_secret_value(value: str | SecretStr | None) -> str:
+    """Return a masked representation of a secret for UI display."""
+    raw = value.get_secret_value() if isinstance(value, SecretStr) else (value or "")
+    raw = raw.strip()
+    if not raw:
+        return ""
+    if len(raw) <= 8:
+        return "****"
+    return f"****{raw[-4:]}"
+
+
+def sanitize_url(url: str) -> str:
+    """Strip credentials, query strings, fragments, and token-like path segments from a URL."""
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "[REDACTED_URL]"
+    if not parts.scheme or not parts.hostname:
+        return url
+    host = parts.hostname
+    if parts.port:
+        host = f"{host}:{parts.port}"
+    path = parts.path or ""
+    path = _TELEGRAM_TOKEN_RE.sub("bot[REDACTED]", path)
+    path = _SENSITIVE_PATH_SEGMENT_RE.sub(r"\1[REDACTED]", path)
+    path = _HEX_OR_SECRET_SEGMENT_RE.sub("/[REDACTED]", path)
+    if parts.query:
+        return f"{parts.scheme}://{host}{path}?[REDACTED]"
+    return f"{parts.scheme}://{host}{path}"
+
+
+def _secret_str_val(secret: SecretStr | None) -> str:
+    if secret is None:
+        return ""
+    return secret.get_secret_value().strip()
+
+
+class Settings(BaseSettings):
+    """Typed environment settings for polybot with secret protection."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    # --- Deployment & Web Dashboard ------------------------------------------
+    host: str = "0.0.0.0"
+    port: int = Field(default=8080, ge=1, le=65535)
+    host_port: int = Field(default=8090, ge=1, le=65535)
+    caddy_domain: str = ""
+    public_origin: str = "http://127.0.0.1:8090"
+    caddy_mode: str = "host"
+    forwarded_allow_ips: str = "127.0.0.1,::1"
+    data_dir: str = "data"
+
+    # --- Auth & Sessions -----------------------------------------------------
+    dashboard_username: str = "admin"
+    dashboard_password_hash: SecretStr | None = None
+    dashboard_password: SecretStr | None = None
+    session_secret: SecretStr | None = None
+    session_idle_ttl_seconds: int = Field(default=43200, ge=60)
+    session_absolute_ttl_seconds: int = Field(default=604800, ge=300)
+
+    # --- Trading Mode & Wallet -----------------------------------------------
+    trading_mode: TradingMode = TradingMode.PAPER
+    paper_starting_balance_usd: float = Field(default=1000.0, gt=0.0)
+    auto_create_wallet: bool = False
+    wallet_keystore_path: str = ""
+    wallet_password_file: str = ""
+    polymarket_private_key: SecretStr | None = None
+    polymarket_funder_address: str = ""
+    polymarket_wallet_type: WalletType = WalletType.EOA
+    polygon_rpc_url: str = "https://polygon-rpc.com"
+    polygon_fallback_rpc_urls: str = (
+        "https://polygon-bor-rpc.publicnode.com,https://1rpc.io/matic"
+    )
+    max_fee_per_gas_gwei: float = Field(default=150.0, gt=0.0)
+    max_priority_fee_gwei: float = Field(default=40.0, gt=0.0)
+    max_tx_gas_pol: float = Field(default=0.25, gt=0.0)
+    default_withdraw_address: str = ""
+
+    # --- AI Providers & Calibration ------------------------------------------
+    llm_provider: LLMProviderKind = LLMProviderKind.OPENAI_COMPAT
+    llm_base_url: str = "https://api.openai.com/v1"
+    llm_primary_api_key: SecretStr | None = Field(
+        default=None,
+        validation_alias=AliasChoices(
+            "llm_primary_api_key",
+            "LLM_PRIMARY_API_KEY",
+            "llm_api_key",
+            "LLM_API_KEY",
+        ),
+    )
+    llm_model: str = "gpt-4o-mini"
+
+    anthropic_api_key: SecretStr | None = None
+    anthropic_model: str = "claude-sonnet-4-5"
+
+    gemini_api_key: SecretStr | None = None
+    gemini_model: str = "gemini-2.5-pro"
+
+    llm_fallback_provider: str = ""
+    llm_fallback_base_url: str = ""
+    llm_fallback_api_key: SecretStr | None = None
+    llm_fallback_model: str = ""
+
+    llm_prior_shrinkage: float = Field(default=0.35, ge=0.0, le=1.0)
+    max_llm_calls_per_day: int = Field(default=150, ge=1)
+    max_daily_llm_budget_usd: float = Field(default=5.0, ge=0.0)
+    llm_price_move_trigger: float = Field(default=0.05, ge=0.0, le=1.0)
+
+    # --- Research Providers --------------------------------------------------
+    enable_rss_news: bool = True
+    extra_rss_feeds: str = ""
+    searxng_base_url: str = ""
+    tavily_api_key: SecretStr | None = None
+    exa_api_key: SecretStr | None = None
+    brave_api_key: SecretStr | None = None
+
+    # --- Hybrid Strategy & Risk Guardrails -----------------------------------
+    max_trade_usd: float = Field(default=25.0, gt=0.0)
+    max_market_exposure_usd: float = Field(default=75.0, gt=0.0)
+    max_event_exposure_usd: float = Field(default=120.0, gt=0.0)
+    max_category_exposure_pct: float = Field(default=0.35, gt=0.0, le=1.0)
+    max_total_exposure_pct: float = Field(default=0.60, gt=0.0, le=1.0)
+    max_daily_loss_usd: float = Field(default=50.0, gt=0.0)
+    min_edge: float = Field(default=0.06, ge=0.0, le=1.0)
+    min_confidence: float = Field(default=0.65, ge=0.0, le=1.0)
+    kelly_fraction: float = Field(default=0.25, gt=0.0, le=1.0)
+    take_profit_pct: float = Field(default=0.25, gt=0.0)
+    stop_loss_pct: float = Field(default=0.20, gt=0.0, le=1.0)
+    min_market_liquidity_usd: float = Field(default=5000.0, ge=0.0)
+    min_market_volume_24h_usd: float = Field(default=2000.0, ge=0.0)
+    max_spread: float = Field(default=0.06, gt=0.0, le=1.0)
+    min_hours_to_resolution: float = Field(default=4.0, ge=0.0)
+    max_days_to_resolution: float = Field(default=90.0, gt=0.0)
+    annual_capital_hurdle_rate: float = Field(default=0.20, ge=0.0)
+    prefer_maker_post_only: bool = True
+    resting_order_ttl_seconds: int = Field(default=900, ge=30)
+    max_markets_per_scan: int = Field(default=8, ge=1)
+
+    # --- Arbitrage Guardrails ------------------------------------------------
+    enable_live_arb: bool = False
+    min_net_arb_edge_per_share: float = Field(default=0.010, ge=0.0)
+    max_book_age_ms: int = Field(default=5000, ge=100)
+    max_pair_skew_ms: int = Field(default=1500, ge=50)
+    max_unhedged_ms: int = Field(default=15000, ge=1000)
+    max_unwind_loss_usd: float = Field(default=5.0, ge=0.0)
+
+    # --- Wallet Lifecycle & Loop Cadence -------------------------------------
+    profit_prompt_threshold_usd: float = Field(default=50.0, gt=0.0)
+    min_pol_gas: float = Field(default=0.5, ge=0.0)
+    auto_wrap_collateral: bool = True
+    auto_redeem_positions: bool = True
+    cancel_open_orders_on_shutdown: bool = True
+    scan_interval_seconds: int = Field(default=300, ge=10)
+    guardian_interval_seconds: int = Field(default=30, ge=5)
+    wallet_sync_interval_seconds: int = Field(default=120, ge=15)
+
+    # --- Notifications -------------------------------------------------------
+    telegram_bot_token: SecretStr | None = None
+    telegram_chat_id: str = ""
+    telegram_user_id: str = ""
+    enable_telegram_withdrawals: bool = False
+    webhook_url: SecretStr | None = None
+
+    # --- Path & Derived Helpers ----------------------------------------------
+    @property
+    def data_path(self) -> Path:
+        return Path(self.data_dir)
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_path / "polybot.sqlite3"
+
+    @property
+    def keystore_path(self) -> Path:
+        if self.wallet_keystore_path.strip():
+            return Path(self.wallet_keystore_path.strip())
+        return self.data_path / "wallet.json"
+
+    @property
+    def session_secret_path(self) -> Path:
+        return self.data_path / "session.secret"
+
+    @property
+    def trusted_proxies(self) -> set[str]:
+        proxies: set[str] = set()
+        for entry in self.forwarded_allow_ips.split(","):
+            val = entry.strip()
+            if val and val != "*":
+                proxies.add(val)
+        return proxies
+
+    @property
+    def is_secure_cookie(self) -> bool:
+        return (
+            self.public_origin.strip().lower().startswith("https://")
+            or self.caddy_mode.strip().lower() != "local"
+        )
+
+    @property
+    def rpc_urls(self) -> list[str]:
+        urls: list[str] = []
+        if self.polygon_rpc_url.strip():
+            urls.append(self.polygon_rpc_url.strip())
+        for item in self.polygon_fallback_rpc_urls.split(","):
+            val = item.strip()
+            if val and val not in urls:
+                urls.append(val)
+        return urls
+
+    @property
+    def extra_rss_feed_list(self) -> list[str]:
+        return [u.strip() for u in self.extra_rss_feeds.split(",") if u.strip()]
+
+    def collect_secret_values(self) -> list[str]:
+        """Collect all non-empty raw secret strings for log scrubbing."""
+        secret_fields: list[SecretStr | None] = [
+            self.dashboard_password,
+            self.dashboard_password_hash,
+            self.session_secret,
+            self.polymarket_private_key,
+            self.llm_primary_api_key,
+            self.anthropic_api_key,
+            self.gemini_api_key,
+            self.llm_fallback_api_key,
+            self.tavily_api_key,
+            self.exa_api_key,
+            self.brave_api_key,
+            self.telegram_bot_token,
+            self.webhook_url,
+        ]
+        values: list[str] = []
+        for item in secret_fields:
+            raw = _secret_str_val(item)
+            if len(raw) >= 6:
+                values.append(raw)
+        return values
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Export masked settings safe for GET /api/settings responses."""
+        return {
+            "mutable": {
+                "max_trade_usd": self.max_trade_usd,
+                "max_market_exposure_usd": self.max_market_exposure_usd,
+                "max_event_exposure_usd": self.max_event_exposure_usd,
+                "max_category_exposure_pct": self.max_category_exposure_pct,
+                "max_total_exposure_pct": self.max_total_exposure_pct,
+                "max_daily_loss_usd": self.max_daily_loss_usd,
+                "min_edge": self.min_edge,
+                "min_confidence": self.min_confidence,
+                "kelly_fraction": self.kelly_fraction,
+                "take_profit_pct": self.take_profit_pct,
+                "stop_loss_pct": self.stop_loss_pct,
+                "min_market_liquidity_usd": self.min_market_liquidity_usd,
+                "min_market_volume_24h_usd": self.min_market_volume_24h_usd,
+                "max_spread": self.max_spread,
+                "min_hours_to_resolution": self.min_hours_to_resolution,
+                "max_days_to_resolution": self.max_days_to_resolution,
+                "annual_capital_hurdle_rate": self.annual_capital_hurdle_rate,
+                "prefer_maker_post_only": self.prefer_maker_post_only,
+                "resting_order_ttl_seconds": self.resting_order_ttl_seconds,
+                "max_markets_per_scan": self.max_markets_per_scan,
+                "llm_prior_shrinkage": self.llm_prior_shrinkage,
+                "max_llm_calls_per_day": self.max_llm_calls_per_day,
+                "max_daily_llm_budget_usd": self.max_daily_llm_budget_usd,
+                "llm_price_move_trigger": self.llm_price_move_trigger,
+                "enable_live_arb": self.enable_live_arb,
+                "min_net_arb_edge_per_share": self.min_net_arb_edge_per_share,
+                "profit_prompt_threshold_usd": self.profit_prompt_threshold_usd,
+                "min_pol_gas": self.min_pol_gas,
+                "auto_wrap_collateral": self.auto_wrap_collateral,
+                "auto_redeem_positions": self.auto_redeem_positions,
+                "scan_interval_seconds": self.scan_interval_seconds,
+                "guardian_interval_seconds": self.guardian_interval_seconds,
+                "wallet_sync_interval_seconds": self.wallet_sync_interval_seconds,
+            },
+            "readonly": {
+                "trading_mode": self.trading_mode.value,
+                "caddy_domain": self.caddy_domain,
+                "public_origin": self.public_origin,
+                "caddy_mode": self.caddy_mode,
+                "dashboard_username": self.dashboard_username,
+                "has_password_hash": bool(_secret_str_val(self.dashboard_password_hash)),
+                "wallet_type": self.polymarket_wallet_type.value,
+                "funder_address": self.polymarket_funder_address,
+                "default_withdraw_address": self.default_withdraw_address,
+                "polygon_rpc_url": sanitize_url(self.polygon_rpc_url),
+                "polygon_fallback_rpc_urls": [
+                    sanitize_url(u) for u in self.rpc_urls[1:]
+                ],
+                "llm_provider": self.llm_provider.value,
+                "llm_base_url": sanitize_url(self.llm_base_url),
+                "llm_model": self.llm_model,
+                "llm_primary_api_key_masked": mask_secret_value(self.llm_primary_api_key),
+                "anthropic_model": self.anthropic_model,
+                "anthropic_api_key_masked": mask_secret_value(self.anthropic_api_key),
+                "gemini_model": self.gemini_model,
+                "gemini_api_key_masked": mask_secret_value(self.gemini_api_key),
+                "llm_fallback_provider": self.llm_fallback_provider,
+                "llm_fallback_base_url": sanitize_url(self.llm_fallback_base_url),
+                "llm_fallback_model": self.llm_fallback_model,
+                "llm_fallback_api_key_masked": mask_secret_value(self.llm_fallback_api_key),
+                "enable_rss_news": self.enable_rss_news,
+                "extra_rss_feeds": [sanitize_url(u) for u in self.extra_rss_feed_list],
+                "searxng_base_url": sanitize_url(self.searxng_base_url),
+                "tavily_configured": bool(_secret_str_val(self.tavily_api_key)),
+                "exa_configured": bool(_secret_str_val(self.exa_api_key)),
+                "brave_configured": bool(_secret_str_val(self.brave_api_key)),
+                "telegram_configured": bool(
+                    _secret_str_val(self.telegram_bot_token) and self.telegram_chat_id.strip()
+                ),
+                "enable_telegram_withdrawals": self.enable_telegram_withdrawals,
+                "webhook_url": sanitize_url(_secret_str_val(self.webhook_url)),
+                "max_fee_per_gas_gwei": self.max_fee_per_gas_gwei,
+                "max_priority_fee_gwei": self.max_priority_fee_gwei,
+                "max_tx_gas_pol": self.max_tx_gas_pol,
+            },
+        }
+
+
+class RedactingLogFilter(logging.Filter):
+    """Logging filter that scrubs secrets, private keys, bearer tokens, and URL secrets."""
+
+    def __init__(self, secret_values: Sequence[str] = ()) -> None:
+        super().__init__()
+        self._secrets: list[str] = sorted(
+            {s for s in secret_values if len(s) >= 6},
+            key=len,
+            reverse=True,
+        )
+
+    def scrub_text(self, text: str) -> str:
+        if not text:
+            return text
+        out = text
+        for secret in self._secrets:
+            if secret in out:
+                out = out.replace(secret, "[REDACTED]")
+        out = _PRIVATE_KEY_RE.sub("[REDACTED_KEY]", out)
+        out = _BEARER_RE.sub("Bearer [REDACTED]", out)
+        out = _TELEGRAM_TOKEN_RE.sub("bot[REDACTED]", out)
+        out = _URL_RE.sub(lambda m: sanitize_url(m.group(0)), out)
+        return out
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            rendered = record.getMessage()
+        except Exception:
+            rendered = str(record.msg)
+        record.msg = self.scrub_text(rendered)
+        record.args = ()
+        if record.exc_text:
+            record.exc_text = self.scrub_text(record.exc_text)
+        return True
+
+
+def install_log_redaction(
+    settings: Settings,
+    logger_names: Sequence[str] | None = None,
+) -> RedactingLogFilter:
+    """Attach RedactingLogFilter to the root logger, its handlers, and named loggers."""
+    log_filter = RedactingLogFilter(settings.collect_secret_values())
+    targets = list(logger_names) if logger_names is not None else [
+        "",
+        "polybot",
+        "httpx",
+        "httpcore",
+        "uvicorn",
+        "uvicorn.access",
+        "uvicorn.error",
+    ]
+    for name in targets:
+        logger = logging.getLogger(name)
+        logger.addFilter(log_filter)
+        for handler in logger.handlers:
+            handler.addFilter(log_filter)
+    return log_filter

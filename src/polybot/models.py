@@ -1,0 +1,792 @@
+"""Domain models, enums, fee math, and orderbook depth-walking for polybot."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from datetime import UTC, datetime
+from decimal import Decimal
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+def utc_now() -> datetime:
+    """Return timezone-aware current UTC timestamp."""
+    return datetime.now(UTC)
+
+
+class BasePolyModel(BaseModel):
+    """Base Pydantic model hiding raw input values in validation errors."""
+
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# Enums
+# ---------------------------------------------------------------------------
+
+
+class TradingMode(StrEnum):
+    PAPER = "paper"
+    LIVE = "live"
+
+
+class EngineStateName(StrEnum):
+    RUNNING = "running"
+    PAUSED = "paused"
+    STOPPED = "stopped"
+
+
+class WalletType(StrEnum):
+    EOA = "eoa"
+    POLY_PROXY = "poly_proxy"
+    GNOSIS_SAFE = "gnosis_safe"
+    DEPOSIT_WALLET = "deposit_wallet"
+
+
+class SettlementRoute(StrEnum):
+    V1_STANDARD = "v1_standard"
+    V1_NEGRISK = "v1_negrisk"
+    V2_EXCHANGE_V3 = "v2_exchange_v3"
+
+
+class LLMProviderKind(StrEnum):
+    OPENAI_COMPAT = "openai_compat"
+    ANTHROPIC = "anthropic"
+    GEMINI = "gemini"
+
+
+class StrategyKind(StrEnum):
+    AI = "ai"
+    ARB = "arb"
+
+
+class OrderSide(StrEnum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+class OutcomeSide(StrEnum):
+    YES = "YES"
+    NO = "NO"
+
+
+class WithdrawalStatus(StrEnum):
+    PENDING = "pending"
+    SENDING = "sending"
+    SENT = "sent"
+    CONFIRMED = "confirmed"
+    FAILED = "failed"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+
+
+class ActionRequestKind(StrEnum):
+    PROFIT_AVAILABLE = "PROFIT_AVAILABLE"
+    ADD_GAS = "ADD_GAS"
+    CIRCUIT_BREAKER = "CIRCUIT_BREAKER"
+    UNMATCHED_ARB_LEG = "UNMATCHED_ARB_LEG"
+    SYSTEM_ALERT = "SYSTEM_ALERT"
+
+
+# ---------------------------------------------------------------------------
+# Fee Schedule & Orderbook Models
+# ---------------------------------------------------------------------------
+
+
+class FeeScheduleModel(BasePolyModel):
+    """Polymarket dynamic non-linear fee schedule.
+
+    Taker fee per share: ``rate * (p * (1 - p)) ** exponent``.
+    Makers pay zero when ``taker_only`` is True.
+    """
+
+    rate: float = Field(default=0.0, ge=0.0)
+    exponent: int = Field(default=1, ge=0)
+    taker_only: bool = True
+    rebate_rate: float = Field(default=0.0, ge=0.0)
+
+    def taker_fee_per_share_decimal(self, price: Decimal | float | str) -> Decimal:
+        """Return exact Decimal taker fee per share at ``price``."""
+        p = price if isinstance(price, Decimal) else Decimal(str(price))
+        if self.rate <= 0.0 or p <= Decimal("0") or p >= Decimal("1"):
+            return Decimal("0")
+        rate_dec = Decimal(str(self.rate))
+        variance_term = p * (Decimal("1") - p)
+        return rate_dec * (variance_term**self.exponent)
+
+    def taker_fee_per_share(self, price: float) -> float:
+        """Return float taker fee per share at ``price``."""
+        return float(self.taker_fee_per_share_decimal(price))
+
+    def total_taker_fee_decimal(
+        self,
+        shares: Decimal | float | str,
+        price: Decimal | float | str,
+    ) -> Decimal:
+        """Return exact Decimal taker fee for ``shares`` at ``price``."""
+        qty = shares if isinstance(shares, Decimal) else Decimal(str(shares))
+        if qty <= Decimal("0"):
+            return Decimal("0")
+        return qty * self.taker_fee_per_share_decimal(price)
+
+    def total_taker_fee(self, shares: float, price: float) -> float:
+        """Return float taker fee for ``shares`` at ``price``."""
+        return float(self.total_taker_fee_decimal(shares, price))
+
+    def maker_fee_per_share(self, price: float) -> float:
+        """Return maker fee per share (0.0 when ``taker_only`` is True)."""
+        if self.taker_only:
+            return 0.0
+        return self.taker_fee_per_share(price)
+
+
+class OrderBookLevel(BasePolyModel):
+    """Single price level on a CLOB orderbook."""
+
+    price: float = Field(ge=0.0, le=1.0)
+    size: float = Field(ge=0.0)
+
+    @property
+    def price_dec(self) -> Decimal:
+        return Decimal(str(self.price))
+
+    @property
+    def size_dec(self) -> Decimal:
+        return Decimal(str(self.size))
+
+
+class BookWalkQuote(BasePolyModel):
+    """Result of walking an L2 orderbook for a target size or budget."""
+
+    filled_shares: float = 0.0
+    vwap_price: float = 0.0
+    worst_price: float = 0.0
+    notional_usd: float = 0.0
+    fee_usd: float = 0.0
+    slippage_bps: float = 0.0
+    feasible: bool = False
+    reject_reason: str | None = None
+
+
+def _coerce_level(raw: Any) -> OrderBookLevel | None:
+    """Coerce dict, tuple, or SDK level object into an OrderBookLevel."""
+    if isinstance(raw, OrderBookLevel):
+        level = raw
+    elif isinstance(raw, dict):
+        level = OrderBookLevel(price=float(raw["price"]), size=float(raw["size"]))
+    elif isinstance(raw, (tuple, list)) and len(raw) >= 2:
+        level = OrderBookLevel(price=float(raw[0]), size=float(raw[1]))
+    elif hasattr(raw, "price") and hasattr(raw, "size"):
+        level = OrderBookLevel(price=float(raw.price), size=float(raw.size))
+    else:
+        raise TypeError(f"Unsupported orderbook level type: {type(raw).__name__}")
+    if level.size <= 0.0:
+        return None
+    return level
+
+
+class OrderBookSnapshot(BasePolyModel):
+    """Canonical L2 orderbook snapshot.
+
+    Canonical ordering enforced on construction:
+    - ``bids`` sorted **descending** by price (``bids[0]`` is best bid)
+    - ``asks`` sorted **ascending** by price (``asks[0]`` is best ask)
+    """
+
+    token_id: str
+    bids: list[OrderBookLevel] = Field(default_factory=list)
+    asks: list[OrderBookLevel] = Field(default_factory=list)
+    min_order_size: float = Field(default=5.0, ge=0.0)
+    tick_size: float = Field(default=0.01, gt=0.0)
+    server_timestamp_ms: int | None = None
+    received_monotonic_ms: int | None = None
+
+    @model_validator(mode="after")
+    def _normalize_ordering(self) -> OrderBookSnapshot:
+        self.bids = sorted(
+            (lvl for lvl in self.bids if lvl.size > 0.0),
+            key=lambda lvl: lvl.price_dec,
+            reverse=True,
+        )
+        self.asks = sorted(
+            (lvl for lvl in self.asks if lvl.size > 0.0),
+            key=lambda lvl: lvl.price_dec,
+        )
+        return self
+
+    @classmethod
+    def from_levels(
+        cls,
+        token_id: str,
+        raw_bids: Iterable[Any],
+        raw_asks: Iterable[Any],
+        *,
+        min_order_size: float = 5.0,
+        tick_size: float = 0.01,
+        server_timestamp_ms: int | None = None,
+        received_monotonic_ms: int | None = None,
+    ) -> OrderBookSnapshot:
+        """Build a normalized OrderBookSnapshot from raw SDK/REST levels.
+
+        SDK 0.24.0 returns bids ascending and asks descending; this constructor
+        normalizes bids descending (best first) and asks ascending (best first).
+        """
+        bids = [lvl for item in raw_bids if (lvl := _coerce_level(item)) is not None]
+        asks = [lvl for item in raw_asks if (lvl := _coerce_level(item)) is not None]
+        return cls(
+            token_id=token_id,
+            bids=bids,
+            asks=asks,
+            min_order_size=min_order_size,
+            tick_size=tick_size,
+            server_timestamp_ms=server_timestamp_ms,
+            received_monotonic_ms=received_monotonic_ms,
+        )
+
+    @property
+    def best_bid(self) -> float | None:
+        return self.bids[0].price if self.bids else None
+
+    @property
+    def best_ask(self) -> float | None:
+        return self.asks[0].price if self.asks else None
+
+    @property
+    def mid_price(self) -> float | None:
+        if self.best_bid is not None and self.best_ask is not None:
+            return float((Decimal(str(self.best_bid)) + Decimal(str(self.best_ask))) / Decimal("2"))
+        return self.best_ask if self.best_ask is not None else self.best_bid
+
+    @property
+    def spread(self) -> float | None:
+        if self.best_bid is None or self.best_ask is None:
+            return None
+        return float(Decimal(str(self.best_ask)) - Decimal(str(self.best_bid)))
+
+    def walk_buy_vwap(
+        self,
+        target_shares: float,
+        fee_schedule: FeeScheduleModel | None = None,
+    ) -> BookWalkQuote:
+        """Walk the ask side in Decimal arithmetic to buy ``target_shares``."""
+        target = Decimal(str(target_shares))
+        min_size = Decimal(str(self.min_order_size))
+        if target <= Decimal("0"):
+            return BookWalkQuote(feasible=False, reject_reason="non_positive_size")
+        if not self.asks:
+            return BookWalkQuote(feasible=False, reject_reason="empty_ask_book")
+        if target < min_size:
+            return BookWalkQuote(feasible=False, reject_reason="below_min_order_size")
+
+        remaining = target
+        filled = Decimal("0")
+        notional = Decimal("0")
+        fee_total = Decimal("0")
+        worst = Decimal("0")
+        best = self.asks[0].price_dec
+
+        for lvl in self.asks:
+            if remaining <= Decimal("0"):
+                break
+            take = min(lvl.size_dec, remaining)
+            filled += take
+            notional += take * lvl.price_dec
+            if fee_schedule is not None:
+                fee_total += fee_schedule.total_taker_fee_decimal(take, lvl.price_dec)
+            worst = lvl.price_dec
+            remaining -= take
+
+        vwap = notional / filled if filled > Decimal("0") else Decimal("0")
+        slippage_bps = (
+            ((vwap - best) / best) * Decimal("10000")
+            if filled > Decimal("0") and best > Decimal("0")
+            else Decimal("0")
+        )
+        if remaining > Decimal("0"):
+            return BookWalkQuote(
+                filled_shares=float(filled),
+                vwap_price=float(vwap),
+                worst_price=float(worst),
+                notional_usd=float(notional),
+                fee_usd=float(fee_total),
+                slippage_bps=float(slippage_bps),
+                feasible=False,
+                reject_reason="insufficient_ask_depth",
+            )
+        return BookWalkQuote(
+            filled_shares=float(filled),
+            vwap_price=float(vwap),
+            worst_price=float(worst),
+            notional_usd=float(notional),
+            fee_usd=float(fee_total),
+            slippage_bps=float(slippage_bps),
+            feasible=True,
+            reject_reason=None,
+        )
+
+    def walk_buy_notional(
+        self,
+        max_usd: float,
+        fee_schedule: FeeScheduleModel | None = None,
+    ) -> BookWalkQuote:
+        """Walk the ask side in Decimal arithmetic spending up to ``max_usd`` (including taker fee)."""
+        budget = Decimal(str(max_usd))
+        min_size = Decimal(str(self.min_order_size))
+        if budget <= Decimal("0"):
+            return BookWalkQuote(feasible=False, reject_reason="non_positive_budget")
+        if not self.asks:
+            return BookWalkQuote(feasible=False, reject_reason="empty_ask_book")
+
+        remaining_usd = budget
+        filled = Decimal("0")
+        notional = Decimal("0")
+        fee_total = Decimal("0")
+        worst = Decimal("0")
+        best = self.asks[0].price_dec
+
+        for lvl in self.asks:
+            if remaining_usd <= Decimal("1e-12"):
+                break
+            unit_fee = (
+                fee_schedule.taker_fee_per_share_decimal(lvl.price_dec)
+                if fee_schedule is not None
+                else Decimal("0")
+            )
+            unit_total = lvl.price_dec + unit_fee
+            if unit_total <= Decimal("0"):
+                continue
+            max_take = remaining_usd / unit_total
+            take = min(lvl.size_dec, max_take)
+            if take <= Decimal("0"):
+                break
+            lvl_notional = take * lvl.price_dec
+            lvl_fee = take * unit_fee
+            filled += take
+            notional += lvl_notional
+            fee_total += lvl_fee
+            worst = lvl.price_dec
+            remaining_usd -= lvl_notional + lvl_fee
+
+        vwap = notional / filled if filled > Decimal("0") else Decimal("0")
+        slippage_bps = (
+            ((vwap - best) / best) * Decimal("10000")
+            if filled > Decimal("0") and best > Decimal("0")
+            else Decimal("0")
+        )
+        if filled < min_size:
+            return BookWalkQuote(
+                filled_shares=float(filled),
+                vwap_price=float(vwap),
+                worst_price=float(worst),
+                notional_usd=float(notional),
+                fee_usd=float(fee_total),
+                slippage_bps=float(slippage_bps),
+                feasible=False,
+                reject_reason="below_min_order_size",
+            )
+        return BookWalkQuote(
+            filled_shares=float(filled),
+            vwap_price=float(vwap),
+            worst_price=float(worst),
+            notional_usd=float(notional),
+            fee_usd=float(fee_total),
+            slippage_bps=float(slippage_bps),
+            feasible=True,
+            reject_reason=None,
+        )
+
+    def walk_sell_vwap(
+        self,
+        target_shares: float,
+        fee_schedule: FeeScheduleModel | None = None,
+    ) -> BookWalkQuote:
+        """Walk the bid side in Decimal arithmetic to sell ``target_shares``."""
+        target = Decimal(str(target_shares))
+        min_size = Decimal(str(self.min_order_size))
+        if target <= Decimal("0"):
+            return BookWalkQuote(feasible=False, reject_reason="non_positive_size")
+        if not self.bids:
+            return BookWalkQuote(feasible=False, reject_reason="empty_bid_book")
+        if target < min_size:
+            return BookWalkQuote(feasible=False, reject_reason="below_min_order_size")
+
+        remaining = target
+        filled = Decimal("0")
+        notional = Decimal("0")
+        fee_total = Decimal("0")
+        worst = Decimal("0")
+        best = self.bids[0].price_dec
+
+        for lvl in self.bids:
+            if remaining <= Decimal("0"):
+                break
+            take = min(lvl.size_dec, remaining)
+            filled += take
+            notional += take * lvl.price_dec
+            if fee_schedule is not None:
+                fee_total += fee_schedule.total_taker_fee_decimal(take, lvl.price_dec)
+            worst = lvl.price_dec
+            remaining -= take
+
+        vwap = notional / filled if filled > Decimal("0") else Decimal("0")
+        slippage_bps = (
+            ((best - vwap) / best) * Decimal("10000")
+            if filled > Decimal("0") and best > Decimal("0")
+            else Decimal("0")
+        )
+        if remaining > Decimal("0"):
+            return BookWalkQuote(
+                filled_shares=float(filled),
+                vwap_price=float(vwap),
+                worst_price=float(worst),
+                notional_usd=float(notional),
+                fee_usd=float(fee_total),
+                slippage_bps=float(slippage_bps),
+                feasible=False,
+                reject_reason="insufficient_bid_depth",
+            )
+        return BookWalkQuote(
+            filled_shares=float(filled),
+            vwap_price=float(vwap),
+            worst_price=float(worst),
+            notional_usd=float(notional),
+            fee_usd=float(fee_total),
+            slippage_bps=float(slippage_bps),
+            feasible=True,
+            reject_reason=None,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Market, Research & Forecast Models
+# ---------------------------------------------------------------------------
+
+
+class MarketCandidate(BasePolyModel):
+    """Normalized Polymarket market candidate carrying 3-route settlement metadata."""
+
+    market_id: str
+    condition_id: str
+    question: str
+    slug: str
+    event_id: str = ""
+    event_title: str = ""
+    category: str = ""
+    protocol_version: Literal["v1", "v2"] = "v1"
+    settlement_route: SettlementRoute = SettlementRoute.V1_STANDARD
+    neg_risk: bool = False
+    is_augmented_placeholder: bool = False
+    yes_token_id: str
+    no_token_id: str
+    yes_position_id: str | None = None
+    no_position_id: str | None = None
+    yes_price: float = Field(ge=0.0, le=1.0)
+    no_price: float = Field(ge=0.0, le=1.0)
+    best_bid: float | None = None
+    best_ask: float | None = None
+    spread: float | None = None
+    liquidity_usd: float = Field(default=0.0, ge=0.0)
+    volume_24h_usd: float = Field(default=0.0, ge=0.0)
+    min_order_size: float = Field(default=5.0, ge=0.0)
+    tick_size: float = Field(default=0.01, gt=0.0)
+    fees_enabled: bool = False
+    fee_schedule: FeeScheduleModel = Field(default_factory=FeeScheduleModel)
+    active: bool = True
+    closed: bool = False
+    accepting_orders: bool = True
+    end_date: datetime | None = None
+    resolution_status: str | None = None
+    resolution_source: str | None = None
+
+
+class ResearchSnippet(BasePolyModel):
+    """Numbered external research snippet for citation-tracked LLM forecasting."""
+
+    id: int
+    title: str
+    url: str
+    source: str
+    published_at: str | None = None
+    summary: str = ""
+
+
+class ResearchBundle(BasePolyModel):
+    """Aggregated research output for a market question."""
+
+    query: str
+    snippets: list[ResearchSnippet] = Field(default_factory=list)
+    news_hash: str = ""
+    fetched_at: datetime = Field(default_factory=utc_now)
+    source_counts: dict[str, int] = Field(default_factory=dict)
+
+
+class WhyBullet(BasePolyModel):
+    """Single LLM reasoning bullet linked to numbered ResearchSnippet IDs."""
+
+    text: str
+    sources: list[int] = Field(default_factory=list)
+
+
+class ForecastResult(BasePolyModel):
+    """Structured AI probability forecast and calibration metadata."""
+
+    raw_probability_yes: float = Field(ge=0.0, le=1.0)
+    calibrated_probability_yes: float = Field(ge=0.0, le=1.0)
+    confidence: float = Field(ge=0.0, le=1.0)
+    recommended_side: OutcomeSide | None = None
+    recommended_action: str = "SKIP"
+    why_bullets: list[WhyBullet] = Field(default_factory=list)
+    key_risks: list[str] = Field(default_factory=list)
+    invalidation_triggers: list[str] = Field(default_factory=list)
+    provider_name: str = ""
+    model_name: str = ""
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    estimated_cost_usd: float = Field(default=0.0, ge=0.0)
+    latency_ms: int = Field(default=0, ge=0)
+    used_fallback: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Strategy, Portfolio & Wallet Records
+# ---------------------------------------------------------------------------
+
+
+class KellySizingResult(BasePolyModel):
+    """Fee- and slippage-adjusted Fractional Kelly position sizing output."""
+
+    side: OutcomeSide | None = None
+    entry_price: float = 0.0
+    fee_per_share: float = 0.0
+    slippage_per_share: float = 0.0
+    raw_edge: float = 0.0
+    net_edge: float = 0.0
+    full_kelly_fraction: float = 0.0
+    scaled_kelly_fraction: float = 0.0
+    uncapped_stake_usd: float = 0.0
+    stake_usd: float = 0.0
+    shares: float = 0.0
+    capped_by: str | None = None
+    feasible: bool = False
+    reject_reason: str | None = None
+
+
+class ArbOpportunity(BasePolyModel):
+    """Single-condition binary arbitrage quote across YES and NO orderbooks."""
+
+    market_id: str
+    condition_id: str
+    settlement_route: SettlementRoute = SettlementRoute.V1_STANDARD
+    target_shares: float = 0.0
+    yes_quote: BookWalkQuote = Field(default_factory=BookWalkQuote)
+    no_quote: BookWalkQuote = Field(default_factory=BookWalkQuote)
+    combined_cost_usd: float = 0.0
+    total_fee_usd: float = 0.0
+    gas_reserve_usd: float = 0.0
+    expected_payout_usd: float = 0.0
+    net_profit_usd: float = 0.0
+    net_edge_per_share: float = 0.0
+    feasible: bool = False
+    reject_reason: str | None = None
+
+
+class PositionRecord(BasePolyModel):
+    """Persisted open or closed trading position."""
+
+    id: str
+    mode: TradingMode
+    market_id: str
+    condition_id: str
+    event_id: str = ""
+    event_title: str = ""
+    category: str = ""
+    market_slug: str
+    question: str
+    outcome: OutcomeSide
+    token_id: str
+    position_id_v2: str | None = None
+    protocol_version: Literal["v1", "v2"] = "v1"
+    settlement_route: SettlementRoute = SettlementRoute.V1_STANDARD
+    strategy: StrategyKind = StrategyKind.AI
+    pair_id: str | None = None
+    decision_id: int | None = None
+    status: str = "open"
+    shares: float = 0.0
+    avg_entry_price: float = 0.0
+    current_bid: float = 0.0
+    cost_basis_usd: float = 0.0
+    fees_paid_usd: float = 0.0
+    entry_slippage_bps: float = 0.0
+    realized_pnl_usd: float = 0.0
+    take_profit_price: float | None = None
+    stop_loss_price: float | None = None
+    end_date: datetime | None = None
+    resolution_status: str | None = None
+    marked_at: datetime = Field(default_factory=utc_now)
+    opened_at: datetime = Field(default_factory=utc_now)
+    closed_at: datetime | None = None
+
+
+class OrderRecord(BasePolyModel):
+    """Persisted order intent and lifecycle state."""
+
+    id: str
+    client_intent_id: str
+    pair_id: str | None = None
+    position_id: str | None = None
+    decision_id: int | None = None
+    exchange_order_id: str | None = None
+    mode: TradingMode
+    market_id: str
+    condition_id: str = ""
+    token_id: str
+    protocol_version: Literal["v1", "v2"] = "v1"
+    settlement_route: SettlementRoute = SettlementRoute.V1_STANDARD
+    side: OrderSide
+    outcome: OutcomeSide
+    order_type: str = "LIMIT"
+    post_only: bool = False
+    price: float
+    requested_size: float
+    filled_size: float = 0.0
+    fee_usd: float = 0.0
+    reserved_usd: float = 0.0
+    status: str = "pending"
+    reason: str = ""
+    expires_at: datetime | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
+class DecisionRecord(BasePolyModel):
+    """Persisted AI decision with immutable Decision Inspector trace."""
+
+    id: int | None = None
+    mode: TradingMode
+    market_id: str
+    event_id: str = ""
+    question: str
+    market_price_yes: float
+    raw_ai_prob_yes: float | None = None
+    calibrated_ai_prob_yes: float | None = None
+    confidence: float | None = None
+    net_edge: float | None = None
+    kelly_stake_usd: float = 0.0
+    recommended_action: str = "SKIP"
+    skip_code: str | None = None
+    rationale: dict[str, Any] = Field(default_factory=dict)
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+    trace: dict[str, Any] = Field(default_factory=dict)
+    news_hash: str = ""
+    provider_name: str = ""
+    model_name: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    resolved_yes: int | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class ActionRequestRecord(BasePolyModel):
+    """Mode-scoped operator inbox item requiring review or action."""
+
+    id: str
+    mode: TradingMode
+    kind: ActionRequestKind
+    title: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    amount_usd: float | None = None
+    checks: dict[str, Any] = Field(default_factory=dict)
+    status: str = "open"
+    snooze_until: datetime | None = None
+    expires_at: datetime | None = None
+    decided_by: str | None = None
+    decided_at: datetime | None = None
+    error: str | None = None
+    created_at: datetime = Field(default_factory=utc_now)
+    resolved_at: datetime | None = None
+
+
+class WithdrawalRecord(BasePolyModel):
+    """Unified idempotent outbound withdrawal record."""
+
+    id: str
+    action_request_id: str | None = None
+    mode: TradingMode
+    token_symbol: str
+    token_address: str
+    amount_usd: float
+    amount_raw: str
+    destination_address: str
+    checks: dict[str, Any] = Field(default_factory=dict)
+    status: WithdrawalStatus = WithdrawalStatus.PENDING
+    nonce: int | None = None
+    tx_hash: str | None = None
+    actor: str
+    error: str | None = None
+    expires_at: datetime
+    created_at: datetime = Field(default_factory=utc_now)
+    confirmed_at: datetime | None = None
+    completed_at: datetime | None = None
+
+
+class WalletBalances(BasePolyModel):
+    """Polygon wallet balance snapshot tracking all 4 assets separately."""
+
+    wallet_address: str
+    signer_address: str | None = None
+    wallet_type: WalletType = WalletType.EOA
+    pusd: float = 0.0
+    usdce: float = 0.0
+    usdc_native: float = 0.0
+    pol: float = 0.0
+    updated_at: datetime = Field(default_factory=utc_now)
+    eligibility_verified: bool = False
+
+    @property
+    def is_proxy(self) -> bool:
+        if self.wallet_type != WalletType.EOA:
+            return True
+        return bool(
+            self.signer_address and self.signer_address.lower() != self.wallet_address.lower()
+        )
+
+    @property
+    def total_stablecoins_usd(self) -> float:
+        return float(
+            Decimal(str(self.pusd)) + Decimal(str(self.usdce)) + Decimal(str(self.usdc_native))
+        )
+
+
+class EngineStatus(BasePolyModel):
+    """Runtime supervisor engine state & loop heartbeat telemetry."""
+
+    mode: TradingMode = TradingMode.PAPER
+    state: EngineStateName = EngineStateName.RUNNING
+    reason: str = ""
+    resumes_at: datetime | None = None
+    next_scan_at: datetime | None = None
+    loop_heartbeats: dict[str, float] = Field(default_factory=dict)
+
+
+class ComponentHealth(BasePolyModel):
+    """Single subsystem health check entry."""
+
+    name: str
+    ok: bool
+    status: str = "ok"
+    detail: str = ""
+    checked_at: datetime = Field(default_factory=utc_now)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class DoctorReport(BasePolyModel):
+    """Aggregated health report shared by CLI doctor and web API."""
+
+    ok: bool
+    mode: TradingMode = TradingMode.PAPER
+    components: list[ComponentHealth] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    checked_at: datetime = Field(default_factory=utc_now)
