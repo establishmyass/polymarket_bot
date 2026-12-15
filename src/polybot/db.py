@@ -1026,6 +1026,10 @@ class Database:
                 SET status = ?, decided_by = ?, decided_at = ?,
                     snooze_until = ?, error = ?, resolved_at = ?
                 WHERE id = ? AND mode = ? AND status IN ('open', 'snoozed')
+                  AND NOT EXISTS (
+                    SELECT 1 FROM withdrawals w WHERE w.action_request_id=action_requests.id
+                      AND w.mode=action_requests.mode AND w.status IN ('sending','sent')
+                  )
                 """,
                 (
                     status,
@@ -1174,6 +1178,7 @@ class Database:
                     EXISTS (
                       SELECT 1 FROM action_requests a WHERE a.id=withdrawals.action_request_id
                       AND a.mode=withdrawals.mode AND a.status IN ('open','snoozed')
+                      AND a.kind='PROFIT_AVAILABLE' AND a.amount_usd >= withdrawals.amount_usd
                       AND (a.expires_at IS NULL OR a.expires_at > ?)
                     ) AND NOT EXISTS (
                       SELECT 1 FROM withdrawals w WHERE w.action_request_id=withdrawals.action_request_id

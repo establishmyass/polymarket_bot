@@ -39,7 +39,7 @@ from polybot.models import (
     utc_now,
 )
 from polybot.polymarket.book import Number, decimal
-from polybot.polymarket.execution import pending_cash
+from polybot.polymarket.execution import pending_cash, spendable_profit
 from polybot.security import (
     check_secret_path,
     read_secret_file,
@@ -854,6 +854,10 @@ class WalletChain:
                 if not row or row["status"] != "sending" or await self._journal(tx_id):
                     raise ValueError("Withdrawal was not claimed or already journaled")
                 units = validate_withdrawal(row, TradingMode.LIVE, self.holder)
+                if row["action_request_id"] and units > SCALE * await spendable_profit(
+                    self.db, TradingMode.LIVE, exclude_withdrawal=withdrawal_id
+                ):
+                    raise ValueError("Profit is no longer available")
                 token, destination = row["token_address"], row["destination_address"]
                 eth = await self._rpc()
                 if await eth.get_code(destination):
@@ -1011,6 +1015,9 @@ class WalletChain:
         reserved = await pending_cash(self.db, TradingMode.LIVE, "USDC.e" if wrap else "pUSD")
         if units + reserved * SCALE > await self.balance(source):
             raise ValueError("Insufficient unreserved collateral")
+        eth = await self._rpc()
+        if not await eth.get_code(ramp):
+            raise ValueError("Collateral ramp is not deployed")
         await self._allowance(source, ramp, units, True)
         before = await self.balance(target)
         call = _call(ramp, f"{action}(address,address,uint256)", USDCE, self.holder, units)

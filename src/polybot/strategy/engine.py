@@ -32,7 +32,7 @@ from polybot.models import (
     TradingMode,
     WalletBalances,
 )
-from polybot.polymarket.execution import CANCELLABLE
+from polybot.polymarket.execution import CANCELLABLE, spendable_profit
 from polybot.research.aggregator import ResearchAggregator
 from polybot.strategy.arbitrage import quote_binary_arbitrage
 from polybot.strategy.exits import evaluate_position_exit, find_stale_resting_orders
@@ -445,6 +445,12 @@ class BotEngine:
                 await self.alert_callback(record)
         return record
 
+    def _order_budget(self, account: dict[str, Any]) -> float:
+        cash = float(account["cash_usd"])
+        if self.settings.can_auto_wrap and self.latest_balances:
+            cash += self.latest_balances.usdce
+        return cash
+
     async def run_scan_once(
         self,
         *,
@@ -478,7 +484,7 @@ class BotEngine:
                 }
 
             account = await self.db.get_account(self.mode)
-            cash_usd = float(account["cash_usd"])
+            cash_usd = self._order_budget(account)
             open_positions = await self.db.list_positions(self.mode, status="open")
             positions_val = sum(
                 float(p["shares"]) * float(p["current_bid"]) for p in open_positions
@@ -603,7 +609,7 @@ class BotEngine:
                     )
                     # Refresh live exposure numbers before sizing
                     account = await self.db.get_account(self.mode)
-                    cash_usd = float(account["cash_usd"])
+                    cash_usd = self._order_budget(account)
                     mkt_exp = await self.db.get_market_exposure_usd(self.mode, market.market_id)
                     evt_exp = await self.db.get_event_exposure_usd(self.mode, market.event_id)
                     cat_exp = await self.db.get_category_exposure_usd(self.mode, market.category)
@@ -849,7 +855,7 @@ class BotEngine:
         # 3. Optional single-condition binary arbitrage (ONLY in RUNNING state)
         if self.state == EngineStateName.RUNNING and self.settings.enable_live_arb and self._last_markets:
             account = await self.db.get_account(self.mode)
-            cash_usd = float(account["cash_usd"])
+            cash_usd = self._order_budget(account)
             for market in self._last_markets[: self.settings.max_markets_per_scan]:
                 if cash_usd < market.min_order_size:
                     break
@@ -870,7 +876,7 @@ class BotEngine:
                 if executed:
                     summary["arbs_executed"] += 1
                     account = await self.db.get_account(self.mode)
-                    cash_usd = float(account["cash_usd"])
+                    cash_usd = self._order_budget(account)
 
         if any(summary.values()) or open_orders:
             self._emit("positions", "orders", "decisions", "account", "exposure", "inbox", "log")
@@ -1022,7 +1028,7 @@ class BotEngine:
                 )
 
             baseline = float(account["profit_baseline_usd"])
-            available_profit = cash_usd - baseline
+            available_profit = int(await spendable_profit(self.db, self.mode) * 100) / 100
             if available_profit >= self.settings.profit_prompt_threshold_usd:
                 await self._raise_action_request(
                     kind=ActionRequestKind.PROFIT_AVAILABLE,
@@ -1044,7 +1050,7 @@ class BotEngine:
         }
 
     # -----------------------------------------------------------------------
-    # Manual Operator Actions (Allowed in EVERY state, including STOPPED)
+    # Manual operator actions. Live submission still checks the persisted Stop.
     # -----------------------------------------------------------------------
 
     async def manual_close_position(
@@ -1055,7 +1061,7 @@ class BotEngine:
         block_reentry: bool = True,
         actor: str = "operator",
     ) -> dict[str, Any]:
-        """Close an open position manually regardless of engine state."""
+        """Close an open position within the active adapter’s custody rules."""
         pos = await self.db.get_position(position_id)
         if pos is None or pos["mode"] != self.mode.value or pos["status"] != "open":
             raise KeyError(f"Open position not found in {self.mode.value} mode: {position_id}")

@@ -3,7 +3,7 @@
 import asyncio
 from collections.abc import Sequence
 from dataclasses import asdict
-from decimal import ROUND_FLOOR, Decimal
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from time import monotonic
 
 from polymarket import AsyncPublicClient, AsyncSecureClient, SignedOrder
@@ -47,13 +47,31 @@ from polybot.polymarket.execution import (
     order_intent,
     order_market,
     pair_inventory,
+    pending_cash,
     reserve_orders,
     save_order,
 )
 from polybot.polymarket.reconcile import cancel_owned_orders, reconcile_account, save_context
 from polybot.polymarket.redemption import settle
 from polybot.polymarket.streams import watch_user
-from polybot.polymarket.wallet_chain import CHAIN_ID, EXCHANGES, SCALE, WalletChain, load_wallet
+from polybot.polymarket.wallet_chain import (
+    CHAIN_ID,
+    EXCHANGES,
+    PUSD,
+    SCALE,
+    USDCE,
+    WalletChain,
+    load_wallet,
+)
+
+
+def _market_buy_amount(order: OrderRecord, book: OrderBookSnapshot) -> Decimal:
+    # SDK market BUY is pre-fee collateral, rounded down to cents.
+    price = decimal(order.price)
+    amount = (decimal(order.requested_size) * price).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
+    if amount < max(Decimal(1), price * decimal(book.min_order_size)):
+        raise ValueError("Market BUY below minimum after spend rounding")
+    return amount
 
 
 def order_hash(signed: SignedOrder, order: OrderRecord) -> str:
@@ -334,13 +352,9 @@ class LivePolymarketAdapter(PolymarketAdapter):
                 **args, price=price, size=qty, post_only=order.post_only
             )
         elif order.side == "BUY":
-            # SDK market BUY is pre-fee collateral, rounded down to cents.
-            amount = (qty * price).quantize(Decimal("0.01"), rounding=ROUND_FLOOR)
-            if amount < 1 or amount < price * decimal(book.min_order_size):
-                raise ValueError("Market BUY below minimum after spend rounding")
             signed = await self._client.create_market_order(
                 **args,
-                amount=amount,
+                amount=_market_buy_amount(order, book),
                 max_price=price,
                 max_spend=decimal(order.reserved_usd),
                 order_type="FOK",
@@ -423,6 +437,8 @@ class LivePolymarketAdapter(PolymarketAdapter):
             ):
                 raise ValueError("post_only_would_cross")
             if order.order_type == "FOK":
+                if buy:
+                    _market_buy_amount(order, book)
                 walk = book.walk_buy_vwap if buy else book.walk_sell_vwap
                 quote = walk(order.requested_size, current.fee_schedule)
                 if not quote.feasible or (
@@ -473,6 +489,18 @@ class LivePolymarketAdapter(PolymarketAdapter):
             )
             if required * SCALE > balance.balance:
                 raise ValueError("Insufficient unreserved holder shares")
+        elif self.allow_approvals and self.settings.can_auto_wrap:
+            cash = decimal((await self.db.get_account(self.mode))["cash_usd"])
+            shortfall = await pending_cash(self.db, self.mode) - cash
+            if shortfall > 0:
+                await self._check_state(orders[0])
+                if await self.wallet.balance(PUSD) != cash * SCALE:
+                    raise ValueError("Collateral balance changed before wrap")
+                amount = shortfall.quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
+                await self.wallet.wrap_collateral(amount, request_id=orders[0].id)
+                updated = await self._client.get_balance_allowance(asset_type="COLLATERAL")
+                if updated.balance < (cash + amount) * SCALE:
+                    raise ValueError("CLOB has not yet recognized wrapped collateral")
         await self.wallet.ensure_trading_approval(
             route,
             orders[0].side,
@@ -482,6 +510,8 @@ class LivePolymarketAdapter(PolymarketAdapter):
         )
         if self.allow_approvals or self.allow_operator_approvals:
             await self._check_market(market)
+        if monotonic() - self._checked_at >= 60:
+            await self._eligibility()
         books = await asyncio.gather(*(self.get_order_book(o.token_id, fresh=True) for o in orders))
         self._check_quotes(market, orders, books, gas)
         signed = [await self._sign(order, book) for order, book in zip(orders, books, strict=True)]
@@ -506,14 +536,20 @@ class LivePolymarketAdapter(PolymarketAdapter):
             not unwind
             and not self.risk_enabled
             and not (
-                orders[0].side == "SELL" and self.issues
+                orders[0].side == "SELL"
+                and self.issues
                 and self.issues <= {"engine_not_running", "approvals_incomplete"}
             )
             and not await find_order(self.db, self.mode, intent=orders[0].client_intent_id)
         ):
             raise PermissionError("New risk disabled until account reconciliation succeeds")
+        wrappable = Decimal(0)
+        if orders[0].side == "BUY" and self.allow_approvals and self.settings.can_auto_wrap:
+            wrappable = Decimal(await self.wallet.balance(USDCE)) / SCALE
         async with self.db.write_tx():
-            if not await reserve_orders(self.db, orders, market, self.settings):
+            if not await reserve_orders(
+                self.db, orders, market, self.settings, wrappable=wrappable
+            ):
                 return
         self.risk_enabled = False
         try:

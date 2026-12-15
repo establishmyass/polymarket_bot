@@ -207,6 +207,15 @@ class Settings(BaseSettings):
 
     # --- Path & Derived Helpers ----------------------------------------------
     @property
+    def can_auto_wrap(self) -> bool:
+        return (
+            self.trading_mode == TradingMode.LIVE
+            and self.polymarket_wallet_type == WalletType.EOA
+            and self.auto_wrap_collateral
+            and self.polymarket_allow_approvals
+        )
+
+    @property
     def data_path(self) -> Path:
         return Path(self.data_dir)
 

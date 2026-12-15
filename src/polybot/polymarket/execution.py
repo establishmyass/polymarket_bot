@@ -159,6 +159,26 @@ async def pending_cash(
     ) / Decimal(1_000_000)
 
 
+async def spendable_profit(
+    db: Database, mode: TradingMode, *, exclude_withdrawal: str = ""
+) -> Decimal:
+    account = await db.get_account(mode)
+    baseline = decimal(account["profit_baseline_usd"])
+    cash = decimal(account["cash_usd"]) - await pending_cash(
+        db, mode, exclude_withdrawal=exclude_withdrawal
+    )
+    surplus = cash - baseline
+    if mode == TradingMode.LIVE:
+        # Deposits and collateral conversions cannot create trading income.
+        positions = await db.list_positions(mode)
+        realized = sum(decimal(p["realized_pnl_usd"]) for p in positions)
+        compounded = max(0, baseline - decimal(account["initial_balance_usd"]))
+        earned = realized - compounded - decimal(account["total_withdrawn_usd"])
+        reserved = await pending_cash(db, mode, "USDC.e", exclude_withdrawal=exclude_withdrawal)
+        surplus = min(surplus, earned) - reserved
+    return max(Decimal(0), surplus)
+
+
 async def available_shares(db: Database, position: PositionRecord) -> Decimal:
     orders = await db.list_orders(position.mode, statuses=ACTIVE, limit=-1)
     return decimal(position.shares) - sum(
@@ -169,7 +189,7 @@ async def available_shares(db: Database, position: PositionRecord) -> Decimal:
 
 
 async def _buy_limit(
-    db: Database, settings: Settings, market: MarketCandidate, spend: Decimal
+    db: Database, settings: Settings, market: MarketCandidate, spend: Decimal, wrappable: Decimal
 ) -> str:
     """Recheck aggregate commitments while the transaction owns the ledger."""
     mode = settings.trading_mode
@@ -178,6 +198,8 @@ async def _buy_limit(
     if await db.daily_pnl_usd(mode) <= -settings.max_daily_loss_usd:
         return "daily_loss_limit_reached"
     cash = decimal((await db.get_account(mode))["cash_usd"])
+    if settings.can_auto_wrap:
+        cash += max(Decimal(0), wrappable - await pending_cash(db, mode, "USDC.e"))
     if spend > cash - await pending_cash(db, mode):
         return "insufficient_cash"
     equity = cash + sum(
@@ -219,7 +241,12 @@ async def _buy_limit(
 
 
 async def reserve_orders(
-    db: Database, orders: list[OrderRecord], market: MarketCandidate, settings: Settings
+    db: Database,
+    orders: list[OrderRecord],
+    market: MarketCandidate,
+    settings: Settings,
+    *,
+    wrappable: Decimal = Decimal(0),
 ) -> bool:
     """Caller owns db.write_tx(). Both FOK legs reserve together, before signing or POST."""
     mode = settings.trading_mode
@@ -258,7 +285,7 @@ async def reserve_orders(
         reason = "engine_not_running"
     elif orders[0].side == OrderSide.BUY:
         reason = await _buy_limit(
-            db, settings, market, sum(decimal(o.reserved_usd) for o in orders)
+            db, settings, market, sum(decimal(o.reserved_usd) for o in orders), wrappable
         )
     for order in orders:
         if order.side == "SELL":

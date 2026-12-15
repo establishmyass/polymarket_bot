@@ -1554,6 +1554,49 @@ async def test_balance_rechecked_with_existing_allowance_before_post(
     assert not venue.submissions and not rpc.sent
 
 
+async def test_live_order_can_wrap_only_its_reserved_shortfall_with_explicit_approval(
+    live_settings, db, chain, venue
+):
+    _, rpc = chain
+    rpc.balances[PUSD] = 1_500_000
+    public, market = paired_public(sdk_market())
+    live = new_live(live_settings, db, chain, venue, public)
+    await live.connect()
+    try:
+        first = await live.place_order(market, "YES", "BUY", 5, 0.44, post_only=True)
+        assert first.reason == "insufficient_cash" and not rpc.sent
+        live_settings.polymarket_allow_approvals = True
+        live_settings.auto_wrap_collateral = False
+        second = await live.place_order(market, "YES", "BUY", 5, 0.44, post_only=True)
+        assert second.reason == "insufficient_cash" and not rpc.sent
+        live_settings.auto_wrap_collateral = True
+        order = await live.place_order(market, "YES", "BUY", 5, 0.44, post_only=True)
+        assert order.status == "open" and order.reserved_usd == 2.2
+        assert rpc.allowances[USDCE, COLLATERAL_ONRAMP] == 700_000
+        assert rpc.balances[PUSD] == 2_200_000 and rpc.balances[USDCE] == 6_800_000
+        assert rpc.balances[USDC] == 9_000_000
+        assert (await db.get_account("live"))["cash_usd"] == 2.2
+        assert len(venue.submissions) == 1
+    finally:
+        await live.close()
+
+
+async def test_external_deposit_does_not_create_a_live_profit_prompt(live_settings, db, chain, venue):
+    raw = new_live(live_settings, db, chain, venue)
+    bridge = PolymarketEngineAdapter(raw, settings=live_settings, db=db)
+    await bridge.connect()
+    try:
+        chain[1].balances[PUSD] += 100_000_000
+        await raw.reconcile()
+        engine = BotEngine(
+            settings=live_settings, db=db, adapter=bridge, llm_router=None, researcher=None
+        )
+        await engine.run_wallet_sync_once()
+        assert not await db.list_open_action_requests("live")
+    finally:
+        await bridge.close()
+
+
 async def test_expired_paper_confirmation_cannot_spend_or_remain_pending(settings, db):
     paper = PaperPolymarketAdapter(settings, db, public_client=PublicData())
     review = await paper.request_withdrawal(1, DEST, actor="dashboard")

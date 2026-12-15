@@ -74,11 +74,12 @@ LOOSER_IF_HIGHER = frozenset({
     "max_category_exposure_pct", "max_total_exposure_pct", "max_daily_loss_usd", "kelly_fraction",
     "stop_loss_pct", "max_spread", "max_days_to_resolution", "max_markets_per_scan",
     "max_llm_calls_per_day", "max_daily_llm_budget_usd", "enable_live_arb",
+    "resting_order_ttl_seconds", "auto_wrap_collateral", "auto_redeem_positions",
 })
 LOOSER_IF_LOWER = frozenset({
     "min_edge", "min_confidence", "min_market_liquidity_usd", "min_market_volume_24h_usd",
     "min_hours_to_resolution", "annual_capital_hurdle_rate", "min_net_arb_edge_per_share",
-    "llm_prior_shrinkage",
+    "llm_prior_shrinkage", "min_pol_gas", "prefer_maker_post_only",
 })
 PROBES = {"database": "Database", "polygon_rpc": "Polygon RPC", "polymarket": "Polymarket", "geoblock": "Region check"}
 
@@ -758,9 +759,11 @@ async def draft_withdrawal(body: DraftBody, user: User, rt: RT) -> dict[str, Any
     if body.amount > available:
         raise HTTPException(422, f"That is more than the {available:.2f} available.")
     if body.action_id:
-        req = await rt.rows("SELECT mode, status FROM action_requests WHERE id = ?", body.action_id)
+        req = await rt.rows("SELECT mode, status, kind, amount_usd FROM action_requests WHERE id = ?", body.action_id)
         if not req or req[0]["mode"] != rt.mode or req[0]["status"] not in ("open", "snoozed"):
             raise HTTPException(409, "That request is no longer open.")
+        if req[0]["kind"] != "PROFIT_AVAILABLE" or body.amount > Decimal(str(req[0]["amount_usd"] or 0)):
+            raise HTTPException(422, "The amount must fit the reviewed profit request.")
 
     checks = [
         {"ok": True, "text": "Address checksum is valid"} if has_checksum

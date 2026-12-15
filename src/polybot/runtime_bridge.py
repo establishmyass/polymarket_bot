@@ -519,7 +519,7 @@ class BotTrader:
             balances = self.engine.latest_balances
             eligible = bool(
                 balances
-                and balances.eligibility_verified
+                and raw.eligibility_verified
                 and not (raw.issues - {"engine_not_running", "approvals_incomplete"})
             )
             report = await self.health_diag.evaluate_go_live_checklist(
@@ -637,7 +637,7 @@ class BotTrader:
                 block_reentry=False,
                 actor="dashboard",
             )
-        except (ValueError, RuntimeError, KeyError) as exc:
+        except (ValueError, RuntimeError, KeyError, PermissionError) as exc:
             raise TradeRefused(f"Operation could not settle ({type(exc).__name__}). Check the ledger.") from None
         pnl = closed["realized_pnl_usd"] - position["realized_pnl_usd"]
         proceeds = position["cost_basis_usd"] + pnl
@@ -660,7 +660,10 @@ class BotTrader:
         return {"pairs": res.merged_shares, "proceeds": res.proceeds_usd}
 
     async def send_withdrawal(self, withdrawal: dict[str, Any]) -> dict[str, Any]:
-        res = await self.adapter.execute_withdrawal(withdrawal)
+        try:
+            res = await self.adapter.execute_withdrawal(withdrawal)
+        finally:
+            self.engine.latest_balances = None
         if res.status == "failed":
             raise NotSent(res.error or "Withdrawal could not be sent.")
         return {"status": res.status, "tx_hash": res.tx_hash}

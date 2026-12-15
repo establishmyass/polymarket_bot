@@ -436,6 +436,30 @@ async def test_two_distinct_previews_cannot_overdraw_the_paper_account(tmp_path:
         assert sorted(row["status"] for row in rows) == ["confirmed", "failed"]
 
 
+async def test_two_previews_of_one_profit_card_share_one_confirmation(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (app, client):
+        csrf = await sign_in(client)
+        db = app.state.rt.db
+        await db.update_account_balances("paper", cash_usd=1020.0)
+        await db.create_action_request({
+            "id": "profit", "mode": "paper", "kind": "PROFIT_AVAILABLE",
+            "title": "Profit available", "amount_usd": 20,
+        })
+        draft = {"to": FRIEND, "amount": "20", "action_id": "profit"}
+        oversized = await client.post("/api/withdrawals", headers=csrf, json=draft | {"amount": "21"})
+        assert oversized.status_code == 422
+        ids = [
+            (await client.post("/api/withdrawals", headers=csrf, json=draft)).json()["id"]
+            for _ in range(2)
+        ]
+        results = await asyncio.gather(*(
+            client.post(f"/api/withdrawals/{wid}/confirm", headers=csrf) for wid in ids
+        ))
+        assert sorted(r.status_code for r in results) == [200, 409]
+        assert (await db.get_account("paper"))["total_withdrawn_usd"] == 20
+        assert not await db.list_open_action_requests("paper")
+
+
 async def test_paper_confirm_moves_simulated_money_once(tmp_path: Path) -> None:
     async with running(make_settings(tmp_path)) as (_, client):
         csrf = await sign_in(client)
