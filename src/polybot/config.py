@@ -100,6 +100,10 @@ class Settings(BaseSettings):
     polymarket_private_key: SecretStr | None = None
     polymarket_funder_address: str = ""
     polymarket_wallet_type: WalletType = WalletType.EOA
+    polymarket_verified_eoa: str = ""
+    polymarket_allow_approvals: bool = False
+    polymarket_allow_operator_approvals: bool = False
+    polymarket_enable_heartbeat: bool = True
     polygon_rpc_url: str = "https://polygon-rpc.com"
     polygon_fallback_rpc_urls: str = (
         "https://polygon-bor-rpc.publicnode.com,https://1rpc.io/matic"
@@ -374,13 +378,33 @@ class RedactingLogFilter(logging.Filter):
         out = _URL_RE.sub(lambda m: sanitize_url(m.group(0)), out)
         return out
 
+    def _scrub_arg(self, value: Any) -> Any:
+        if isinstance(value, str):
+            return self.scrub_text(value)
+        if isinstance(value, (int, float, bool)) or value is None:
+            return value
+        return self.scrub_text(str(value))
+
     def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.msg, str):
+            record.msg = self.scrub_text(record.msg)
+        if record.args:
+            if isinstance(record.args, dict):
+                record.args = {k: self._scrub_arg(v) for k, v in record.args.items()}
+            elif isinstance(record.args, tuple):
+                record.args = tuple(self._scrub_arg(v) for v in record.args)
+            else:
+                record.args = self._scrub_arg(record.args)
         try:
             rendered = record.getMessage()
+            scrubbed = self.scrub_text(rendered)
+            if scrubbed != rendered:
+                # Formatting across msg % args formed a secret/URL pattern; pre-render safely.
+                record.msg = scrubbed
+                record.args = ()
         except Exception:
-            rendered = str(record.msg)
-        record.msg = self.scrub_text(rendered)
-        record.args = ()
+            record.msg = self.scrub_text(str(record.msg))
+            record.args = ()
         if record.exc_text:
             record.exc_text = self.scrub_text(record.exc_text)
         return True

@@ -18,26 +18,23 @@ Contract for the trading side (Stage 3), so the views below can explain it:
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+
+from polybot.notify.sse import DATA_SLICE_NAMES, SliceReader
+from polybot.notify.sse import Hub as Hub
 
 if TYPE_CHECKING:
     from polybot.web.api import Runtime
 
 log = logging.getLogger(__name__)
 
-SliceReader = Callable[[], Awaitable[Any]]
-SLICES = (
-    "engine", "account", "inbox", "positions", "orders", "exposure",
-    "scan", "decisions", "wallet", "health", "log",
-)  # plus "clock", which the Hub adds to every message
+SLICES = DATA_SLICE_NAMES  # plus "clock", which the Hub adds to every message
 PING_SECONDS = 15.0  # FastAPI's own keep-alive is a comment that page code never sees
-OPEN_ORDER_STATUSES = ("pending", "open", "partially_filled")
+OPEN_ORDER_STATUSES = ("pending", "open", "resting", "partial", "partially_filled")
 FUNNEL = (
     ("open", "Open markets"),
     ("passed_filters", "Passed your filters"),
@@ -63,6 +60,8 @@ SKIP_WORDS = {
     "edge_below_min": "Edge after costs is too small",
     "exposure_cap": "It would pass an exposure limit",
     "daily_loss": "Daily loss limit reached",
+    "llm_evaluated": "Evaluated by AI",
+    "had_edge": "Edge after costs",
 }
 
 
@@ -109,6 +108,13 @@ def decision_summary(row: dict[str, Any]) -> dict[str, Any]:
     bid, ask = book.get("bid"), book.get("ask")
     traded = row["recommended_action"] != "SKIP" and not row["skip_code"]
     min_edge = trace.get("min_edge")
+    if min_edge is None:
+        edge_chk = next(
+            (c for c in (trace.get("checks") or []) if c.get("id") == "horizon_adjusted_edge"),
+            None,
+        )
+        if edge_chk is not None:
+            min_edge = edge_chk.get("limit")
     why = rationale.get("verdict") if isinstance(rationale, dict) else None
     if not why:
         failed = next((c for c in trace.get("checks") or [] if not c.get("ok", True)), None)
@@ -159,78 +165,6 @@ def withdrawal_view(row: dict[str, Any]) -> dict[str, Any]:
         "error": row["error"],
         "action_id": row["action_request_id"],
     }
-
-
-class _Client:
-    def __init__(self, names: Iterable[str]) -> None:
-        self.dirty: set[str] = set(names)
-        self.wake = asyncio.Event()
-
-
-class Hub:
-    """Wakes each open dashboard with the names of slices that changed; data is read when sent.
-
-    The queue holds names, not data, so it can't overflow or deliver stale figures.
-    """
-
-    def __init__(
-        self,
-        slices: dict[str, SliceReader],
-        *,
-        build: str,
-        refresh: Iterable[str] = (),
-        ping: float = PING_SECONDS,
-    ) -> None:
-        self.slices = slices
-        self.build = build
-        self.refresh = set(refresh)  # re-read on every ping: their content depends on the time
-        self.ping = ping
-        self.clients: set[_Client] = set()
-        self.closed = False
-
-    def changed(self, *names: str) -> None:
-        """Mark slices as changed. With no names, only wake streams to re-check their session."""
-        for c in self.clients:
-            c.dirty.update(names)
-            c.wake.set()
-
-    def close(self) -> None:
-        """End every stream now (shutdown) instead of at its next ping."""
-        self.closed = True
-        self.changed()
-
-    def clock(self, failed: list[str]) -> dict[str, Any]:
-        return {"now": time.time(), "build": self.build, "failed": failed}
-
-    async def snapshot(self, names: Iterable[str] | None = None) -> tuple[dict[str, Any], list[str]]:
-        """Read slices; one failing query (a locked table, say) must not blank the page."""
-        out: dict[str, Any] = {}
-        failed: list[str] = []
-        for name in self.slices if names is None else names:
-            try:
-                out[name] = await self.slices[name]()
-            except Exception:
-                log.exception("Dashboard slice %s failed", name)
-                failed.append(name)
-        return out, failed
-
-    async def stream(self, signed_in: Callable[[], bool]) -> AsyncIterator[dict[str, Any]]:
-        c = _Client(self.slices)  # everything is dirty at first, so message one is the full snapshot
-        self.clients.add(c)
-        try:
-            while signed_in() and not self.closed:
-                names, c.dirty = c.dirty, set()
-                c.wake.clear()  # before reading, so a change during the reads triggers another pass
-                out, failed = await self.snapshot(sorted(names))
-                c.dirty.update(failed)  # try again next pass
-                yield out | {"clock": self.clock(failed)}
-                try:
-                    await asyncio.wait_for(c.wake.wait(), self.ping)
-                    await asyncio.sleep(0.25)  # batch a burst of changes
-                except TimeoutError:
-                    c.dirty.update(self.refresh)
-        finally:
-            self.clients.discard(c)
 
 
 class Board:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import logging
+from collections.abc import Callable
 from types import FrameType
 from typing import Any
 
@@ -12,16 +13,22 @@ from fastapi import FastAPI
 from uvicorn.config import LOGGING_CONFIG
 
 from polybot.config import Settings, install_log_redaction
+from polybot.runtime_bridge import build_trader_factory
+from polybot.web.api import Runtime, Trader
 from polybot.web.app import create_app
 
 log = logging.getLogger(__name__)
 GRACE_SECONDS = 10  # below the container's StopTimeout=20, so the drain finishes before SIGKILL
 
 
-def build_app(settings: Settings, *, debug: bool = False) -> FastAPI:
-    # Stage 3 wires trading in here: create_app(settings, trader_factory=lambda rt: BotEngine(...)).
-    # Until then the console runs on the database alone and shows the engine as not running.
-    return create_app(settings, debug=debug)
+def build_app(
+    settings: Settings,
+    *,
+    debug: bool = False,
+    trader_factory: Callable[[Runtime], Trader] | None = None,
+) -> FastAPI:
+    factory = build_trader_factory() if trader_factory is None else trader_factory
+    return create_app(settings, trader_factory=factory, debug=debug)
 
 
 def log_config() -> dict[str, Any]:

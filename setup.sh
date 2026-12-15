@@ -92,6 +92,10 @@ render() {
 		text=${text//__DATA_DIR__/"$(dirname "$env_abs")/data"}
 		text=${text//__WANTED_BY__/"$wanted"}
 		text=${text//__PODMAN__/"$podman_bin"}
+		if ((EUID == 0)); then
+			# UserNS=keep-id / --userns keep-id is rootless-only in Podman; omit for rootful units.
+			text=$(printf '%s\n' "$text" | grep -Ev '^[[:space:]]*(UserNS=keep-id|--userns keep-id)')
+		fi
 		[[ $text =~ __[A-Z][A-Z0-9_]*__ ]] && die "$src still has ${BASH_REMATCH[0]}"
 		printf '%s\n' "$text" >"$RENDER_DIR/$src"
 		chmod 644 "$RENDER_DIR/$src"
@@ -275,7 +279,7 @@ install_unit() {
 		return
 	fi
 	if ((EUID == 0)); then
-		# Rootful keep-id keeps host uids, and the container runs as uid 1000.
+		# Rootful containers omit UserNS=keep-id and run directly as uid 1000.
 		chown -R 1000:1000 "$DATA"
 		chown 1000:1000 "$ENV_FILE"
 	fi

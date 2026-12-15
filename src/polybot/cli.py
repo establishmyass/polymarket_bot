@@ -197,6 +197,13 @@ def render_deploy(env_file: Path, templates: Path, out: Path) -> list[Path]:
         text = (templates / src).read_text(encoding="utf-8")
         for token, value in values.items():
             text = text.replace(token, value)
+        if os.geteuid() == 0:
+            # UserNS=keep-id / --userns keep-id is rootless-only in Podman; omit for rootful units.
+            text = "".join(
+                line
+                for line in text.splitlines(keepends=True)
+                if not line.lstrip().startswith(("UserNS=keep-id", "--userns keep-id"))
+            )
         left = sorted(set(TOKEN.findall(text)))
         if left:
             raise ValueError(f"{src} still has {', '.join(left)}")
@@ -316,6 +323,22 @@ def _live_check(settings: Settings) -> ComponentHealth:
     return _check("Live trading keys", False, "; ".join(problems), fatal=True)
 
 
+async def _health_diag_checks(settings: Settings) -> list[ComponentHealth]:
+    """Read-only AI and news readiness checks via shared HealthDiagnostics (zero paid calls)."""
+    from polybot.strategy.health import HealthDiagnostics
+
+    diag = HealthDiagnostics(settings)
+    try:
+        llm = await diag.check_llm_status()
+        news = diag.check_research_status()
+    finally:
+        await diag.aclose()
+    return [
+        _check("AI brain", llm.ok, llm.detail, status="ok" if llm.ok else "warn"),
+        _check("News sources", news.ok, news.detail, status="ok" if news.ok else "warn"),
+    ]
+
+
 async def _network_checks(settings: Settings) -> list[ComponentHealth]:
     from polybot.web.api import probe
 
@@ -332,6 +355,7 @@ def run_doctor(settings: Settings, *, offline: bool) -> DoctorReport:
         _password_check(settings),
         *_files_check(settings),
         _live_check(settings),
+        *asyncio.run(_health_diag_checks(settings)),
     ]
     if offline:
         checks.append(_check("Network", True, "skipped (--offline)", status="off"))
