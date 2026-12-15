@@ -418,7 +418,7 @@ class Board:
         }
 
     async def log(self) -> list[dict[str, Any]]:
-        return [log_view(r) for r in await self.rt.db.list_events(limit=50)]
+        return [log_view(r) for r in await self.rt.db.list_events(mode=self.rt.mode, limit=50)]
 
 
 def log_view(r: dict[str, Any]) -> dict[str, Any]:

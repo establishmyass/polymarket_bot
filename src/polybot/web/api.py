@@ -29,7 +29,7 @@ from fastapi.responses import JSONResponse
 from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 
-from polybot.config import Settings
+from polybot.config import RedactingLogFilter, Settings
 from polybot.db import Database
 from polybot.models import TradingMode
 from polybot.notify.inbox import (
@@ -211,6 +211,7 @@ class Runtime:
     @classmethod
     async def open(cls, settings: Settings, db: Database, *, build: str) -> Runtime:
         """Settle everything that must be known before any loop starts."""
+        db.redactor = RedactingLogFilter(settings.collect_secret_values())
         env_mode = settings.trading_mode.value
         saved = await db.get_runtime_setting("trading_mode")
         mode = "live" if env_mode == "live" and saved in (None, "live") else "paper"  # a restart never turns paper into live
@@ -508,7 +509,7 @@ async def event_log(
     before: int | None = None,
     limit: int = Query(50, ge=1, le=200),
 ) -> list[dict[str, Any]]:
-    return [log_view(r) for r in await rt.db.list_events(level=level, before_id=before, limit=limit)]
+    return [log_view(r) for r in await rt.db.list_events(mode=rt.mode, level=level, before_id=before, limit=limit)]
 
 
 # --- Engine control ----------------------------------------------------------------------

@@ -563,7 +563,14 @@ class BotEngine:
                 open_market_ids = {str(p["market_id"]) for p in open_positions}
 
                 for market, filter_checks in selected:
-                    yes_book = await self.adapter.get_orderbook(market.yes_token_id)
+                    if self.state != EngineStateName.RUNNING:
+                        break
+                    try:
+                        yes_book = await self.adapter.get_orderbook(market.yes_token_id)
+                    except Exception as exc:
+                        logger.warning("Quote unavailable for %s (%s)", market.market_id, type(exc).__name__)
+                        _bump_skip("book_unavailable")
+                        continue
 
                     research = await self.researcher.gather(market.question)
                     steps["researched"] += 1
@@ -599,14 +606,47 @@ class BotEngine:
                         continue
 
                     steps["llm_evaluated"] += 1
-
-                    if self.state != EngineStateName.RUNNING:
-                        break
-                    # Research may outlive both snapshots.
-                    yes_book, no_book = await asyncio.gather(
-                        self.adapter.get_orderbook(market.yes_token_id),
-                        self.adapter.get_orderbook(market.no_token_id),
+                    decision = DecisionRecord(
+                        mode=self.mode,
+                        market_id=market.market_id,
+                        event_id=market.event_id,
+                        question=market.question,
+                        market_price_yes=market.yes_price,
+                        raw_ai_prob_yes=forecast.raw_probability_yes,
+                        calibrated_ai_prob_yes=forecast.calibrated_probability_yes,
+                        confidence=forecast.confidence,
+                        rationale={
+                            "why_bullets": [b.model_dump() for b in forecast.why_bullets],
+                            "key_risks": forecast.key_risks,
+                            "invalidation_triggers": forecast.invalidation_triggers,
+                        },
+                        sources=[s.model_dump() for s in research.snippets],
+                        news_hash=research.news_hash,
+                        provider_name=forecast.provider_name,
+                        model_name=forecast.model_name,
+                        prompt_tokens=forecast.prompt_tokens,
+                        completion_tokens=forecast.completion_tokens,
+                        estimated_cost_usd=forecast.estimated_cost_usd,
+                        created_at=ts_now,
                     )
+
+                    # Record paid forecasts even when Stop or stale books preclude a trade.
+                    if self.state != EngineStateName.RUNNING:
+                        decision.skip_code = "engine_not_running"
+                        await self.db.insert_ai_decision(decision)
+                        break
+                    try:
+                        yes_book, no_book = await asyncio.gather(
+                            self.adapter.get_orderbook(market.yes_token_id),
+                            self.adapter.get_orderbook(market.no_token_id),
+                        )
+                    except Exception as exc:
+                        logger.warning("Quote refresh failed for %s (%s)", market.market_id, type(exc).__name__)
+                        decision.skip_code = "book_unavailable"
+                        decision.trace = {"checks": filter_checks + gate.checks}
+                        await self.db.insert_ai_decision(decision)
+                        _bump_skip(decision.skip_code)
+                        continue
                     # Refresh live exposure numbers before sizing
                     account = await self.db.get_account(self.mode)
                     cash_usd = self._order_budget(account)
@@ -641,34 +681,11 @@ class BotEngine:
                     if evaluation.horizon_adjusted_edge >= self.settings.min_edge:
                         steps["had_edge"] += 1
 
-                    decision = DecisionRecord(
-                        mode=self.mode,
-                        market_id=market.market_id,
-                        event_id=market.event_id,
-                        question=market.question,
-                        market_price_yes=market.yes_price,
-                        raw_ai_prob_yes=forecast.raw_probability_yes,
-                        calibrated_ai_prob_yes=forecast.calibrated_probability_yes,
-                        confidence=forecast.confidence,
-                        net_edge=evaluation.sizing.net_edge,
-                        kelly_stake_usd=evaluation.sizing.stake_usd,
-                        recommended_action=evaluation.recommended_action,
-                        skip_code=evaluation.skip_code,
-                        rationale={
-                            "why_bullets": [b.model_dump() for b in forecast.why_bullets],
-                            "key_risks": forecast.key_risks,
-                            "invalidation_triggers": forecast.invalidation_triggers,
-                        },
-                        sources=[s.model_dump() for s in research.snippets],
-                        trace=evaluation.trace,
-                        news_hash=research.news_hash,
-                        provider_name=forecast.provider_name,
-                        model_name=forecast.model_name,
-                        prompt_tokens=forecast.prompt_tokens,
-                        completion_tokens=forecast.completion_tokens,
-                        estimated_cost_usd=forecast.estimated_cost_usd,
-                        created_at=ts_now,
-                    )
+                    decision.net_edge = evaluation.sizing.net_edge
+                    decision.kelly_stake_usd = evaluation.sizing.stake_usd
+                    decision.recommended_action = evaluation.recommended_action
+                    decision.skip_code = evaluation.skip_code
+                    decision.trace = evaluation.trace
                     decision_id = await self.db.insert_ai_decision(decision)
 
                     if not evaluation.sizing.feasible or evaluation.sizing.side is None:
@@ -704,7 +721,12 @@ class BotEngine:
                         created_at=ts_now,
                         updated_at=ts_now,
                     )
-                    exec_res = await self.adapter.place_order(order, orderbook=chosen_book)
+                    try:
+                        exec_res = await self.adapter.place_order(order, orderbook=chosen_book)
+                    except ValueError as exc:
+                        logger.warning("Order preflight failed for %s (%s)", market.market_id, type(exc).__name__)
+                        _bump_skip("order_preflight")
+                        continue
                     if exec_res.accepted:
                         if exec_res.filled_size:
                             steps["traded"] += 1
@@ -859,8 +881,14 @@ class BotEngine:
             for market in self._last_markets[: self.settings.max_markets_per_scan]:
                 if cash_usd < market.min_order_size:
                     break
-                yes_book = await self.adapter.get_orderbook(market.yes_token_id)
-                no_book = await self.adapter.get_orderbook(market.no_token_id)
+                try:
+                    yes_book, no_book = await asyncio.gather(
+                        self.adapter.get_orderbook(market.yes_token_id),
+                        self.adapter.get_orderbook(market.no_token_id),
+                    )
+                except Exception as exc:
+                    logger.warning("Pair unavailable for %s (%s)", market.market_id, type(exc).__name__)
+                    continue
                 arb = quote_binary_arbitrage(
                     market,
                     yes_book,

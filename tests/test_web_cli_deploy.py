@@ -569,10 +569,13 @@ async def test_going_live_needs_password_checklist_and_closes_paper_requests(tmp
         app.state.rt.trader.ready = False
         assert (await client.post("/api/mode", headers=csrf, json={"mode": "live", "password": PASSWORD})).status_code == 409
         app.state.rt.trader.ready = True
+        await app.state.rt.db.log_event("INFO", "withdrawals", "paper-only withdrawal")
         r = (await client.post("/api/mode", headers=csrf, json={"mode": "live", "password": PASSWORD})).json()
         assert r == {"mode": "live", "closed_requests": 1}
         overview = (await client.get("/api/overview")).json()
         assert overview["engine"]["mode"] == "live" and overview["inbox"] == []
+        assert "paper-only withdrawal" not in str(overview["log"])
+        assert "paper-only withdrawal" not in (await client.get("/api/log")).text
     # TRADING_MODE=paper in .env wins over the saved switch: a restart never goes live by itself.
     async with running(make_settings(tmp_path)) as (_, client):
         await sign_in(client)

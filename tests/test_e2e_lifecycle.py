@@ -504,6 +504,34 @@ async def test_full_paper_trading_lifecycle_e2e(
         assert ov2["engine"]["attached"] is True
 
 
+async def test_a_stale_public_book_skips_only_that_market_before_research(tmp_path: Path) -> None:
+    market = make_sdk_market()
+    stale = market.model_copy(update={"id": "stale"})
+    yes = make_reversed_sdk_book(YES_TOKEN, bids=(("0.47", "80"),), asks=(("0.49", "100"),))
+    no = make_reversed_sdk_book(NO_TOKEN, bids=(("0.51", "80"),), asks=(("0.53", "100"),))
+    public = FakePublicClient([stale, market], {YES_TOKEN: yes, NO_TOKEN: no})
+    fetch_book = public.get_order_book
+    first = True
+
+    async def books(asset_id):
+        nonlocal first
+        if first:
+            first = False
+            return yes.model_copy(update={"timestamp": datetime.now(UTC) - timedelta(minutes=1)})
+        return await fetch_book(asset_id)
+
+    public.get_order_book = books
+    async with running_e2e_app(
+        make_e2e_settings(tmp_path), public_client=public,
+        llm_client=make_mock_llm_client(), rss_client=make_mock_rss_client(),
+    ) as (_, rt, _client):
+        scan = await rt.trader.engine.run_scan_once()
+        assert scan["error"] is None and scan["steps"]["researched"] == 1
+        assert scan["skips"] == {"book_unavailable": 1}
+        (opened,) = await rt.db.list_positions("paper")
+        assert opened["market_id"] == market.id
+
+
 def test_redacting_log_filter_preserves_numeric_uvicorn_access_args() -> None:
     """RedactingLogFilter scrubs string secrets while preserving numeric args for Uvicorn AccessFormatter."""
     secret = "hunter2-super-secret"

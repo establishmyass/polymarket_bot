@@ -2,7 +2,7 @@
 
 Autonomous 24/7 Polymarket watcher, multi-provider AI forecaster, depth- and fee-aware hybrid quant/arbitrage trader, Polygon wallet manager (with human-in-the-loop funding & profit payout confirmations), and quiet-cockpit Web Dashboard designed for **Debian & Ubuntu** hosts running **rootless Podman** + **Caddy automatic HTTPS**.
 
-> **Status:** v0.1.0 core foundation (`models`, `config`, `security`, `db`) implemented; remaining modules are being built in stages per [`PLAN.md`](PLAN.md).
+> **Release status** — v0.1.0 integrates the paper engine, dashboard, custody and deployment tools. The automated suite uses offline exchange and Polygon fixtures. Live trading requires independent account eligibility and deployment checks.
 
 ## Architecture Highlights
 
@@ -26,15 +26,21 @@ uv run pytest -v
 uv run polybot doctor
 uv run python -m polybot.cli doctor
 
-# Interactive Debian/Ubuntu VPS setup wizard (generates .env, deploy/Caddyfile, Podman Quadlet or systemd unit)
+# Interactive Debian/Ubuntu VPS setup wizard (generates .env and deploy/rendered/)
 ./setup.sh
 
 # Build & verify Podman container
-podman build -t localhost/polymarket-bot:latest -f Containerfile .
+podman build --format docker -t localhost/polymarket-bot:latest -f Containerfile .
 podman run --rm localhost/polymarket-bot:latest python -m polybot.cli doctor
 ```
 
 ## Safety Notes
+
+* Run `./setup.sh` as the intended rootless Podman user. Rootful setup creates or reuses a dedicated non-login `polybot` account. The wizard uses Docker image format to retain the health check. Podman's default OCI format drops that metadata.
+* Keep `.env` and wallet secrets owner-only. Generate a new dashboard verifier with `polybot hash-password` if an older one has fewer than 600,000 iterations. Set `FORWARDED_ALLOW_IPS` only to measured proxy peers. An empty value trusts none.
+* For an allowlisted EOA, set `POLYMARKET_VERIFIED_EOA` to the independently verified funding address. Check the region from the deployment host. Login and password confirmation precede dashboard activation. The live adapter checks the holder, account restrictions, balances, collateral authorization and reconciliation before enabling entries. A failed region check blocks live operation.
+* Automatic wrapping requires both `AUTO_WRAP_COLLATERAL=true` and `POLYMARKET_ALLOW_APPROVALS=true` on a live EOA. Only a reserved order's pUSD shortfall can be wrapped from USDC.e. The conversion can settle even if the order later fails. ERC-1155 operator grants cover the entire ledger and require separate authorization.
+* Back up the ledger before upgrading. The event log gains a mode column. Earlier events without a known mode remain in SQLite and are hidden from the dashboard. Draft a fresh withdrawal if an older preview is missing the review fingerprint.
 
 * **Paper Default:** `TRADING_MODE=paper` never instantiates `AsyncSecureClient`, never signs transactions, and isolates all financial records from `live`.
 * **Uncertain Orders or Transfers:** If an order submission or on-chain broadcast times out, `polybot` records the intent/nonce in SQLite (`orders` / `chain_tx_journal` / `withdrawals`) and halts or quarantines the record for reconciliation rather than blindly retrying with a fresh nonce.

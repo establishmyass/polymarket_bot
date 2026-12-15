@@ -234,7 +234,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
             self.risk_enabled = False
             self.issues = {"reconciliation_failed"}
             await self.db.log_event(
-                "ERROR", "polymarket", "Live account reconciliation failed. New risk disabled."
+                "ERROR", "polymarket", "Live account reconciliation failed. New risk disabled.", mode=self.mode
             )
 
     async def reconcile(self) -> None:
@@ -298,7 +298,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
         except Exception:
             self.risk_enabled = False
             self._dirty.set()
-            await self.db.log_event("ERROR", "polymarket", "Resting order heartbeat failed")
+            await self.db.log_event("ERROR", "polymarket", "Resting order heartbeat failed", mode=self.mode)
 
     async def cancel_order(self, order_id: str) -> bool:
         async with self._lock:
@@ -317,7 +317,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
             self._dirty.set()
             if result["not_cancelled"]:
                 await self.db.log_event(
-                    "ERROR", "polymarket", "Could not cancel all owned orders", data=result
+                    "ERROR", "polymarket", "Could not cancel all owned orders", data=result, mode=self.mode
                 )
             return result
 

@@ -439,6 +439,22 @@ async def test_database_pragmas_and_engine_state_persistence(tmp_path: Path) -> 
         await db2.close()
 
 
+async def test_old_event_log_is_preserved_outside_mode_scoped_views(tmp_path: Path) -> None:
+    path = tmp_path / "old.sqlite3"
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            """CREATE TABLE event_log(id INTEGER PRIMARY KEY, at TEXT, level TEXT,
+               source TEXT, actor TEXT, message TEXT, data_json TEXT)"""
+        )
+        connection.execute("INSERT INTO event_log(id, message) VALUES(1, 'legacy')")
+    connection.close()
+    async with Database(path) as db:
+        await db.log_event("info", "engine", "current", mode="paper")
+        assert [r["message"] for r in await db.list_events()] == ["current", "legacy"]
+        assert [r["message"] for r in await db.list_events(mode="paper")] == ["current"]
+        assert not await db.list_events(mode="live")
+
+
 async def test_other_tasks_never_read_an_uncommitted_resume(tmp_path: Path) -> None:
     async with Database(tmp_path / "polybot.sqlite3") as db:
         await db.set_engine_state("stopped")

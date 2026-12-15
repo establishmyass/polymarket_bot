@@ -14,6 +14,7 @@ from typing import Any
 
 import aiosqlite
 
+from polybot.config import RedactingLogFilter
 from polybot.models import (
     ActionRequestRecord,
     DecisionRecord,
@@ -252,6 +253,7 @@ CREATE TABLE IF NOT EXISTS market_blocks (
 
 CREATE TABLE IF NOT EXISTS event_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT,
     at TEXT NOT NULL,
     level TEXT NOT NULL,
     source TEXT NOT NULL,
@@ -280,6 +282,7 @@ class Database:
         self.db_path = Path(db_path)
         self.paper_starting_balance_usd = paper_starting_balance_usd
         self._conn: aiosqlite.Connection | None = None
+        self.redactor = RedactingLogFilter()
         self._write_lock = asyncio.Lock()
         self._reader: aiosqlite.Connection | None = None
         self._writer: asyncio.Task | None = None
@@ -365,6 +368,12 @@ class Database:
                 sql = stmt.strip()
                 if sql:
                     await conn.execute(sql)
+
+            # Historical events have no trustworthy mode. Retain them outside both dashboards.
+            columns = await conn.execute_fetchall("PRAGMA table_info(event_log)")
+            if not any(row["name"] == "mode" for row in columns):
+                await conn.execute("ALTER TABLE event_log ADD COLUMN mode TEXT")
+            await conn.execute("CREATE INDEX IF NOT EXISTS idx_events_mode_id ON event_log(mode,id)")
 
             # Seed paper and live accounts idempotently
             await conn.execute(
@@ -1469,26 +1478,33 @@ class Database:
         actor: str = "system",
         data: dict[str, Any] | None = None,
         at: datetime | str | None = None,
+        mode: TradingMode | str | None = None,
     ) -> int:
+        scrub = self.redactor.scrub_text
         async with self.write_tx() as conn:
+            if mode is None:
+                mode = await self.get_runtime_setting("trading_mode", "paper")
             cur = await conn.execute(
-                """
-                INSERT INTO event_log (at, level, source, actor, message, data_json)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (_utc_iso(at), level.upper(), source, actor, message, _json_dumps(data or {})),
+                """INSERT INTO event_log (mode, at, level, source, actor, message, data_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (mode, _utc_iso(at), level.upper(), scrub(source), scrub(actor), scrub(message),
+                 scrub(_json_dumps(data or {}))),
             )
             return int(cur.lastrowid or 0)
 
     async def list_events(
         self,
         *,
+        mode: TradingMode | str | None = None,
         level: str | None = None,
         before_id: int | None = None,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
+        if mode is not None:
+            clauses.append("mode = ?")
+            params.append(mode)
         if level is not None:
             clauses.append("level = ?")
             params.append(level.upper())

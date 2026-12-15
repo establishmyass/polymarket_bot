@@ -29,7 +29,7 @@ from polybot.models import (
 )
 from polybot.notify.telegram import TelegramBotClient
 from polybot.notify.webhook import WebhookNotifier
-from polybot.polymarket.book import decimal, fee_usd, quantize_price
+from polybot.polymarket.book import decimal, fee_usd, is_fresh, quantize_price
 from polybot.polymarket.client import PolymarketAdapter
 from polybot.polymarket.discovery import asset_id
 from polybot.polymarket.execution import ACTIVE
@@ -105,7 +105,10 @@ class PolymarketEngineAdapter:
         return markets
 
     async def get_orderbook(self, token_id: str) -> OrderBookSnapshot:
-        return await self.raw.get_order_book(token_id)
+        book = await self.raw.get_order_book(token_id)
+        if not is_fresh(book, self.settings.max_book_age_ms):
+            raise TradeRefused("The exchange book is stale. Wait for a fresh quote.")
+        return book
 
     async def market_fee_schedule(self, market_id: str) -> FeeScheduleModel:
         market = await self._resolve_market(market_id)
