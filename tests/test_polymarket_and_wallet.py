@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from dataclasses import replace
 from decimal import Decimal
 from time import monotonic_ns, time, time_ns
 from types import SimpleNamespace
@@ -339,6 +340,7 @@ async def test_paper_resting_order_reserves_cash_then_fills_as_maker(settings, d
     public = PublicData()
     paper = PaperPolymarketAdapter(settings, db, public_client=public)
     market = map_market(sdk_market())
+    settings.max_category_exposure_pct = settings.max_total_exposure_pct = 1.0
     await db.update_account_balances("paper", cash_usd=5)
     crossing = await paper.place_order(market, "YES", "BUY", 5, "0.49", post_only=True)
     assert crossing.status == "rejected"
@@ -357,6 +359,49 @@ async def test_paper_resting_order_reserves_cash_then_fills_as_maker(settings, d
     assert not await paper.cancel_order(resting.id)
     assert len(await db.list_positions("paper")) == 1
     await paper.close()
+
+
+async def test_pending_buys_reserve_exposure_and_a_pair_must_fit_as_one_intent(settings, db):
+    public, market = paired_public(sdk_market())
+    paper = PaperPolymarketAdapter(settings, db, public_client=public)
+    settings.max_event_exposure_usd = 10
+    first = await paper.place_order(market, "YES", "BUY", 10, 0.44, post_only=True)
+    assert await db.get_event_exposure_usd("paper", "7") == 4.4
+    assert await db.get_category_exposure_usd("paper", "Sports") == 4.4
+    assert await db.get_total_exposure_usd("live") == 0
+    pair = await paper.execute_pair(market, 10, gas_reserve_usd="0.01")
+    assert all(o.status == "rejected" and o.reason == "max_event_exposure_usd" for o in pair)
+    assert not await db.list_positions("paper")
+    await paper.cancel_order(first.id)
+    assert await db.get_total_exposure_usd("paper") == 0
+    await db.block_market(market.market_id, "paper", blocked_until="2999-01-01", reason="manual")
+    blocked = await paper.place_order(market, "YES", "BUY", 10, 0.46)
+    assert blocked.reason == "market_blocked"
+    await paper.close()
+
+
+async def test_guardian_restarts_paused_and_exits_through_multiple_bid_levels(settings, db):
+    public = PublicData()
+    paper = PaperPolymarketAdapter(settings, db, public_client=public)
+    market = map_market(sdk_market())
+    entry = await paper.place_order(market, "YES", "BUY", 10, 0.52)
+    await paper.close()
+    await db.set_engine_state("paused")
+    public.books[YES] = sdk_book(
+        bids=(("0.66", "8"), ("0.67", "2")), asks=(("0.68", "20"),)
+    )
+    bridge = PolymarketEngineAdapter(
+        PaperPolymarketAdapter(settings, db, public_client=public), settings=settings, db=db
+    )
+    await bridge.connect()
+    engine = BotEngine(settings=settings, db=db, adapter=bridge, llm_router=None, researcher=None)
+    result = await engine.run_guardian_once()
+    assert result["exits_executed"] == 1
+    assert (await db.get_position(entry.position_id))["status"] == "closed"
+    sell, _buy = await db.list_orders("paper")
+    assert sell["price"] == 0.66 and sell["fee_usd"] == pytest.approx(0.11187)
+    assert (await db.get_account("paper"))["cash_usd"] == pytest.approx(1001.30327)
+    await bridge.close()
 
 
 HOLDER = "0x1111111111111111111111111111111111111111"
@@ -1872,6 +1917,32 @@ async def test_post_preflight_refuses_changed_asset_and_does_not_grant_allowance
         await live.place_order(map_market(sdk_market()), "YES", "BUY", 5, 0.47, post_only=True)
     await live.close()
     assert not venue.submissions and not chain[1].sent
+
+
+async def test_fok_accepts_sdk_rounding_only_below_the_next_finest_tick(
+    live_settings, db, chain, venue
+):
+    public, market = paired_public(sdk_market())
+    live = new_live(live_settings, db, chain, venue, public)
+    await live.connect()
+    try:
+        venue.on_post = "reject"
+        # SDK 0.24 floors 4.61 / 0.46 to 10.0217 shares on this tick grid.
+        shares = 10_021_700
+        original = venue.create_market_order
+
+        async def rounded(**kwargs):
+            return replace(await original(**kwargs), maker_amount=4_610_000, taker_amount=shares)
+
+        venue.create_market_order = rounded
+        await live.place_order(market, "YES", "BUY", 10.03, 0.46)
+        assert len(venue.submissions) == 1
+        shares = 10_000_000
+        with pytest.raises(ValueError, match="reserved intent"):
+            await live.place_order(market, "YES", "BUY", 10.03, 0.46)
+        assert len(venue.submissions) == 1
+    finally:
+        await live.close()
 
 
 async def test_fok_rejection_releases_reservation_without_reposting(

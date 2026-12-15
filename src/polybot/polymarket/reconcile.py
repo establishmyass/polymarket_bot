@@ -138,7 +138,7 @@ async def _apply_order(
                 and qty + decimal(order.filled_size) > decimal(order.requested_size)
             ):
                 raise RuntimeError("Fill exceeded original intent")
-            await book_fill(db, order, market, qty, qty * price, fee)
+            await book_fill(db, order, market, qty, qty * price, fee, current_bid=float(price))
             fills[tid] = {
                 "qty": str(qty),
                 "price": str(price),

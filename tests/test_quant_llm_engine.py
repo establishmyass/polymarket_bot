@@ -971,6 +971,11 @@ def test_binary_arbitrage_rejects_fee_negative_49c_trap_and_placeholders() -> No
     )
     assert opp_ok.feasible is True
     assert opp_ok.net_profit_usd == pytest.approx(50.0 * 0.06 - 0.02, abs=1e-4)
+    sized = quote_binary_arbitrage(
+        fee_market, good_yes, good_no, settings, max_notional_usd=10.0, now_monotonic_ms=10_500
+    )
+    assert sized.feasible and sized.target_shares == 10.27
+    assert sized.combined_cost_usd + sized.total_fee_usd + sized.gas_reserve_usd <= 10.0
 
 
 # ---------------------------------------------------------------------------

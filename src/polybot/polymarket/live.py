@@ -7,6 +7,7 @@ from decimal import ROUND_FLOOR, Decimal
 from time import monotonic
 
 from polymarket import AsyncPublicClient, AsyncSecureClient, SignedOrder
+from polymarket._internal.actions.orders.context import MIN_SUPPORTED_TICK_SIZE
 from polymarket._internal.actions.orders.typed_data import (
     _app_domain_separator,
     _order_contents_hash,
@@ -351,8 +352,12 @@ class LivePolymarketAdapter(PolymarketAdapter):
             or shares > qty * SCALE
             or buy
             and money > qty * price * SCALE
+            # Protected market BUYs floor shares. Their ratio must never reach a higher tick.
             or buy
-            and money > shares * price
+            and (
+                money >= shares * (price + MIN_SUPPORTED_TICK_SIZE)
+                if order.order_type == "FOK" else money > shares * price
+            )
             or not buy
             and money < shares * price
             or (not buy or order.order_type == "GTC")

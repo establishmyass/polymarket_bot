@@ -7,6 +7,7 @@ from decimal import Decimal
 
 from polybot.config import Settings
 from polybot.models import ArbOpportunity, MarketCandidate, OrderBookSnapshot
+from polybot.polymarket.book import decimal, fee_usd, quantize_shares
 
 
 def _max_affordable_shares(
@@ -54,6 +55,8 @@ def quote_binary_arbitrage(
             reject_reason=reason,
         )
 
+    if gas_reserve_usd < 0:
+        return _reject("negative_gas_reserve")
     if market.is_augmented_placeholder:
         return _reject("augmented_placeholder")
 
@@ -83,7 +86,7 @@ def quote_binary_arbitrage(
         )
         yes_age = ref_now_ms - yes_book.received_monotonic_ms
         no_age = ref_now_ms - no_book.received_monotonic_ms
-        if yes_age > settings.max_book_age_ms or no_age > settings.max_book_age_ms:
+        if not (0 <= yes_age <= settings.max_book_age_ms and 0 <= no_age <= settings.max_book_age_ms):
             return _reject("stale_orderbook")
 
     if not yes_book.asks or not no_book.asks:
@@ -96,7 +99,18 @@ def quote_binary_arbitrage(
         else _max_affordable_shares(yes_book, no_book, budget)
     )
     min_required = max(market.min_order_size, yes_book.min_order_size, no_book.min_order_size)
-    if shares < min_required:
+    if target_shares is None and shares >= min_required:
+        # The two FOK caps plus fees must fit a single reservation, even on deeper levels.
+        per_pair = Decimal(0)
+        for book in (yes_book, no_book):
+            cap = decimal(book.walk_buy_vwap(shares, market.fee_schedule).worst_price)
+            per_pair += cap + fee_usd(1, min(cap, Decimal("0.5")), market.fee_schedule)
+        if per_pair <= 0:
+            return _reject("invalid_price")
+        shares = min(decimal(shares), (decimal(budget) - decimal(gas_reserve_usd)) / per_pair)
+    try:
+        shares = float(quantize_shares(shares, min_required))
+    except ValueError:
         return _reject("below_min_order_size")
 
     yes_quote = yes_book.walk_buy_vwap(shares, market.fee_schedule)
@@ -136,6 +150,8 @@ def quote_binary_arbitrage(
     min_edge_dec = Decimal(str(settings.min_net_arb_edge_per_share))
 
     feasible = net_profit > Decimal("0") and net_edge_per_share >= min_edge_dec
+    if combined_cost + total_fee + gas_dec > decimal(budget):
+        return _reject("pair_exceeds_budget")
     reject_reason = None if feasible else "insufficient_net_arb_edge"
 
     return ArbOpportunity(

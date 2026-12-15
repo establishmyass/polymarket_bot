@@ -106,9 +106,11 @@ class PolymarketEngineAdapter:
     async def get_orderbook(self, token_id: str) -> OrderBookSnapshot:
         return await self.raw.get_order_book(token_id)
 
-    def _market_fee_schedule(self, market_id: str) -> FeeScheduleModel:
-        market = self._markets_by_id.get(market_id)
-        return market.fee_schedule if market is not None else FeeScheduleModel()
+    async def market_fee_schedule(self, market_id: str) -> FeeScheduleModel:
+        market = await self._resolve_market(market_id)
+        if market is None:
+            raise TradeRefused("The market's fee schedule is unavailable.")
+        return market.fee_schedule
 
     async def _resolve_market(self, market_id: str) -> MarketCandidate | None:
         cached = self._markets_by_id.get(market_id)
@@ -576,7 +578,7 @@ class BotTrader:
         if book.best_bid is None:
             raise TradeRefused("No buyers on the order book right now.")
         shares = float(position["shares"])
-        schedule = self.adapter._market_fee_schedule(str(position["market_id"]))
+        schedule = await self.adapter.market_fee_schedule(str(position["market_id"]))
         quote = book.walk_sell_vwap(shares, schedule)
         if not quote.feasible or quote.filled_shares <= 0:
             raise TradeRefused("Not enough bids on the order book to close the full position.")

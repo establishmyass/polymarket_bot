@@ -8,6 +8,7 @@ import sqlite3
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -630,57 +631,50 @@ class Database:
             rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
+    async def exposure_rows(self, mode: TradingMode | str) -> list[dict[str, Any]]:
+        """Include the unfilled commitment on an order alongside any filled position."""
+        rows = await self.conn.execute_fetchall(
+            """SELECT market_id, event_id, event_title, category, question, cost_basis_usd
+               FROM positions WHERE mode=? AND status='open'
+               UNION ALL
+               SELECT o.market_id, json_extract(s.value_json, '$.market.event_id'),
+                      json_extract(s.value_json, '$.market.event_title'),
+                      json_extract(s.value_json, '$.market.category'),
+                      COALESCE(json_extract(s.value_json, '$.market.question'), o.market_id),
+                      o.reserved_usd
+               FROM orders o LEFT JOIN runtime_settings s ON s.key='clob:' || o.mode || ':' || o.id
+               WHERE o.mode=? AND o.side='BUY' AND o.reserved_usd>0
+                 AND o.status NOT IN ('filled','cancelled','failed','rejected')""",
+            (mode, mode),
+        )
+        return [dict(row) for row in rows]
+
+    async def _exposure(self, mode: TradingMode | str, key: str = "", value: str = "") -> float:
+        rows = await self.exposure_rows(mode)
+        return float(
+            sum(Decimal(str(row["cost_basis_usd"])) for row in rows if not key or row[key] == value)
+        )
+
     async def get_market_exposure_usd(self, mode: TradingMode | str, market_id: str) -> float:
-        async with self.conn.execute(
-            """
-            SELECT COALESCE(SUM(cost_basis_usd), 0.0) AS total
-            FROM positions
-            WHERE mode = ? AND market_id = ? AND status = 'open'
-            """,
-            (_enum_str(mode), market_id),
-        ) as cur:
-            row = await cur.fetchone()
-        return float(row["total"]) if row is not None else 0.0
+        return await self._exposure(mode, "market_id", market_id)
 
     async def get_event_exposure_usd(self, mode: TradingMode | str, event_id: str) -> float:
-        if not event_id:
-            return 0.0
-        async with self.conn.execute(
-            """
-            SELECT COALESCE(SUM(cost_basis_usd), 0.0) AS total
-            FROM positions
-            WHERE mode = ? AND event_id = ? AND status = 'open'
-            """,
-            (_enum_str(mode), event_id),
-        ) as cur:
-            row = await cur.fetchone()
-        return float(row["total"]) if row is not None else 0.0
+        return await self._exposure(mode, "event_id", event_id) if event_id else 0.0
 
     async def get_category_exposure_usd(self, mode: TradingMode | str, category: str) -> float:
-        if not category:
-            return 0.0
-        async with self.conn.execute(
-            """
-            SELECT COALESCE(SUM(cost_basis_usd), 0.0) AS total
-            FROM positions
-            WHERE mode = ? AND category = ? AND status = 'open'
-            """,
-            (_enum_str(mode), category),
-        ) as cur:
-            row = await cur.fetchone()
-        return float(row["total"]) if row is not None else 0.0
+        return await self._exposure(mode, "category", category) if category else 0.0
 
     async def get_total_exposure_usd(self, mode: TradingMode | str) -> float:
-        async with self.conn.execute(
-            """
-            SELECT COALESCE(SUM(cost_basis_usd), 0.0) AS total
-            FROM positions
-            WHERE mode = ? AND status = 'open'
-            """,
-            (_enum_str(mode),),
-        ) as cur:
-            row = await cur.fetchone()
-        return float(row["total"]) if row is not None else 0.0
+        return await self._exposure(mode)
+
+    async def daily_pnl_usd(self, mode: TradingMode | str) -> float:
+        rows = await self.conn.execute_fetchall(
+            """SELECT COALESCE(SUM(realized_pnl_usd +
+                    CASE WHEN status='open' THEN shares*current_bid-cost_basis_usd ELSE 0 END),0)
+               FROM positions WHERE mode=? AND (status='open' OR closed_at>=?)""",
+            (mode, datetime.now(UTC).strftime("%Y-%m-%dT00:00:00")),
+        )
+        return float(rows[0][0])
 
     # -----------------------------------------------------------------------
     # Orders

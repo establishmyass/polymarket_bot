@@ -168,6 +168,56 @@ async def available_shares(db: Database, position: PositionRecord) -> Decimal:
     )
 
 
+async def _buy_limit(
+    db: Database, settings: Settings, market: MarketCandidate, spend: Decimal
+) -> str:
+    """Recheck aggregate commitments while the transaction owns the ledger."""
+    mode = settings.trading_mode
+    if await db.is_market_blocked(market.market_id, mode):
+        return "market_blocked"
+    if await db.daily_pnl_usd(mode) <= -settings.max_daily_loss_usd:
+        return "daily_loss_limit_reached"
+    cash = decimal((await db.get_account(mode))["cash_usd"])
+    if spend > cash - await pending_cash(db, mode):
+        return "insufficient_cash"
+    equity = cash + sum(
+        decimal(p["shares"]) * decimal(p["current_bid"])
+        for p in await db.list_positions(mode, status="open")
+    )
+    if spend > decimal(settings.max_trade_usd):
+        return "max_trade_usd"
+    rows = await db.exposure_rows(mode)
+    for reason, key, value, cap in (
+        (
+            "max_market_exposure_usd",
+            "market_id",
+            market.market_id,
+            decimal(settings.max_market_exposure_usd),
+        ),
+        (
+            "max_event_exposure_usd",
+            "event_id",
+            market.event_id,
+            decimal(settings.max_event_exposure_usd),
+        ),
+        (
+            "max_category_exposure_pct",
+            "category",
+            market.category,
+            equity * decimal(settings.max_category_exposure_pct),
+        ),
+        ("max_total_exposure_pct", None, None, equity * decimal(settings.max_total_exposure_pct)),
+    ):
+        if key and not value:
+            continue
+        existing = sum(
+            decimal(row["cost_basis_usd"]) for row in rows if key is None or row[key] == value
+        )
+        if spend + existing > cap:
+            return reason
+    return ""
+
+
 async def reserve_orders(
     db: Database, orders: list[OrderRecord], market: MarketCandidate, settings: Settings
 ) -> bool:
@@ -204,13 +254,12 @@ async def reserve_orders(
         orders[:] = previous
         return False
     reason = ""
-    cash = decimal((await db.get_account(mode))["cash_usd"]) - await pending_cash(db, mode)
     if not can_submit((await db.get_engine_state())["state"], mode, orders[0].side):
         reason = "engine_not_running"
-    elif orders[0].side == OrderSide.BUY and sum(decimal(o.reserved_usd) for o in orders) > cash:
-        reason = "insufficient_cash"
-    elif any(o.reserved_usd > settings.max_trade_usd for o in orders):
-        reason = "max_trade_usd"
+    elif orders[0].side == OrderSide.BUY:
+        reason = await _buy_limit(
+            db, settings, market, sum(decimal(o.reserved_usd) for o in orders)
+        )
     for order in orders:
         if order.side == "SELL":
             row = await db.get_position(order.position_id)

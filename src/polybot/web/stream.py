@@ -326,7 +326,8 @@ class Board:
 
     async def exposure(self) -> dict[str, Any]:
         s = self.rt.settings
-        _, open_rows, equity = await self._value()
+        _, _, equity = await self._value()
+        open_rows = await self.rt.db.exposure_rows(self.rt.mode)
         events: dict[str, float] = {}
         for p in open_rows:
             name = p["event_title"] or p["event_id"] or p["question"]

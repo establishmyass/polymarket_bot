@@ -131,6 +131,8 @@ class TradingAdapterProtocol(Protocol):
 
     async def reconcile_resting(self) -> None: ...
 
+    async def market_fee_schedule(self, market_id: str) -> FeeScheduleModel: ...
+
     async def cancel_order(
         self,
         order_id: str,
@@ -207,7 +209,6 @@ class BotEngine:
         self._tasks: list[asyncio.Task[Any]] = []
         self._pending_cancel_retry: dict[str, dict[str, Any]] = {}
         self._last_markets: list[MarketCandidate] = []
-        self._market_cache: dict[str, MarketCandidate] = {}
 
     def _emit(self, *slices: str) -> None:
         if self.hub is not None and slices:
@@ -398,27 +399,6 @@ class BotEngine:
             row = await cur.fetchone()
         return dict(row) if row is not None else None
 
-    async def _compute_daily_pnl_usd(self) -> float:
-        """Compute today's UTC realized + open unrealized PnL for daily-loss breaker."""
-        day_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
-        async with self.db.conn.execute(
-            """
-            SELECT COALESCE(SUM(realized_pnl_usd), 0.0) AS realized
-            FROM positions
-            WHERE mode = ? AND closed_at IS NOT NULL AND closed_at >= ?
-            """,
-            (self.mode.value, day_start),
-        ) as cur:
-            row = await cur.fetchone()
-        realized_today = float(row["realized"]) if row is not None else 0.0
-
-        open_positions = await self.db.list_positions(self.mode, status="open")
-        unrealized = 0.0
-        for pos in open_positions:
-            mark_val = float(pos["shares"]) * float(pos["current_bid"])
-            unrealized += mark_val - float(pos["cost_basis_usd"])
-        return realized_today + unrealized
-
     async def _raise_action_request(
         self,
         *,
@@ -503,8 +483,8 @@ class BotEngine:
             positions_val = sum(
                 float(p["shares"]) * float(p["current_bid"]) for p in open_positions
             )
-            bankroll_usd = max(cash_usd + positions_val, float(account["initial_balance_usd"]))
-            daily_pnl = await self._compute_daily_pnl_usd()
+            bankroll_usd = max(0, cash_usd + positions_val)
+            daily_pnl = await self.db.daily_pnl_usd(self.mode)
 
             breached, loss_limit = is_daily_loss_breached(daily_pnl, self.settings)
             if breached:
@@ -545,8 +525,6 @@ class BotEngine:
             try:
                 markets = await self.adapter.discover_markets(limit=100)
                 self._last_markets = list(markets)
-                for m in markets:
-                    self._market_cache[m.market_id] = m
                 steps["open"] = len(markets)
 
                 passed_candidates: list[tuple[MarketCandidate, list[dict[str, Any]]]] = []
@@ -824,7 +802,12 @@ class BotEngine:
                 pair_counts[str(pid)] = pair_counts.get(str(pid), 0) + 1
 
         for pos in open_positions:
-            book = await self.adapter.get_orderbook(str(pos["token_id"]))
+            try:
+                book = await self.adapter.get_orderbook(str(pos["token_id"]))
+                fee_schedule = await self.adapter.market_fee_schedule(str(pos["market_id"]))
+            except Exception as exc:
+                logger.warning("Cannot price position %s (%s)", pos["id"], type(exc).__name__)
+                continue
             if book.best_bid is not None:
                 pos["current_bid"] = book.best_bid
                 pos["marked_at"] = ts_now.isoformat()
@@ -838,8 +821,6 @@ class BotEngine:
                         continue
                 summary["marked_positions"] += 1
 
-            market = self._market_cache.get(str(pos["market_id"]))
-            fee_schedule = market.fee_schedule if market is not None else FeeScheduleModel()
             pair_id = pos.get("pair_id")
             has_matched_pair = bool(pair_id and pair_counts.get(str(pair_id), 0) >= 2)
 
@@ -851,13 +832,17 @@ class BotEngine:
                 has_matched_pair=has_matched_pair,
             )
             if signal.should_exit:
-                closed = await self._execute_position_close(
-                    pos,
-                    book=book,
-                    reason=f"auto_{signal.trigger}: {signal.reason}",
-                    actor="guardian",
-                    now=ts_now,
-                )
+                depth = book.walk_sell_vwap(pos["shares"], fee_schedule)
+                if not depth.feasible:
+                    continue
+                try:
+                    closed = await self._execute_position_close(
+                        pos, book=book, min_price=depth.worst_price,
+                        reason=f"auto_{signal.trigger}: {signal.reason}", actor="guardian", now=ts_now,
+                    )
+                except (ValueError, RuntimeError, PermissionError) as exc:
+                    logger.warning("Exit deferred for position %s (%s)", pos["id"], type(exc).__name__)
+                    continue
                 if closed:
                     summary["exits_executed"] += 1
 
@@ -1009,7 +994,7 @@ class BotEngine:
             for p in open_positions
         )
         realized = sum(float(p["realized_pnl_usd"]) for p in positions)
-        daily_pnl = await self._compute_daily_pnl_usd()
+        daily_pnl = await self.db.daily_pnl_usd(self.mode)
 
         await self.db.record_equity_snapshot(
             self.mode,
