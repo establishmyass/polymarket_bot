@@ -554,6 +554,15 @@ async def test_decisions_use_the_side_bought_and_equity_separates_flows(tmp_path
         listed = (await client.get("/api/decisions")).json()
         assert [d["q"] for d in listed] == ["Skip me", "Will it rain?"]
         assert listed[0]["why"] == "Spread too wide." and listed[0]["traded"] is False
+        assert not listed[1]["traded"] and "Bought" not in listed[1]["action"]
+        await db.create_order({
+            "id": "resting", "client_intent_id": "resting", "decision_id": did, "mode": "paper",
+            "market_id": "m1", "token_id": "42", "side": "BUY", "outcome": "NO", "price": 0.70,
+            "requested_size": 10, "status": "open",
+        })
+        assert (await client.get("/api/decisions?outcome=traded")).json() == []
+        assert (await client.get(f"/api/decisions/{did}")).json()["action"] == "Resting NO"
+        await db.update_order_status("resting", "filled", filled_size=10)
         assert [d["id"] for d in (await client.get("/api/decisions?outcome=traded")).json()] == [did]
         d = (await client.get(f"/api/decisions/{did}")).json()
         assert (d["side"], d["action"], d["ask"], d["ai"], d["raw"]) == ("NO", "Bought NO", 0.715, 0.78, 0.80)

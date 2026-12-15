@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS orders (
 );
 CREATE INDEX IF NOT EXISTS idx_orders_mode_status ON orders (mode, status);
 CREATE INDEX IF NOT EXISTS idx_orders_exchange_id ON orders (exchange_order_id);
+CREATE INDEX IF NOT EXISTS idx_orders_mode_decision ON orders (mode, decision_id);
 
 CREATE TABLE IF NOT EXISTS ai_decisions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

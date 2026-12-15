@@ -65,6 +65,7 @@ function start() {
 
 api.whenSignedOut(() => {
   disconnect();
+  if (started) { location.reload(); return; }
   document.querySelectorAll("dialog[open]").forEach((d) => d.close()); // an open modal would sit on top of the sign-in form
   $("#app").hidden = true;
   $("#login").hidden = false;

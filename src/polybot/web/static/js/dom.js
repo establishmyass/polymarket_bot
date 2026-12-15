@@ -5,7 +5,13 @@ const SVG = new Set(["svg", "g", "line", "path", "rect", "circle", "title"]);
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 
 /** Headlines, market titles and AI text are untrusted: only web links may become hrefs. */
-const webUrl = (u) => { try { return /^https?:$/.test(new URL(u, location.href).protocol) ? u : "#"; } catch { return "#"; } };
+function webUrl(u) {
+  if (typeof u === "string" && u.startsWith("#/")) return u;
+  try {
+    const url = new URL(u);
+    return /^https?:$/.test(url.protocol) && !url.username && !url.password ? url.href : "#";
+  } catch { return "#"; }
+}
 
 /** h("button.primary", { type: "button", onclick: fn }, "Send"). Strings become text nodes, never HTML. */
 export function h(spec, props, ...kids) {

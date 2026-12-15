@@ -121,12 +121,11 @@ main { max-width: 84rem; margin: 0 auto; padding: 1.25rem var(--gutter) 6rem; }
 /* meters and funnel */
 .meters { display: grid; gap: .75rem; }
 .meter { display: grid; grid-template-columns: 1fr auto; gap: .25rem 1rem; font-size: var(--t-s); }
-.track { grid-column: 1 / -1; height: 6px; background: var(--line); }
-.track i { display: block; height: 100%; background: var(--ink-2); }
-.meter[data-level="near"] i { background: var(--warn); } .meter[data-level="full"] i { background: var(--alarm); }
+.track { grid-column: 1 / -1; width: 100%; height: 6px; background: var(--line); fill: var(--ink-2); }
+.meter[data-level="near"] .track { fill: var(--warn); } .meter[data-level="full"] .track { fill: var(--alarm); }
 .funnel { display: grid; gap: .5rem; font-size: var(--t-s); }
 .funnel li { display: grid; grid-template-columns: 1fr auto; gap: .125rem 1rem; }
-.funnel i { grid-column: 1 / -1; height: 3px; background: var(--ink-3); }
+.funnel .track { height: 3px; fill: var(--ink-3); background: transparent; }
 
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; font-weight: 400; padding: .4rem 0; border-bottom: 1px solid var(--line); }
@@ -187,5 +186,5 @@ dialog ul:not(.checks), .sources { display: grid; gap: .5rem; }
   #inspector { margin: 0 0 0 auto; height: 100dvh; max-height: none; width: 36rem; border-width: 0 0 0 1px; border-radius: 0; }
 }
 @media (prefers-reduced-motion: no-preference) { dialog[open] { animation: in .16s ease-out; } @keyframes in { from { opacity: 0; translate: 0 8px; } } }
-@media (forced-colors: active) { .track i, .funnel i, .gap { forced-color-adjust: none; } }
+@media (forced-colors: active) { .track, .gap { forced-color-adjust: none; } }
 

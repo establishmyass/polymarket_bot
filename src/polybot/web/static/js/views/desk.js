@@ -80,11 +80,11 @@ export function desk(root) {
     }
     scanAt.textContent = s.running ? "Scanning now…" : `Finished ${when(s.at)}.${s.error ? ` It stopped early: ${s.error}` : ""}`;
     const max = Math.log((s.steps[0]?.[1] ?? 0) + 1) || 1;
-    sync(funnel, s.steps.map(([name, n]) => ({ name, n })), (r) => r.name, (r) => {
-      const n = h("b"), bar = h("i");
-      return Object.assign(h("li", {}, h("span", {}, r.name), n, bar), { update: (v) => {
+    sync(funnel, s.steps.map(([name, n]) => ({ name, n, max })), (r) => r.name, (r) => {
+      const n = h("b"), bar = h("rect", { height: "100%" });
+      return Object.assign(h("li", {}, h("span", {}, r.name), n, h("svg.track", { "aria-hidden": "true" }, bar)), { update: (v) => {
         n.textContent = v.n.toLocaleString("en-US");
-        bar.style.width = `${(Math.log(v.n + 1) / max) * 100}%`;
+        bar.setAttribute("width", `${(Math.log(v.n + 1) / v.max) * 100}%`);
       } });
     });
     skips.textContent = s.skips.length ? `Most common reasons to skip: ${s.skips.map(([why, n]) => `${why.toLowerCase()} (${n})`).join(", ")}.` : "";
@@ -93,10 +93,11 @@ export function desk(root) {
 
 /** A used-of-limit bar; amber from 80%, red when full. */
 export function meter(row) {
-  const fig = h("span"), bar = h("i"), el = h("div.meter", {}, h("span", {}, row.name), fig, h("div.track", {}, bar));
+  const fig = h("span"), bar = h("rect", { height: "100%" });
+  const el = h("div.meter", {}, h("span", {}, row.name), fig, h("svg.track", { "aria-hidden": "true" }, bar));
   el.update = ({ used, cap, fmt = money }) => {
     fig.textContent = `${fmt(used)} of ${fmt(cap)}`;
-    bar.style.width = `${cap > 0 ? Math.min(100, (used / cap) * 100) : 0}%`;
+    bar.setAttribute("width", `${cap > 0 ? Math.min(100, (used / cap) * 100) : 0}%`);
     el.dataset.level = used >= cap ? "full" : used >= cap * 0.8 ? "near" : "";
   };
   return el;
@@ -117,7 +118,7 @@ function position(p) {
     h("button.quiet", { type: "button", "aria-label": `${pair ? "Merge" : "Close"} ${p.q}`, onclick: () => (pair ? merge(current) : close(current)) }, pair ? "Merge…" : "Close…"));
   el.update = (v) => {
     current = v;
-    const gained = v.shares * (v.bid - v.entry);
+    const gained = v.shares * v.bid - v.cost;
     // Value uses the best bid: what closing would pay. Old bids are dimmed and dated.
     const every = state.engine?.loops?.find((l) => l.id === "guardian")?.every ?? 30;
     const stale = v.marked_at && now() - v.marked_at > 2 * every;
@@ -126,7 +127,7 @@ function position(p) {
     nowAt.classList.toggle("stale", !!stale);
     asOf.textContent = stale ? ` as of ${when(v.marked_at)}` : "";
     tick(pnl, gain(gained), gained);
-    rel.textContent = v.entry ? gainPct(v.bid / v.entry - 1) : "";
+    rel.textContent = v.cost ? gainPct(gained / v.cost) : "";
     pnl.className = rel.className = `num ${tone(gained)}`;
     ends.textContent = endsText(v);
     if (pair) return;

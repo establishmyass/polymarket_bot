@@ -37,7 +37,7 @@ export function decisions(root) {
   // Unfiltered and not paged, the list is the live slice; otherwise new decisions are added on top.
   let outcome = "", rows = [], paged = false, done = true, mode;
   const draw = () => {
-    sync(list, rows, (d) => d.id, row);
+    sync(list, rows, (d) => `${d.id}:${d.action}`, row);
     empty.hidden = rows.length > 0;
     empty.textContent = outcome ? `No ${outcome} decisions yet.` : "No decisions yet. The AI looks at markets that pass your filters on each scan.";
     older.hidden = done;
@@ -75,14 +75,13 @@ export function decisions(root) {
       rows = latest;
       done = latest.length < PAGE;
     } else {
-      const top = rows[0]?.id ?? 0;
-      rows = [...latest.filter((d) => d.id > top && (!outcome || d.traded === (outcome === "traded"))), ...rows];
+      const ids = new Set(latest.map((d) => d.id));
+      rows = [...latest.filter((d) => !outcome || d.traded === (outcome === "traded")), ...rows.filter((d) => !ids.has(d.id))];
     }
     draw();
   });
 }
 
-/** Saved decisions never change, so a row is drawn once. */
 function row(d) {
   const r = ruler();
   r.update(scale(d));

@@ -64,7 +64,7 @@ def test_boundaries() -> None:
         )
         assert "fetch(" not in code or name == "api.js", f"{name} must go through api.js"
         assert "EventSource(" not in code or name == "stream.js", f"{name} must not open its own stream"
-        assert not re.search(r"""setAttribute\(\s*["']style|\bstyle\s*:|cssText""", code), f"{name} sets inline style; use el.style.x"
+        assert not re.search(r"""setAttribute\(\s*["']style|\bstyle\s*:|\.style\b|cssText""", code), f"{name} sets inline style"
         assert not re.search(r"\.(href|src)\s*=", code), f"{name} assigns a URL outside h(), which checks it"
         assert "javascript:" not in code
         assert "?v=" not in code

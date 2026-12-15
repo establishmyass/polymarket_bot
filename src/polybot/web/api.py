@@ -49,6 +49,7 @@ from polybot.security import (
 from polybot.strategy.engine import WithdrawalExecutionResult
 from polybot.strategy.health import HealthDiagnostics
 from polybot.web.stream import (
+    DECISION_SQL,
     OPEN_ORDER_STATUSES,
     Board,
     Hub,
@@ -533,7 +534,7 @@ async def halt(user: User, rt: RT) -> dict[str, Any]:
         f"Stopped trading: {cancelled} open order(s) cancelled, {len(left)} not",
         actor=user.username, level="warning" if left else "info", not_cancelled=left,
     )
-    rt.changed("engine", "orders")
+    rt.changed("engine", "orders", "decisions")
     return {"state": "stopped", "cancelled": cancelled, "not_cancelled": left}
 
 
@@ -601,7 +602,7 @@ async def cancel_order(oid: str, user: User, rt: RT) -> dict[str, Any]:
     if left:
         raise HTTPException(409, f"Not cancelled: {left[0]['reason']}.")
     await rt.log("Cancelled an order", actor=user.username, order=oid)
-    rt.changed("orders", "engine")
+    rt.changed("orders", "engine", "decisions")
     return {"ok": True, "id": oid}
 
 
@@ -617,25 +618,25 @@ async def decisions(
     limit: int = Query(20, ge=1, le=100),
 ) -> list[dict[str, Any]]:
     clauses, params = ["mode = ?"], [rt.mode]
-    if outcome == "traded":
-        clauses.append("recommended_action != 'SKIP' AND skip_code IS NULL")
-    elif outcome == "skipped":
-        clauses.append("(recommended_action = 'SKIP' OR skip_code IS NOT NULL)")
+    if outcome:
+        clauses.append("traded = ?")
+        params.append(int(outcome == "traded"))
     if skip:
         clauses.append("skip_code = ?")
         params.append(skip)
     if before is not None:
         clauses.append("id < ?")
         params.append(before)
-    rows = await rt.rows(f"SELECT * FROM ai_decisions WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?", *params, limit)
+    rows = await rt.rows(f"{DECISION_SQL} WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?", *params, limit)
     return [decision_summary(r) for r in rows]
 
 
 @private.get("/decisions/{did}")
 async def decision(did: int, rt: RT) -> dict[str, Any]:
-    row = await rt.db.get_ai_decision(did)
-    if row is None or row["mode"] != rt.mode:
+    rows = await rt.rows(DECISION_SQL + " WHERE d.id=? AND d.mode=?", did, rt.mode)
+    if not rows:
         raise HTTPException(404, "No such decision in this mode.")
+    row = rows[0]
     trace = loads(row["trace_json"], {})
     rationale = loads(row["rationale_json"], {})
     orders = await rt.rows(

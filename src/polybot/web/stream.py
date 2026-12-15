@@ -36,6 +36,14 @@ log = logging.getLogger(__name__)
 SLICES = DATA_SLICE_NAMES  # plus "clock", which the Hub adds to every message
 PING_SECONDS = 15.0  # FastAPI's own keep-alive is a comment that page code never sees
 OPEN_ORDER_STATUSES = CANCELLABLE
+DECISION_SQL = """
+    SELECT d.*,
+           EXISTS(SELECT 1 FROM orders o WHERE o.mode=d.mode AND o.decision_id=d.id
+                  AND o.side='BUY' AND o.filled_size > 0) AS traded,
+           (SELECT o.status FROM orders o WHERE o.mode=d.mode AND o.decision_id=d.id
+            ORDER BY o.created_at DESC LIMIT 1) AS order_status
+    FROM ai_decisions d
+"""
 FUNNEL = (
     ("open", "Open markets"),
     ("passed_filters", "Passed your filters"),
@@ -107,7 +115,17 @@ def decision_summary(row: dict[str, Any]) -> dict[str, Any]:
 
     book, prob, costs = trace.get("book") or {}, trace.get("prob") or {}, trace.get("costs") or {}
     bid, ask = book.get("bid"), book.get("ask")
-    traded = row["recommended_action"] != "SKIP" and not row["skip_code"]
+    traded = bool(row["traded"])
+    status = row["order_status"]
+    action = "Skipped"
+    if traded:
+        action = f"Bought {side}"
+    elif status in ("open", "resting"):
+        action = f"Resting {side}"
+    elif status:
+        action = f"Order {words(status).lower()}"
+    elif row["recommended_action"] != "SKIP" and not row["skip_code"]:
+        action = "No fill"
     min_edge = trace.get("min_edge")
     if min_edge is None:
         edge_chk = next(
@@ -132,7 +150,7 @@ def decision_summary(row: dict[str, Any]) -> dict[str, Any]:
         "id": row["id"],
         "q": row["question"],
         "at": ts(row["created_at"]),
-        "action": f"Bought {side}" if traded else "Skipped",
+        "action": action,
         "why": why or "",
         "traded": traded,
         "skip_code": row["skip_code"],
@@ -295,8 +313,8 @@ class Board:
         marks = ",".join("?" * len(OPEN_ORDER_STATUSES))
         rows = await self.rt.rows(
             "SELECT o.*, COALESCE(p.question, d.question, o.market_id) AS question FROM orders o "
-            "LEFT JOIN positions p ON p.id = o.position_id "
-            "LEFT JOIN ai_decisions d ON d.id = o.decision_id "
+            "LEFT JOIN positions p ON p.id = o.position_id AND p.mode = o.mode "
+            "LEFT JOIN ai_decisions d ON d.id = o.decision_id AND d.mode = o.mode "
             f"WHERE o.mode = ? AND o.status IN ({marks}) ORDER BY o.created_at DESC LIMIT 100",
             self.rt.mode, *OPEN_ORDER_STATUSES,
         )
@@ -341,7 +359,8 @@ class Board:
         }
 
     async def decisions(self) -> list[dict[str, Any]]:
-        return [decision_summary(r) for r in await self.rt.db.list_ai_decisions(self.rt.mode, limit=20)]
+        rows = await self.rt.rows(DECISION_SQL + " WHERE d.mode=? ORDER BY d.id DESC LIMIT 20", self.rt.mode)
+        return [decision_summary(r) for r in rows]
 
     async def wallet(self) -> dict[str, Any]:
         rt, s = self.rt, self.rt.settings

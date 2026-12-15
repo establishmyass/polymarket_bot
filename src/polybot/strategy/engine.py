@@ -722,8 +722,8 @@ class BotEngine:
                     )
                     exec_res = await self.adapter.place_order(order, orderbook=chosen_book)
                     if exec_res.accepted:
-                        steps["traded"] += 1
                         if exec_res.filled_size:
+                            steps["traded"] += 1
                             open_positions = await self.db.list_positions(self.mode, status="open")
                             open_market_ids.add(market.market_id)
                     else:
@@ -887,8 +887,8 @@ class BotEngine:
                     account = await self.db.get_account(self.mode)
                     cash_usd = float(account["cash_usd"])
 
-        if any(summary.values()):
-            self._emit("positions", "orders", "account", "exposure", "inbox", "log")
+        if any(summary.values()) or open_orders:
+            self._emit("positions", "orders", "decisions", "account", "exposure", "inbox", "log")
         return summary
 
     async def _execute_position_close(
