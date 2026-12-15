@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+from eth_utils import is_checksum_address
 
 from polybot.config import Settings, sanitize_url
 from polybot.db import Database
@@ -22,6 +23,21 @@ POLYGON_CHAIN_ID = 137
 GEOBLOCK_URL = "https://polymarket.com/api/geoblock"
 POLYMARKET_GAMMA_PING_URL = "https://gamma-api.polymarket.com/markets?limit=1"
 POLYMARKET_CLOB_PING_URL = "https://clob.polymarket.com/time"
+
+
+def live_configuration_issues(settings: Settings) -> list[str]:
+    """Paper and doctor can check configuration, never authenticated account state."""
+    holder = settings.polymarket_funder_address.strip()
+    issues = []
+    if not is_checksum_address(holder) or not int(holder, 16):
+        issues.append("Set a nonzero checksummed POLYMARKET_FUNDER_ADDRESS")
+    if settings.polymarket_wallet_type == "eoa" and (
+        not holder or settings.polymarket_verified_eoa.strip().lower() != holder.lower()
+    ):
+        issues.append("Verify EOA allowlisting for this holder before funding it")
+    if not settings.polymarket_private_key and not settings.keystore_path.is_file():
+        issues.append("Configure an existing wallet key")
+    return issues
 
 
 def _human_elapsed(seconds: float) -> str:
@@ -551,10 +567,10 @@ class HealthDiagnostics:
             },
             {
                 "id": "trading_approvals",
-                "label": "Trading approvals complete",
+                "label": "Collateral authorization available for order checks",
                 "ok": approvals_complete is True,
                 "detail": (
-                    "Approvals verified"
+                    "Each order must also pass its exact route and amount check"
                     if approvals_complete is True
                     else ("Approvals incomplete" if approvals_complete is False else "Unverified")
                 ),

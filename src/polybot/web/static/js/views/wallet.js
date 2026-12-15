@@ -7,8 +7,8 @@ import { on } from "../state.js";
 
 const TOKENS = [
   ["pusd", "pUSD", "ready to trade"],
-  ["usdce", "USDC.e", "wrapped into pUSD when the bot needs it"],
-  ["usdc", "USDC", "native USDC can't be wrapped; swap it to USDC.e"],
+  ["usdce", "USDC.e", "can be wrapped into pUSD"],
+  ["usdc", "USDC", "native USDC requires a separate conversion"],
   ["pol", "POL", "pays network fees"],
 ];
 const STATUS = {
@@ -73,10 +73,9 @@ export function wallet(root) {
 }
 
 function addMoney(w) {
-  if (!w.address) return [h("p.dim", {}, "No wallet is set up yet. Run polybot init-wallet on the server, or set the funder address in .env.")];
+  if (!w.address) return [h("p.dim", {}, "Deposit instructions appear only for a verified live funding wallet.")];
   const copied = h("span.dim", { role: "status" });
   return [
-    w.mode === "paper" && h("p.flag", {}, "This is the wallet the bot trades from in live mode. Money sent here is real."),
     h("p", {}, "Send pUSD or USDC.e to this address, on the Polygon network only."),
     h("img.qr", { src: `/api/wallet/qr.svg?for=${encodeURIComponent(w.address)}`, alt: "QR code of the deposit address", width: 180, height: 180 }),
     address(w.address),

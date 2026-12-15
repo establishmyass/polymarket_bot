@@ -28,6 +28,7 @@ LIVE = TradingMode.LIVE
 class Reconciliation:
     balances: WalletBalances
     issues: set[str]
+    has_allowance: bool
 
 
 async def _all(paginator) -> list:
@@ -269,4 +270,5 @@ async def reconcile_account(
                WHERE mode='live'""",
             (balances.pusd, utc_now().isoformat(), balances.pusd, balances.pusd),
         )
-    return Reconciliation(balances, issues)
+    authorized = any(allowances.get(s.lower(), 0) > 0 for s in EXCHANGES.values())
+    return Reconciliation(balances, issues, authorized)

@@ -65,6 +65,7 @@ class Hub:
         self.heartbeat_seconds = self.ping
         self.batch_delay_seconds = max(0.0, float(batch_delay_seconds))
         self.closed = False
+        self.snapshot_lock = asyncio.Lock()
 
     def changed(self, *names: str) -> None:
         """Mark named slices dirty across all connected SSE clients.
@@ -99,15 +100,16 @@ class Hub:
         out: dict[str, Any] = {}
         failed: list[str] = []
         targets = self.slices if names is None else names
-        for name in targets:
-            reader = self.slices.get(name)
-            if reader is None:
-                continue
-            try:
-                out[name] = await reader()
-            except Exception:
-                log.exception("Dashboard slice %s failed", name)
-                failed.append(name)
+        async with self.snapshot_lock:
+            for name in targets:
+                reader = self.slices.get(name)
+                if reader is None:
+                    continue
+                try:
+                    out[name] = await reader()
+                except Exception:
+                    log.exception("Dashboard slice %s failed", name)
+                    failed.append(name)
         return out, failed
 
     async def stream(

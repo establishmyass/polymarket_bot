@@ -29,6 +29,11 @@ from polybot.polymarket.wallet_chain import confirm_paper_withdrawal, request_wi
 class PaperPolymarketAdapter(PolymarketAdapter):
     mode = TradingMode.PAPER
 
+    async def connect(self) -> None:
+        await super().connect()
+        if (await self.db.get_engine_state())["state"] == "stopped":
+            await self.cancel_owned_orders()
+
     async def merge_positions(
         self, market: MarketCandidate, shares: Number | None = None, *, pair_id: str | None = None
     ) -> Decimal:

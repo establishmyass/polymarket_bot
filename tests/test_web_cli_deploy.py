@@ -78,7 +78,7 @@ class FakeTrader:
         return [{"id": "wallet", "label": "Wallet loaded", "ok": self.ready, "detail": ""}]
 
     async def wallet(self) -> dict[str, Any]:
-        return {"address": FUNDER, "signer": FUNDER, "wallet_type": "eoa", "pusd": 100.0, "usdce": 5.0, "usdc": 0.0, "pol": 2.0, "updated_at": time.time()}
+        return {"address": FUNDER, "signer": FUNDER, "wallet_type": "eoa", "pusd": 100.0, "usdce": 5.0, "usdc": 0.0, "pol": 2.0, "updated_at": time.time(), "eligibility_verified": True}
 
     async def check_destination(self, address: str) -> list[dict[str, Any]]:
         return [{"ok": True, "text": "Not a contract"}]
@@ -108,7 +108,10 @@ class FakeTrader:
         self.states.append(state)
 
     async def settings_changed(self, changes: dict[str, Any]) -> None: ...
-    async def switch_mode(self, mode: str) -> None: ...
+    async def switch_mode(self, mode: str, *, actor: str) -> int:
+        return await self.rt.db.close_open_requests_for_mode_switch(
+            self.rt.mode, actor=actor, new_mode=mode
+        )
 
 
 @contextlib.asynccontextmanager
@@ -227,6 +230,18 @@ async def test_every_private_route_needs_a_session(tmp_path: Path) -> None:
             r = await client.request(method, path, json={})
             assert r.status_code == 401, (method, path, r.status_code)
             assert r.headers["cache-control"] == "no-store"
+
+
+async def test_all_mutations_require_current_session_csrf_after_rotation(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path)) as (app, client):
+        old = await sign_in(client)
+        cookie = client.cookies.get(app.state.rt.sessions.cookie_name)
+        current = await sign_in(client)
+        assert old != current and app.state.rt.sessions.verify_session_cookie(cookie) is None
+        for method, path in PRIVATE:
+            if method != "GET":
+                response = await client.request(method, path, json={}, headers=old)
+                assert response.status_code == 403, path
 
 
 # --- Sign-in, CSRF and live data -------------------------------------------------------
@@ -381,6 +396,30 @@ async def test_three_simultaneous_confirms_send_once(tmp_path: Path) -> None:
         assert account["withdrawn"] == 0
 
 
+async def test_stop_is_not_queued_behind_a_claimed_withdrawal(tmp_path: Path) -> None:
+    async with running(make_settings(tmp_path, trading_mode="live"), trader=True) as (app, client):
+        csrf = await sign_in(client)
+        pending = await client.post("/api/withdrawals", headers=csrf, json={"to": FRIEND, "amount": 1})
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def blocked(_row):
+            started.set()
+            await release.wait()
+            return {"status": "sent", "tx_hash": "fixture"}
+
+        app.state.rt.trader.send_withdrawal = blocked
+        confirm = asyncio.create_task(client.post(
+            f"/api/withdrawals/{pending.json()['id']}/confirm", headers=csrf, json={"password": PASSWORD}
+        ))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            stop = await asyncio.wait_for(client.post("/api/control/halt", headers=csrf), timeout=2)
+            assert stop.json()["state"] == "stopped"
+        finally:
+            release.set()
+            await confirm
+
+
 async def test_two_distinct_previews_cannot_overdraw_the_paper_account(tmp_path: Path) -> None:
     async with running(make_settings(tmp_path)) as (app, client):
         csrf = await sign_in(client)
@@ -442,8 +481,12 @@ async def test_expired_and_cross_mode_withdrawals_are_refused(tmp_path: Path) ->
         assert (await app.state.rt.db.get_withdrawal(live["id"]))["status"] == "expired"
 
 
-async def test_qr_code_has_a_white_background(tmp_path: Path) -> None:
+async def test_qr_requires_a_verified_live_holder_and_has_a_white_background(tmp_path: Path) -> None:
     async with running(make_settings(tmp_path)) as (_, client):
+        await sign_in(client)
+        assert (await client.get("/api/wallet/qr.svg")).status_code == 409
+        assert (await client.get("/api/overview")).json()["wallet"]["address"] is None
+    async with running(make_settings(tmp_path / "live", trading_mode="live"), trader=True) as (_, client):
         await sign_in(client)
         r = await client.get("/api/wallet/qr.svg")
         assert r.status_code == 200 and r.headers["content-type"].startswith("image/svg+xml")

@@ -32,6 +32,7 @@ from polybot.notify.webhook import WebhookNotifier
 from polybot.polymarket.book import decimal, fee_usd, quantize_price
 from polybot.polymarket.client import PolymarketAdapter
 from polybot.polymarket.discovery import asset_id
+from polybot.polymarket.execution import ACTIVE
 from polybot.polymarket.live import LivePolymarketAdapter
 from polybot.polymarket.paper import PaperPolymarketAdapter
 from polybot.research.aggregator import ResearchAggregator
@@ -44,7 +45,7 @@ from polybot.strategy.engine import (
     WithdrawalExecutionResult,
     _parse_dt,
 )
-from polybot.strategy.health import HealthDiagnostics
+from polybot.strategy.health import HealthDiagnostics, live_configuration_issues
 from polybot.web.api import NotSent, Runtime, Trader, TradeRefused
 
 logger = logging.getLogger(__name__)
@@ -327,22 +328,20 @@ class BotTrader:
             http_client=health_http_client,
         )
         self.adapter = self._build_adapter(rt.settings.trading_mode)
-        self.engine = BotEngine(
-            settings=rt.settings,
-            db=rt.db,
-            adapter=self.adapter,
-            llm_router=self.llm_router,
-            researcher=self.researcher,
-            hub=rt.hub,
-            inbox=self.inbox,
-            alert_callback=self._dispatch_alert,
-        )
+        self.engine = self._new_engine()
         self.telegram = TelegramBotClient(
             settings=rt.settings,
             db=rt.db,
             engine=self.engine,
             inbox=self.inbox,
             http_client=telegram_http_client,
+        )
+
+    def _new_engine(self) -> BotEngine:
+        return BotEngine(
+            settings=self.rt.settings, db=self.rt.db, adapter=self.adapter,
+            llm_router=self.llm_router, researcher=self.researcher, hub=self.rt.hub,
+            inbox=self.inbox, alert_callback=self._dispatch_alert,
         )
 
     def _build_adapter(self, mode: TradingMode) -> PolymarketEngineAdapter:
@@ -390,11 +389,15 @@ class BotTrader:
             await self.telegram.start_polling()
         self.rt.changed("engine", "health", "wallet")
 
-    async def stop(self) -> None:
+    async def _cancel_scan(self) -> None:
         if self._manual_scan_task is not None and not self._manual_scan_task.done():
             self._manual_scan_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._manual_scan_task
+        self._manual_scan_task = None
+
+    async def stop(self) -> None:
+        await self._cancel_scan()
         await self.telegram.aclose()
         await self.engine.shutdown()
         await self.adapter.close()
@@ -425,6 +428,9 @@ class BotTrader:
         elif engine_state == "paused":
             eng_row_state = "warn"
             eng_detail = self.engine.reason or "New trades paused; exits active"
+        elif isinstance(self.adapter.raw, LivePolymarketAdapter) and self.adapter.raw.issues:
+            eng_row_state = "fail"
+            eng_detail = "Live entries blocked. " + ", ".join(sorted(self.adapter.raw.issues))
         elif not loop_comp.ok:
             eng_row_state = "warn"
             eng_detail = loop_comp.detail
@@ -508,29 +514,58 @@ class BotTrader:
         }
 
     async def go_live_checks(self) -> list[dict[str, Any]]:
-        balances = self.engine.latest_balances
-        approvals_complete: bool | None = None
-        closed_only: bool | None = None
-        if isinstance(self.adapter.raw, LivePolymarketAdapter):
-            approvals_complete = "approvals_incomplete" not in self.adapter.raw.issues
-            closed_only = "closed_only" in self.adapter.raw.issues
-        geoblock_probe = self.rt.probes.get("geoblock")
-        geoblock_ok = (geoblock_probe["state"] == "ok") if geoblock_probe else None
-        report = await self.health_diag.evaluate_go_live_checklist(
-            balances=balances,
-            approvals_complete=approvals_complete,
-            closed_only=closed_only,
-            geoblock_ok=geoblock_ok,
-        )
-        return list(report["checks"])
+        raw = self.adapter.raw
+        if isinstance(raw, LivePolymarketAdapter):
+            balances = self.engine.latest_balances
+            eligible = bool(
+                balances
+                and balances.eligibility_verified
+                and not (raw.issues - {"engine_not_running", "approvals_incomplete"})
+            )
+            report = await self.health_diag.evaluate_go_live_checklist(
+                balances=balances,
+                approvals_complete=raw.buy_authorized,
+                closed_only=False if eligible else None,
+                geoblock_ok=eligible,
+            )
+            return report["checks"]
+
+        # Never authenticate just to populate a paper dashboard. Live-only checks
+        # run after password confirmation, before the mode is committed or loops start.
+        issues = live_configuration_issues(self.rt.settings)
+        region = self.rt.probes.get("geoblock") or {}
+        checked = region.get("state") == "ok" and time.time() - (region.get("at") or 0) < 60
+        report = await self.health_diag.evaluate_go_live_checklist()
+        return [
+            {
+                "id": "wallet_configured",
+                "label": "Live holder and key configured",
+                "ok": not issues,
+                "detail": ". ".join(issues)
+                or (
+                    "Funding, gas, approvals, account restrictions and reconciliation are checked "
+                    "after password confirmation, before trading."
+                ),
+            },
+            {
+                "id": "region",
+                "label": "Recent region check passed",
+                "ok": checked,
+                "detail": "" if checked else "Test the region connection before switching.",
+            },
+            next(c for c in report["checks"] if c["id"] == "ai_and_news"),
+        ]
 
     async def wallet(self) -> dict[str, Any]:
         bal = self.engine.latest_balances
         if bal is None or self.rt.mode == "paper":
             bal = await self.adapter.get_wallet_balances()
             self.engine.latest_balances = bal
+        raw = self.adapter.raw
         return {
-            "address": bal.wallet_address if bal.wallet_address != "paper" else (self.rt.settings.polymarket_funder_address or None),
+            "address": bal.wallet_address if self.rt.mode == "live" else None,
+            "eligibility_verified": isinstance(raw, LivePolymarketAdapter)
+            and raw.eligibility_verified,
             "signer": bal.signer_address or None,
             "wallet_type": bal.wallet_type.value,
             "pusd": bal.pusd,
@@ -643,36 +678,74 @@ class BotTrader:
         self.researcher.clear_cache()
         self.rt.changed("engine", "health")
 
-    async def switch_mode(self, mode: str) -> None:
+    async def switch_mode(self, mode: str, *, actor: str) -> int:
         target = TradingMode(mode)
-        previous = self.rt.settings.trading_mode
+        previous = self.adapter.mode
         if target == previous:
-            return
+            return 0
+        if target == TradingMode.LIVE and not all(c["ok"] for c in await self.go_live_checks()):
+            raise TradeRefused("The live readiness checks have not passed.")
+        await self._cancel_scan()
+        await self.telegram.stop_polling()
         await self.engine.shutdown()
-        await self.adapter.close()
-        self.rt.settings.trading_mode = target
-        new_adapter = self._build_adapter(target)
+        candidate = None
         try:
-            await new_adapter.connect()
-        except Exception as exc:
-            # Roll back cleanly to previous mode so dashboard stays operational
-            await new_adapter.close()
+            if previous == TradingMode.LIVE:
+                if await self.rt.db.list_orders(previous, statuses=ACTIVE, limit=1):
+                    await self.adapter.raw.cancel_owned_orders()
+                    await self.adapter.raw.reconcile()
+                if await self.rt.db.list_orders(
+                    previous, statuses=ACTIVE, limit=1
+                ) or await self.rt.rows(
+                    "SELECT id FROM withdrawals WHERE mode='live' AND status IN ('sending','sent')"
+                ):
+                    raise TradeRefused(
+                        "Resolve outstanding live orders or transfers before switching."
+                    )
+            await self.adapter.close()
+            self.rt.settings.trading_mode = target
+            candidate = self._build_adapter(target)
+            await candidate.connect()
+            if target == TradingMode.LIVE:
+                live = candidate.raw
+                if not isinstance(live, LivePolymarketAdapter):
+                    raise TradeRefused("The live adapter is unavailable.")
+                balances = await live.get_balances()
+                if (
+                    live.issues - {"engine_not_running"}
+                    or not live.buy_authorized
+                    or not balances.eligibility_verified
+                    or balances.pusd <= 0
+                    or balances.pol < self.rt.settings.min_pol_gas
+                ):
+                    raise TradeRefused(
+                        "Check live funding, gas, approvals and account reconciliation."
+                    )
+            closed = await self.rt.db.close_open_requests_for_mode_switch(
+                previous, actor=actor, new_mode=target
+            )
+        except BaseException as exc:
+            if candidate:
+                await candidate.close()
             self.rt.settings.trading_mode = previous
-            restored = self._build_adapter(previous)
-            await restored.connect()
-            self.adapter = restored
-            self.engine.adapter = restored
-            self.engine.mode = restored.mode
+            if self.adapter.raw._closing:
+                self.adapter = self._build_adapter(previous)
+                await self.adapter.connect()
+            if not isinstance(exc, Exception) or isinstance(exc, TradeRefused):
+                raise
+            raise TradeRefused(
+                f"Could not connect in {mode} mode ({type(exc).__name__})."
+            ) from None
+        else:
+            self.adapter = candidate
+            return closed
+        finally:
+            self.engine = self.telegram.engine = self._new_engine()
+            await self.engine.load_state()
             if self._auto_start_loops:
                 await self.engine.start()
-            raise TradeRefused(f"Could not connect in {mode} mode ({type(exc).__name__}).") from None
-
-        self.adapter = new_adapter
-        self.engine.adapter = new_adapter
-        self.engine.mode = new_adapter.mode
-        self.engine.latest_balances = None
-        if self._auto_start_loops:
-            await self.engine.start()
+            if self.telegram.is_configured:
+                await self.telegram.start_polling()
 
 
 def build_trader_factory(

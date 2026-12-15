@@ -33,6 +33,8 @@ from polybot.models import (
     OrderRecord,
     PositionRecord,
     SettlementRoute,
+    TradingMode,
+    utc_now,
 )
 from polybot.notify.inbox import InboxService, WithdrawalClaimError, WithdrawalValidationError
 from polybot.polymarket.book import (
@@ -68,9 +70,10 @@ from polybot.polymarket.wallet_chain import (
     raw_units,
     validate_destination,
 )
-from polybot.runtime_bridge import PolymarketEngineAdapter
+from polybot.runtime_bridge import BotTrader, PolymarketEngineAdapter
 from polybot.security import hash_password
 from polybot.strategy.engine import BotEngine
+from polybot.web.api import Runtime, TradeRefused
 
 CONDITION = "0x" + "ab" * 32
 YES, NO = str(2**170 + 2**45), str(2**171 + 2**46)
@@ -402,6 +405,20 @@ async def test_guardian_restarts_paused_and_exits_through_multiple_bid_levels(se
     assert sell["price"] == 0.66 and sell["fee_usd"] == pytest.approx(0.11187)
     assert (await db.get_account("paper"))["cash_usd"] == pytest.approx(1001.30327)
     await bridge.close()
+
+
+async def test_stopped_paper_restart_finishes_interrupted_cancellations(settings, db):
+    public = PublicData()
+    paper = PaperPolymarketAdapter(settings, db, public_client=public)
+    await paper.place_order(map_market(public.market), "YES", "BUY", 10, 0.47, post_only=True)
+    await db.set_engine_state("stopped")
+    restarted = PaperPolymarketAdapter(settings, db, public_client=public)
+    await restarted.connect()
+    (row,) = await db.list_orders("paper")
+    assert row["status"] == "cancelled" and row["reserved_usd"] == 0
+    assert not await db.list_positions("paper")
+    await restarted.close()
+    await paper.close()
 
 
 HOLDER = "0x1111111111111111111111111111111111111111"
@@ -1305,6 +1322,7 @@ async def test_ambiguous_runtime_payout_stays_claimed_until_receipt(
     try:
         review = await wallet.request_withdrawal(1, DEST, actor="dashboard")
         rpc.crash = "after"
+        rpc.finalized = 17
         result = await inbox.confirm_withdrawal(
             review.id,
             "live",
@@ -1317,6 +1335,7 @@ async def test_ambiguous_runtime_payout_stays_claimed_until_receipt(
         assert not await inbox.reject_withdrawal(review.id, "live", actor="dashboard")
         assert not await db.claim_pending_withdrawal(review.id, "live")
         rpc.crash = ""
+        rpc.finalized = 19
         await raw.reconcile()
         assert (await db.get_withdrawal(review.id))["status"] == "confirmed"
         assert (await db.get_account("live"))["total_withdrawn_usd"] == 1
@@ -1330,6 +1349,50 @@ async def test_live_holder_verification_and_default_deny_paper(settings, db):
         LivePolymarketAdapter(settings, db)
     with pytest.raises(PermissionError):
         WalletChain(settings, db, InertAccount(), providers=[])
+
+
+async def test_paper_preflight_never_authenticates_and_live_switch_checks_real_ledger(
+    live_settings, db, chain, venue, monkeypatch
+):
+    live_settings.trading_mode = TradingMode.PAPER
+    live_settings.polymarket_verified_eoa = HOLDER
+    live_settings.polymarket_private_key = SecretStr("fixture-key")
+    rt = await Runtime.open(live_settings, db, build="offline")
+    trader = rt.trader = BotTrader(rt, public_client=PublicData(), auto_start_loops=False)
+    await trader.start()
+    build = trader._build_adapter
+
+    def fixture_adapter(mode):
+        if mode == TradingMode.LIVE:
+            raw = new_live(live_settings, db, chain, venue)
+            return PolymarketEngineAdapter(raw, settings=live_settings, db=db)
+        return build(mode)
+
+    monkeypatch.setattr(trader, "_build_adapter", fixture_adapter)
+    try:
+        await trader.wallet()
+        trader.llm_router.last_call_ok = True
+        trader.llm_router.last_call_at = utc_now()
+        trader.researcher.last_source_counts = {"rss": 1}
+        trader.researcher.last_fetched_at = utc_now()
+        rt.probes["geoblock"] = {"state": "ok", "at": time()}
+        assert all(c["ok"] for c in await trader.go_live_checks())
+        assert not venue.calls
+        chain[1].balances[PUSD] = 0
+        with pytest.raises(TradeRefused):
+            await trader.switch_mode("live", actor="operator")
+        assert rt.mode == "paper" and trader.engine.mode == "paper"
+        assert (await db.get_runtime_setting("trading_mode")) == "paper"
+        chain[1].balances[PUSD] = 100_000_000
+        await trader.switch_mode("live", actor="operator")
+        assert rt.mode == "live" and trader.engine.mode == "live"
+        assert (await db.get_runtime_setting("trading_mode")) == "live"
+        assert (await trader.wallet())["pusd"] == 100
+        await trader.switch_mode("paper", actor="operator")
+        assert (await trader.wallet())["pusd"] == 1000
+        assert not venue.submissions and not chain[1].sent
+    finally:
+        await trader.stop()
 
 
 @pytest.mark.parametrize(
@@ -1426,6 +1489,27 @@ async def test_stop_prevents_new_chain_sends_and_rebroadcasts(chain, db):
     with pytest.raises(PermissionError, match="stopped"):
         await wallet.reconcile_pending()
     assert len(rpc.sent) == 1
+
+
+async def test_stopped_restart_keeps_controls_available_with_a_pending_nonce(
+    live_settings, db, chain, venue
+):
+    wallet, rpc = chain
+    rpc.allowances[USDCE, COLLATERAL_ONRAMP] = 1_000_000
+    rpc.crash = "before"
+    with pytest.raises(RuntimeError, match="pending"):
+        await wallet.wrap_collateral(1, request_id="recover")
+    await db.set_engine_state("stopped")
+    rpc.crash = ""
+    live = new_live(live_settings, db, chain, venue)
+    await live.connect()
+    try:
+        assert not live.risk_enabled and "reconciliation_failed" in live.issues
+        assert len(rpc.sent) == 1
+        assert (await live.stop()) == {"cancelled": [], "not_cancelled": []}
+        assert (await db.get_engine_state())["state"] == "stopped"
+    finally:
+        await live.close()
 
 
 async def test_unowned_order_or_custody_mismatch_blocks_new_live_risk(

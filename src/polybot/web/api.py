@@ -15,6 +15,7 @@ import logging
 import math
 import re
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Annotated, Any, Literal, Protocol
@@ -158,7 +159,7 @@ class Trader(Protocol):
 
     async def settings_changed(self, changes: dict[str, Any]) -> None: ...
 
-    async def switch_mode(self, mode: str) -> None: ...
+    async def switch_mode(self, mode: str, *, actor: str) -> int: ...
 
 
 async def probe(name: str, settings: Settings, db: Database | None = None, *, timeout: float = 5.0) -> dict[str, Any]:
@@ -200,6 +201,7 @@ class Runtime:
     probes: dict[str, dict[str, Any]] = field(default_factory=dict)
     hub: Hub = field(init=False)
     inbox: InboxService = field(init=False)
+    action_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def __post_init__(self) -> None:
         self.hub = Hub(Board(self).readers(), build=self.build, refresh=("engine", "inbox"))
@@ -210,10 +212,10 @@ class Runtime:
         """Settle everything that must be known before any loop starts."""
         env_mode = settings.trading_mode.value
         saved = await db.get_runtime_setting("trading_mode")
-        mode = "paper" if "paper" in (env_mode, saved) else "live"  # a restart never turns paper into live
+        mode = "live" if env_mode == "live" and saved in (None, "live") else "paper"  # a restart never turns paper into live
         if saved and saved != mode:
-            await db.close_open_requests_for_mode_switch(saved, actor="restart")
-        if saved != mode:
+            await db.close_open_requests_for_mode_switch(saved, actor="restart", new_mode=mode)
+        elif saved != mode:
             await db.set_runtime_setting("trading_mode", mode)
         settings.trading_mode = TradingMode(mode)
         mutable = settings.to_public_dict()["mutable"]
@@ -252,6 +254,14 @@ class Runtime:
     @property
     def mode(self) -> str:
         return self.settings.trading_mode.value
+
+    def funding_address(self, wallet: dict[str, Any] | None) -> str | None:
+        if self.mode != "live" or not wallet or not wallet.get("eligibility_verified"):
+            return None
+        address = wallet.get("address") or ""
+        if not is_checksum_address(address) or not int(address, 16):
+            return None
+        return address if address.lower() == self.settings.polymarket_funder_address.lower() else None
 
     def changed(self, *names: str) -> None:
         self.hub.changed(*names)
@@ -407,7 +417,23 @@ async def refused(_request: Request, exc: Exception) -> JSONResponse:
 
 
 router = APIRouter(prefix="/api")
-private = APIRouter(dependencies=[Depends(guard)])
+
+
+async def action_scope(request: Request, rt: RT, user: User) -> AsyncIterator[None]:
+    # Mode changes and money actions must not overlap. Stop must never wait for either.
+    if request.method in SAFE_METHODS or request.url.path in ("/api/control/halt", "/api/auth/logout"):
+        yield
+        return
+    mode = rt.mode
+    async with rt.action_lock:
+        if mode != rt.mode:
+            raise HTTPException(409, "Trading mode changed. Review the action again.")
+        if not rt.sessions.is_session_active(user.session_id):
+            raise HTTPException(401, "Sign in to continue.")
+        yield
+
+
+private = APIRouter(dependencies=[Depends(action_scope)])
 
 
 # --- Sign-in -----------------------------------------------------------------------------
@@ -816,11 +842,11 @@ async def reject_withdrawal(wid: str, user: User, rt: RT) -> dict[str, Any]:
 
 
 @private.get("/wallet/qr.svg")
-async def wallet_qr(rt: RT) -> Response:
+async def wallet_qr(rt: RT, expected: str | None = Query(None, alias="for")) -> Response:
     live = await rt.trader.wallet() if rt.trader else None
-    address = (live or {}).get("address") or rt.settings.polymarket_funder_address
-    if not address:
-        raise HTTPException(404, "No wallet address is set up yet.")
+    address = rt.funding_address(live)
+    if not address or expected and expected != address:
+        raise HTTPException(409, "Verify the live funding holder before requesting a deposit code.")
     out = io.BytesIO()
     # light="#fff": segno's default transparent background vanishes on a dark page.
     segno.make(address, error="m").save(out, kind="svg", light="#fff", dark="#000", border=4, scale=4, xmldecl=False)
@@ -898,11 +924,14 @@ async def switch_mode(body: ModeBody, request: Request, user: User, rt: RT) -> d
         failed = [c["label"] for c in await rt.golive() if not c.get("ok")]
         if failed:
             raise HTTPException(409, "Not ready for live trading: " + "; ".join(failed) + ".")
-    if rt.trader is not None:
-        await rt.trader.switch_mode(new)
-    closed = await rt.db.close_open_requests_for_mode_switch(old, actor=user.username)
-    rt.settings.trading_mode = TradingMode(new)
-    await rt.db.set_runtime_setting("trading_mode", new)
+    async with rt.hub.snapshot_lock:
+        if not rt.sessions.is_session_active(user.session_id):
+            raise HTTPException(401, "Sign in to continue.")
+        if rt.trader is not None:
+            closed = await rt.trader.switch_mode(new, actor=user.username)
+        else:
+            closed = await rt.db.close_open_requests_for_mode_switch(old, actor=user.username, new_mode=new)
+        rt.settings.trading_mode = TradingMode(new)
     await rt.log(f"Switched from {old} to {new}; closed {closed} open request(s)", actor=user.username, level="warning")
     rt.changed(*rt.hub.slices)
     return {"mode": new, "closed_requests": closed}

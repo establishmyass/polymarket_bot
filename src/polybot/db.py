@@ -1045,6 +1045,7 @@ class Database:
         old_mode: TradingMode | str,
         *,
         actor: str = "system",
+        new_mode: TradingMode | str | None = None,
     ) -> int:
         """Close all open/snoozed action_requests and expire pending withdrawals for ``old_mode``."""
         now = _utc_iso()
@@ -1069,6 +1070,13 @@ class Database:
                 """,
                 (now, mode_val),
             )
+            if new_mode is not None:
+                await conn.execute(
+                    """INSERT INTO runtime_settings VALUES ('trading_mode', ?, ?)
+                       ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,
+                       updated_at=excluded.updated_at""",
+                    (_json_dumps(TradingMode(new_mode).value), now),
+                )
             return int(cur.rowcount)
 
     # -----------------------------------------------------------------------

@@ -314,7 +314,7 @@ def _password_check(settings: Settings) -> ComponentHealth:
     if not value:
         if settings.dashboard_password and settings.dashboard_password.get_secret_value().strip():
             return _check("Dashboard password", False, "only DASHBOARD_PASSWORD is set; store a hash instead (polybot hash-password)")
-        return _check("Dashboard password", False, "not set, so nobody can sign in; run ./setup.sh or polybot hash-password")
+        return _check("Dashboard password", False, "not set, so nobody can sign in; run ./setup.sh or polybot hash-password", fatal=settings.trading_mode == TradingMode.LIVE)
     try:
         resolve_password_verifier(value, None)
     except ValueError as exc:
@@ -338,16 +338,11 @@ def _files_check(settings: Settings) -> list[ComponentHealth]:
 
 
 def _live_check(settings: Settings) -> ComponentHealth:
-    from eth_utils import is_checksum_address
+    from polybot.strategy.health import live_configuration_issues
 
     live = settings.trading_mode == TradingMode.LIVE
     funder = settings.polymarket_funder_address.strip()
-    key = settings.polymarket_private_key and settings.polymarket_private_key.get_secret_value().strip()
-    problems = []
-    if not funder or not is_checksum_address(funder):
-        problems.append("POLYMARKET_FUNDER_ADDRESS is missing or not checksummed")
-    if not key and not settings.keystore_path.exists():
-        problems.append("no private key or wallet key file")
+    problems = live_configuration_issues(settings)
     if not problems:
         return _check("Live trading keys", True, f"{settings.polymarket_wallet_type.value} wallet {funder}")
     if not live:

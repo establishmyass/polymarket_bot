@@ -99,6 +99,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
         self._client: AsyncSecureClient | None = None
         self._checked_at = 0.0
         self.risk_enabled = False
+        self.buy_authorized = False
         self.issues: set[str] = {"not_connected"}
 
     def _verify_holder(self) -> None:
@@ -164,7 +165,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
                 )
                 if await self.db.get_runtime_setting("live_holder") != wallet.holder:
                     raise PermissionError("Live ledger belongs to another holder")
-            await self.reconcile()
+            await self._sync_or_block()
             self._poll = asyncio.create_task(self._monitor())
         except BaseException:
             self.risk_enabled = False
@@ -183,10 +184,18 @@ class LivePolymarketAdapter(PolymarketAdapter):
                 )
             )
 
+    @property
+    def eligibility_verified(self) -> bool:
+        return (
+            self._client is not None and not self._closing
+            and monotonic() - self._checked_at < 60
+            and "reconciliation_failed" not in self.issues
+        )
+
     async def get_balances(self) -> WalletBalances:
         self._verify_holder()
         balances = await self.wallet.get_balances()
-        balances.eligibility_verified = monotonic() - self._checked_at < 60
+        balances.eligibility_verified = self.eligibility_verified
         return balances
 
     async def _monitor(self) -> None:
@@ -197,14 +206,18 @@ class LivePolymarketAdapter(PolymarketAdapter):
                 )
             except TimeoutError:
                 pass
-            try:
-                await self.reconcile()
-            except Exception:
-                self.risk_enabled = False
-                self.issues = {"reconciliation_failed"}
-                await self.db.log_event(
-                    "ERROR", "polymarket", "Live account reconciliation failed. New risk disabled."
-                )
+            await self._sync_or_block()
+
+    async def _sync_or_block(self) -> None:
+        try:
+            await self.reconcile()
+        except Exception:
+            # Keep Stop and the transaction ledger available during recovery.
+            self.risk_enabled = False
+            self.issues = {"reconciliation_failed"}
+            await self.db.log_event(
+                "ERROR", "polymarket", "Live account reconciliation failed. New risk disabled."
+            )
 
     async def reconcile(self) -> None:
         async with self._lock:
@@ -228,10 +241,15 @@ class LivePolymarketAdapter(PolymarketAdapter):
             )
         result = await reconcile_account(self.db, self._client, self.wallet)
         self.issues = result.issues
+        self.buy_authorized = result.has_allowance or (
+            self.allow_approvals and self.wallet.wallet_type == WalletType.EOA
+        )
         if handle_pairs:
             await self._guard_pairs()
         if (await self.db.get_engine_state())["state"] != "running":
             self.issues.add("engine_not_running")
+        if not self.buy_authorized:
+            self.issues.add("approvals_incomplete")
         self.risk_enabled = handle_pairs and not self.issues and not self._closing
         await self._arm_heartbeat()
 
@@ -487,7 +505,10 @@ class LivePolymarketAdapter(PolymarketAdapter):
         if (
             not unwind
             and not self.risk_enabled
-            and not (orders[0].side == "SELL" and self.issues == {"engine_not_running"})
+            and not (
+                orders[0].side == "SELL" and self.issues
+                and self.issues <= {"engine_not_running", "approvals_incomplete"}
+            )
             and not await find_order(self.db, self.mode, intent=orders[0].client_intent_id)
         ):
             raise PermissionError("New risk disabled until account reconciliation succeeds")

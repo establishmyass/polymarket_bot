@@ -374,7 +374,7 @@ class Board:
             balances = None
         return {
             "mode": rt.mode,
-            "address": (live or {}).get("address") or s.polymarket_funder_address or None,
+            "address": rt.funding_address(live),
             "wallet_type": (live or {}).get("wallet_type") or s.polymarket_wallet_type.value,
             "connected": live is not None,
             "balances": balances,
