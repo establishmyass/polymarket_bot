@@ -11,6 +11,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -536,10 +537,11 @@ async def test_profit_request_can_be_compounded_once(tmp_path: Path) -> None:
 
 
 async def test_settings_are_masked_diffed_and_kept(tmp_path: Path) -> None:
-    async with running(make_settings(tmp_path, llm_primary_api_key="sk-test-0123456789abcdef")) as (_, client):
+    credential = "dummy model credential"
+    async with running(make_settings(tmp_path, llm_primary_api_key=credential)) as (_, client):
         csrf = await sign_in(client)
         s = (await client.get("/api/settings")).json()
-        assert "sk-test-0123456789abcdef" not in json.dumps(s) and s["mutable"]["max_trade_usd"] == 25.0
+        assert credential not in json.dumps(s) and s["mutable"]["max_trade_usd"] == 25.0
         r = (await client.put("/api/settings", headers=csrf, json={"changes": {"max_trade_usd": 30}})).json()
         assert r["changed"] == [{"key": "max_trade_usd", "old": 25.0, "new": 30.0}]
         assert (await client.put("/api/settings", headers=csrf, json={"changes": {"polygon_rpc_url": "https://evil.test"}})).status_code == 422
@@ -751,9 +753,142 @@ def test_init_wallet_writes_private_files_and_never_overwrites(tmp_path: Path) -
 # --- Deployment --------------------------------------------------------------------------
 
 
-def test_setup_sh_parses() -> None:
-    assert subprocess.run(["bash", "-n", str(ROOT / "setup.sh")], capture_output=True).returncode == 0
-    assert os.access(ROOT / "setup.sh", os.X_OK)
+@pytest.mark.parametrize("script", ["setup.sh", "install.sh"])
+def test_deployment_script(script: str) -> None:
+    subprocess.run(["bash", "-n", ROOT / script], check=True)
+    assert os.access(ROOT / script, os.X_OK)
+
+
+def test_private_notes_absent() -> None:
+    notes = [name for name in (ROOT / ".gitignore").read_text().splitlines() if name.endswith(".md")]
+    assert len(notes) >= 3
+    assert all(not os.path.lexists(ROOT / name) for name in notes)
+
+
+@pytest.fixture
+def installer(tmp_path: Path) -> dict[str, str]:
+    """Expose only safe local commands, even when tests run as root on a real server."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name in (
+        "awk", "bash", "cat", "chmod", "cp", "dirname", "env", "find", "head", "ls", "mkdir",
+        "mktemp", "mv", "od", "python3", "readlink", "realpath", "rm", "sed", "stat", "tail", "tr",
+    ):
+        (tools / name).symlink_to(shutil.which(name))
+
+    def stub(name: str, body: str) -> None:
+        path = tools / name
+        path.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
+        path.chmod(0o700)
+
+    stub("grep", '[[ $* == *"/etc/os-release" ]] || exec /usr/bin/grep "$@"')
+    stub("dpkg-query", "echo installed")
+    stub("id", "echo 1000")
+    stub("getent", "echo /usr/sbin/nologin")
+    stub("chown", "exit 0")
+    stub("curl", '[[ $* == *"http://127.0.0.1:"*"/healthz" ]]')
+    stub("git", """
+        echo "$*" >>"$HOME/git.log"
+        case "$1" in
+            clone)
+                [[ $* == "clone --branch master -- https://github.com/establishmyass/polymarket_bot.git $INSTALL_DIR" ]]
+                mkdir -p "$INSTALL_DIR/.git"
+                cp -r "$SOURCE"/{setup.sh,.env.example,deploy} "$INSTALL_DIR/" ;;
+            remote) echo https://github.com/establishmyass/polymarket_bot.git ;;
+            branch) echo master ;;
+            status|pull|rev-parse) ;;
+            *) exit 2 ;;
+        esac
+    """)
+    stub("docker", """
+        echo "$*" >>"$HOME/docker.log"
+        case "$1" in
+            build|compose) ;;
+            run) exec "$PYTHON" -m polybot.cli hash-password --password-stdin ;;
+            *) exit 2 ;;
+        esac
+    """)
+    return {
+        "HOME": str(tmp_path), "PATH": str(tools), "INSTALL_DIR": str(tmp_path / "bot"),
+        "SOURCE": str(ROOT), "PYTHON": sys.executable, "PYTHONPATH": str(ROOT / "src"),
+    }
+
+
+def test_piped_install_and_direct_update(installer: dict[str, str], tmp_path: Path) -> None:
+    secret = "dummy-key-for-installer"
+    first = subprocess.run(
+        ["bash", "-c", 'cat "$SOURCE/install.sh" | bash -s -- --non-interactive'],
+        cwd=tmp_path, capture_output=True, text=True, timeout=30,
+        env=installer | {"DASHBOARD_PASSWORD": PASSWORD, "HOST_PORT": "9800",
+                         "LLM_PROVIDER": "gemini", "GEMINI_API_KEY": secret},
+    )
+    assert first.returncode == 0, first.stderr
+    assert "http://127.0.0.1:9800" in first.stdout and "health check passed" in first.stdout
+    root = Path(installer["INSTALL_DIR"])
+    env = root / ".env"
+    settings = cli.read_env(env)
+    assert stat.S_IMODE(env.stat().st_mode) == 0o600
+    assert settings["CADDY_MODE"] == "local" and settings["TRADING_MODE"] == "paper"
+    assert settings["GEMINI_MODEL"] == "gemini-2.5-pro" and settings["GEMINI_API_KEY"] == secret
+    assert verify_password(PASSWORD, settings["DASHBOARD_PASSWORD_HASH"])
+    assert PASSWORD not in env.read_text()
+    for value in (PASSWORD, secret):
+        assert value not in first.stdout + first.stderr + (tmp_path / "docker.log").read_text()
+    ledger = root / "data" / "ledger"
+    ledger.write_text("keep")
+    with env.open("a") as f:
+        f.write("OPERATOR_SETTING=keep\n")
+    before = env.read_bytes()
+    subprocess.run(
+        [ROOT / "install.sh"], cwd=tmp_path, check=True, timeout=30,
+        env=installer | {"NONINTERACTIVE": "1"}, stdin=subprocess.DEVNULL,
+    )
+    assert "pull --ff-only origin master" in (tmp_path / "git.log").read_text()
+    assert env.read_bytes() == before and ledger.read_text() == "keep"
+    failed = subprocess.run(
+        [ROOT / "install.sh", "--non-interactive"], cwd=tmp_path, timeout=30,
+        env=installer | {"DASHBOARD_PASSWORD": "short", "HOST_PORT": "9123"},
+        capture_output=True, text=True,
+    )
+    assert failed.returncode and "at least 8 characters" in failed.stderr
+    assert env.read_bytes() == before and ledger.read_text() == "keep"
+    assert list(root.glob(".env.*")) == [root / ".env.example"]
+
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("INSTALL_DIR", "../other"), ("INSTALL_DIR", "/tmp/../invalid"), ("INSTALL_DIR", "/"),
+    ("CADDY_DOMAIN", "bad..example.com"), ("CADDY_DOMAIN", "https://bad.example"),
+    ("CADDY_DOMAIN", "bad-.example"), ("CADDY_DOMAIN", "a" * 64 + ".example"),
+    ("HOST_PORT", "0"), ("HOST_PORT", "65536"), ("HOST_PORT", "80;echo"),
+    ("LLM_BASE_URL", "https://bad..example"), ("LLM_BASE_URL", "http://localhost:65536"),
+    ("LLM_API_KEY", "x\nTRADING_MODE=live"), ("TELEGRAM_BOT_TOKEN", "invalid"),
+    ("LLM_PROVIDER", "other"), ("DEFAULT_WITHDRAW_ADDRESS", "0x123"),
+    ("PAPER_STARTING_BALANCE_USD", "-4"), ("TRADING_MODE", "yes"),
+])
+def test_install_rejects_bad_input(installer: dict[str, str], key: str, value: str) -> None:
+    result = subprocess.run(
+        ["bash", "-s", "--", "--non-interactive"], input=(ROOT / "install.sh").read_text(),
+        cwd=installer["HOME"], env=installer | {key: value}, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode and key in result.stderr
+    assert not (Path(installer["HOME"]) / "docker.log").exists()
+    assert not (Path(installer["INSTALL_DIR"]) / ".env").exists()
+
+
+def test_install_container_https(installer: dict[str, str], tmp_path: Path) -> None:
+    env = installer | {
+        "CADDY_DOMAIN": "bot.example.com", "CADDY_MODE": "container", "DASHBOARD_PASSWORD_HASH": VERIFIER,
+        "LLM_PROVIDER": "anthropic", "ANTHROPIC_MODEL": "test-model", "DEFAULT_WITHDRAW_ADDRESS": FRIEND,
+        "TELEGRAM_BOT_TOKEN": "123:example", "TELEGRAM_CHAT_ID": "123", "TELEGRAM_USER_ID": "123",
+    }
+    subprocess.run([ROOT / "install.sh", "--non-interactive"], env=env, cwd=tmp_path, check=True, timeout=15)
+    root = Path(installer["INSTALL_DIR"])
+    settings = cli.read_env(root / ".env")
+    assert settings["PUBLIC_ORIGIN"] == "https://bot.example.com"
+    assert settings["FORWARDED_ALLOW_IPS"] == "10.89.77.2"
+    assert settings["ANTHROPIC_MODEL"] == "test-model" and settings["TELEGRAM_USER_ID"] == "123"
+    assert "compose.caddy.yaml" in (tmp_path / "docker.log").read_text()
+    assert "reverse_proxy 10.89.77.10:8080" in (root / "deploy/rendered/Caddyfile").read_text()
 
 
 def test_render_deploy_matches_setup_sh(tmp_path: Path) -> None:
@@ -776,7 +911,11 @@ def test_render_deploy_matches_setup_sh(tmp_path: Path) -> None:
     assert (tmp_path / "py" / ".gitignore").read_text() == "*\n"
 
 
-@pytest.mark.parametrize(("line", "why"), [("CADDY_DOMAIN=evil.test {\n", "CADDY_DOMAIN"), ("HOST_PORT=80; rm\n", "HOST_PORT"), ("CADDY_MODE=unknown\n", "CADDY_MODE")])
+@pytest.mark.parametrize(("line", "why"), [
+    ("CADDY_DOMAIN=evil.test {\n", "CADDY_DOMAIN"), ("CADDY_DOMAIN=bad..test\n", "CADDY_DOMAIN"),
+    ("HOST_PORT=80; rm\n", "HOST_PORT"), ("HOST_PORT=08090\n", "HOST_PORT"),
+    ("CADDY_MODE=unknown\n", "CADDY_MODE"),
+])
 def test_render_refuses_values_that_would_inject(tmp_path: Path, line: str, why: str) -> None:
     env = tmp_path / ".env"
     env.write_text(line)
@@ -824,3 +963,6 @@ def test_deploy_files_keep_the_invariants() -> None:
     assert "TRADING_MODE" not in containerfile.replace("TRADING_MODE is deliberately not set", "")
     caddy_compose = (ROOT / "compose.caddy.yaml").read_text()
     assert "internal: true" in caddy_compose and "FORWARDED_ALLOW_IPS: 10.89.77.2" in caddy_compose
+    assert all(cli.DEFAULT_IMAGE in text for text in (compose, containerfile, (ROOT / "setup.sh").read_text()))
+    assert "ContainerName=polymarket-bot" in quadlet and "--name polymarket-bot" in service
+    assert "container_name: polymarket-bot" in compose and "  polymarket-bot:" in caddy_compose

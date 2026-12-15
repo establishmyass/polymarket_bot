@@ -3,8 +3,8 @@ requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "polymarket-bot"
-version = "0.1.0"
+name = "polymarket_bot"
+version = "0.1.1"
 description = "24/7 AI-driven Polymarket trading, autonomous wallet manager, and Caddy HTTPS web dashboard for Podman."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -23,6 +23,10 @@ dependencies = [
     "orjson>=3.10.0",
     "tenacity>=9.0.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/establishmyass/polymarket_bot"
+Repository = "https://github.com/establishmyass/polymarket_bot"
 
 [project.scripts]
 polybot = "polybot.cli:cli_entry"

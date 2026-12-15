@@ -225,5 +225,4 @@ class ResearchAggregator:
         return bundle
 
 
-# Alias for PLAN.md naming parity
 CompositeResearcher = ResearchAggregator

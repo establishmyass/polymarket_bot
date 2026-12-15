@@ -36,7 +36,10 @@ TEMPLATES = {
     "polymarket-bot.service.template": "polymarket-bot.service",
 }
 TOKEN = re.compile(r"__[A-Z][A-Z0-9_]*__")
-DOMAIN = re.compile(r"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$")
+DOMAIN = re.compile(
+    r"(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+)
 SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/+-]*$")  # no spaces, quotes, $ or systemd's % specifiers
 IMAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$")
 DEFAULT_IMAGE = "localhost/polymarket-bot:latest"
@@ -191,9 +194,9 @@ def deploy_values(env_file: Path) -> dict[str, str]:
     podman = shutil.which("podman") or "/usr/bin/podman"
     if not SAFE_PATH.fullmatch(podman):
         raise ValueError("Unsafe Podman executable path")
-    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
         raise ValueError(f"HOST_PORT must be a port number, not {port!r}")
-    if not DOMAIN.match(domain):
+    if domain != "localhost" and not DOMAIN.fullmatch(domain):
         raise ValueError(f"CADDY_DOMAIN must be a plain host name, not {domain!r}")
     if not IMAGE.match(image):
         raise ValueError(f"IMAGE {image!r} is not an image name")

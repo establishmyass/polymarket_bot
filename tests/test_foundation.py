@@ -32,6 +32,7 @@ from polybot.models import (
     WithdrawalRecord,
     WithdrawalStatus,
 )
+from polybot.polymarket.wallet_chain import USDCE
 from polybot.security import (
     DEFAULT_PBKDF2_ITERATIONS,
     LoginRateLimiter,
@@ -480,7 +481,7 @@ async def test_database_atomic_single_winner_withdrawal_claim(tmp_path: Path) ->
             id="wd-001",
             mode=TradingMode.LIVE,
             token_symbol="USDC.e",
-            token_address="0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",
+            token_address=USDCE,
             amount_usd=62.40,
             amount_raw="62400000",
             destination_address="0x3333333333333333333333333333333333333333",
@@ -513,7 +514,7 @@ async def test_database_atomic_single_winner_withdrawal_claim(tmp_path: Path) ->
             id="wd-expired",
             mode=TradingMode.LIVE,
             token_symbol="USDC.e",
-            token_address="0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",
+            token_address=USDCE,
             amount_usd=10.0,
             amount_raw="10000000",
             destination_address="0x3333333333333333333333333333333333333333",

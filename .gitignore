@@ -16,3 +16,11 @@ build/
 *.egg-info/
 deploy/Caddyfile
 deploy/polymarket-bot.container
+
+CLAUDE.md
+AGENTS.md
+PLAN.md
+.claude/
+.agents/
+.orca/
+deploy/rendered/

@@ -1,7 +1,6 @@
 **
 !pyproject.toml
 !uv.lock
-!README.md
 !src/
 !src/**
 **/__pycache__/
@@ -11,3 +10,8 @@
 **/wallet.json
 **/wallet.password
 **/session.secret
+**/.claude/
+**/.agents/
+**/.orca/
+**/*.md
+!README.md

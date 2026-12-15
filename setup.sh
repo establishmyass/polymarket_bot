@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# polybot setup for Debian and Ubuntu. Safe to run again; it keeps what is already set.
+# polymarket_bot setup for Debian and Ubuntu (https://github.com/establishmyass/polymarket_bot).
 #
 #   ./setup.sh                 write .env, hash the dashboard password, build the image,
 #                              install a systemd unit (Quadlet on Podman >= 4.4) and start it
 #   ./setup.sh --render-only   only render deploy/rendered/ from an existing .env
+#   ./setup.sh --non-interactive   use environment variables and existing .env defaults
 #
 # Environment: ENV_FILE (default .env), RENDER_DIR (default deploy/rendered),
 # IMAGE (default localhost/polymarket-bot:latest).
@@ -19,6 +20,7 @@ PODMAN_VERSION=""
 QUADLET=0
 SYSTEMCTL=(systemctl)
 ((EUID == 0)) || SYSTEMCTL+=(--user)
+NONINTERACTIVE=${NONINTERACTIVE:-0}
 
 say() { printf '%s\n' "$*"; }
 die() {
@@ -27,9 +29,15 @@ die() {
 }
 ask_yes() { # ask_yes "Question?" y|n
 	local answer
-	read -r -p "$1 [$([[ $2 == y ]] && echo Y/n || echo y/N)] " answer
+	if ((NONINTERACTIVE)); then [[ $2 == y ]]; return; fi
+	read -r -p "$1 [$([[ $2 == y ]] && echo Y/n || echo y/N)] " answer || die "Input cancelled"
 	answer=${answer:-$2}
-	[[ ${answer,,} == y* ]]
+	case ${answer,,} in y | yes) return 0 ;; n | no) return 1 ;; *) die "Expected yes or no." ;; esac
+}
+as_root() {
+	if ((EUID == 0)); then "$@"
+	elif ((NONINTERACTIVE)); then sudo -n "$@"
+	else sudo "$@"; fi
 }
 version_ge() { [[ $(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1) == "$2" ]]; }
 
@@ -50,6 +58,8 @@ env_get() {
 # Set KEY=VALUE in place (or append it); "quote" wraps the value in single quotes.
 env_set() {
 	local value=$2 tmp
+	[[ $value != *[[:cntrl:]]* && $value != *"'"* && $value != *\\* && $value != *"\${"* ]] ||
+		die "Unsupported characters in $1."
 	[[ ${3:-} == quote ]] && value="'$value'"
 	tmp=$(mktemp "$ENV_FILE.XXXXXX")
 	K=$1 V=$value awk 'BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"] }
@@ -58,6 +68,42 @@ env_set() {
 		END { if (!done) print k "=" v }' "$ENV_FILE" >"$tmp"
 	chmod 600 "$tmp"
 	mv "$tmp" "$ENV_FILE"
+}
+
+# A blank reply keeps an existing value. Secret defaults must never reach the prompt.
+setting() {
+	local value answer="" label=$2
+	value=$(env_get "$1")
+	value=${value:-${3:-}}
+	if ((NONINTERACTIVE)); then
+		value=${!1-$value}
+	elif [[ ${4:-} == secret ]]; then
+		[[ -z $value ]] || label+=" [Enter to keep]"
+		IFS= read -rs -p "$label: " answer || die "Input cancelled"
+		echo >&2
+	else
+		IFS= read -r -p "$label${value:+ [$value]}: " answer || die "Input cancelled"
+	fi
+	value=${answer:-$value}
+	[[ $value != *[[:cntrl:]]* ]] || die "Unsupported characters in $1."
+	printf '%s' "$value"
+}
+
+validate_port() {
+	if [[ ! $1 =~ ^[1-9][0-9]{0,4}$ ]] || ((10#$1 > 65535)); then
+		die "${2:-HOST_PORT} must be a port number from 1 to 65535"
+	fi
+}
+
+validate_hostname() {
+	local label='[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?'
+	[[ ${#1} -le 253 && $1 =~ ^($label\.)*$label$ ]]
+}
+
+validate_domain() {
+	if ! validate_hostname "$1" || [[ ! $1 =~ \.[A-Za-z][A-Za-z0-9-]*$ ]]; then
+		die "CADDY_DOMAIN must be a host name such as bot.example.com"
+	fi
 }
 
 # Same values as `polybot render-deploy` (src/polybot/cli.py), so both give identical files.
@@ -70,12 +116,8 @@ render() {
 	domain=${domain:-localhost}
 	mode=$(env_get CADDY_MODE)
 	mode=${mode:-host}
-	if [[ ! $port =~ ^[0-9]{1,5}$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
-		die "HOST_PORT must be a port number"
-	fi
-	if [[ ! $domain =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || ((${#domain} > 253)); then
-		die "CADDY_DOMAIN must be a plain host name"
-	fi
+	validate_port "$port"
+	[[ $domain == localhost ]] || validate_domain "$domain"
 	case ${mode,,} in host | local | container) ;; *) die "Invalid CADDY_MODE" ;; esac
 	[[ $IMAGE =~ ^[A-Za-z0-9][A-Za-z0-9._/:@-]*$ ]] || die "IMAGE '$IMAGE' is not an image name"
 	env_abs=$(readlink -f "$ENV_FILE")
@@ -122,8 +164,9 @@ pick_engine() {
 	elif command -v docker >/dev/null; then
 		ENGINE=docker
 		say "Podman is not installed; using Docker with compose.yaml (no systemd unit)."
-	elif ((EUID == 0)) && ask_yes "Podman is not installed. Install it with apt-get now?" y; then
-		apt-get update -q && apt-get install -y -q podman
+	elif ask_yes "Podman is not installed. Install it with apt-get now?" y; then
+		as_root apt-get update -q
+		as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -q podman
 		ENGINE=podman
 	else
 		die "install Podman first: sudo apt-get install -y podman"
@@ -137,12 +180,18 @@ pick_engine() {
 
 prepare_env() {
 	[[ ! -L $ENV_FILE ]] || die "Refusing a symlinked environment file"
-	if [[ ! -f $ENV_FILE ]]; then
-		cp .env.example "$ENV_FILE"
-		say "Created $ENV_FILE from .env.example."
+	# Stage the entire wizard beside .env. A failed update leaves the old settings intact.
+	TARGET=$ENV_FILE
+	ENV_FILE=$(mktemp "$TARGET.XXXXXX")
+	STAGED_ENV=$ENV_FILE
+	trap 'rm -f -- "$STAGED_ENV"' EXIT
+	if [[ -e $TARGET ]]; then
+		[[ -f $TARGET && $(stat -c %h "$TARGET") == 1 ]] || die "Expected a private environment file"
+		chmod 600 "$TARGET"
+		cat "$TARGET" >"$ENV_FILE"
+	else
+		cat .env.example >"$ENV_FILE"
 	fi
-	[[ -f $ENV_FILE && $(stat -c %h "$ENV_FILE") == 1 ]] || die "Expected a private environment file"
-	chmod 600 "$ENV_FILE"
 	DATA=$(dirname "$(readlink -f "$ENV_FILE")")/data
 	[[ ! -L $DATA ]] || die "Refusing a symlinked data directory"
 	mkdir -p "$DATA"
@@ -169,26 +218,97 @@ build_image() {
 }
 
 set_password() {
-	local user answer pw pw2 hash
-	if [[ -n $(env_get DASHBOARD_PASSWORD_HASH) ]] && ! ask_yes "Change the dashboard password?" n; then return; fi
-	user=$(env_get DASHBOARD_USERNAME)
-	read -r -p "Dashboard username [${user:-admin}]: " answer
-	user=${answer:-${user:-admin}}
-	[[ $user =~ ^[A-Za-z0-9._@-]+$ ]] || die "use letters, digits and . _ @ - in the username"
-	while :; do
-		read -r -s -p "Dashboard password (8 or more characters): " pw && echo
-		read -r -s -p "Again: " pw2 && echo
-		[[ $pw == "$pw2" ]] || { say "They differ; try again." && continue; }
-		((${#pw} >= 8)) || { say "Too short; try again." && continue; }
-		break
-	done
-	# Hashed inside the image (no network); only the hash is written to .env.
-	hash=$(printf '%s\n' "$pw" | "$ENGINE" run --rm -i --network none "$IMAGE" polybot hash-password --password-stdin)
-	unset pw pw2
-	[[ $hash == pbkdf2_sha256\$* ]] || die "hashing the password failed"
+	local user pw="" pw2 hash
+	user=$(setting DASHBOARD_USERNAME "Dashboard username" admin)
+	[[ $user =~ ^[A-Za-z0-9._@-]+$ ]] || die "Invalid DASHBOARD_USERNAME"
+	hash=$(env_get DASHBOARD_PASSWORD_HASH)
+	if ((NONINTERACTIVE)); then
+		pw=${DASHBOARD_PASSWORD:-}
+		hash=${DASHBOARD_PASSWORD_HASH:-$hash}
+		[[ -n $pw || -n $hash ]] || die "Supply DASHBOARD_PASSWORD or DASHBOARD_PASSWORD_HASH."
+	elif [[ -z $hash ]] || ask_yes "Change the dashboard password?" n; then
+		IFS= read -rs -p "Dashboard password (8 or more characters): " pw
+		echo
+		IFS= read -rs -p "Confirm password: " pw2
+		echo
+		[[ -n $pw && $pw == "$pw2" ]] || die "Passwords must match and cannot be empty."
+	fi
+	unset DASHBOARD_PASSWORD
+	if [[ -n $pw ]]; then
+		[[ ${#pw} -ge 8 && $pw =~ [^[:space:]] && $pw != *[[:cntrl:]]* ]] ||
+			die "Use at least 8 characters without control characters."
+		hash=$(printf '%s\n' "$pw" | "$ENGINE" run --rm -i --network none "$IMAGE" polybot hash-password --password-stdin)
+	fi
+	[[ $hash =~ ^pbkdf2_sha256\$([0-9]{6,10})\$[A-Za-z0-9+/]{22,}={0,2}\$[A-Za-z0-9+/]{43}=$ ]] ||
+		die "Invalid DASHBOARD_PASSWORD_HASH"
+	((10#${BASH_REMATCH[1]} >= 600000 && 10#${BASH_REMATCH[1]} <= 2147483647)) ||
+		die "Invalid password hash iteration count."
 	env_set DASHBOARD_USERNAME "$user"
 	env_set DASHBOARD_PASSWORD_HASH "$hash" quote
 	env_set DASHBOARD_PASSWORD ""
+}
+
+set_trading() {
+	local provider prefix model url host key mode balance address token chat user
+	provider=$(setting LLM_PROVIDER "AI provider (openai_compat/anthropic/gemini)" openai_compat)
+	case $provider in
+	openai_compat) prefix=LLM; model=gpt-4o-mini ;;
+	anthropic) prefix=ANTHROPIC; model=claude-sonnet-4-5 ;;
+	gemini) prefix=GEMINI; model=gemini-2.5-pro ;;
+	*) die "Invalid LLM_PROVIDER" ;;
+	esac
+	model=$(setting "${prefix}_MODEL" "Model" "$model")
+	[[ $model =~ ^[a-zA-Z0-9_][a-zA-Z0-9_./:@+-]*$ ]] || die "Invalid model name."
+	env_set "${prefix}_MODEL" "$model"
+	if [[ $prefix == LLM ]]; then
+		url=$(setting LLM_BASE_URL "OpenAI-compatible base URL" https://api.openai.com/v1)
+		[[ $url =~ ^https?://([A-Za-z0-9.-]+)(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$ ]] ||
+			die "LLM_BASE_URL must be an HTTP(S) base URL without credentials or a query."
+		host=${BASH_REMATCH[1]}
+		if [[ -n ${BASH_REMATCH[2]} ]]; then validate_port "${BASH_REMATCH[2]:1}" "LLM_BASE_URL port"; fi
+		validate_hostname "$host" || die "Invalid host in LLM_BASE_URL"
+		if [[ $url != "$(env_get LLM_BASE_URL)" && -n $(env_get LLM_API_KEY) ]]; then
+			say "The endpoint changed. Supply a key for the new endpoint if needed."
+			env_set LLM_API_KEY ""
+		fi
+		env_set LLM_BASE_URL "$url"
+	fi
+	key=$(setting "${prefix}_API_KEY" "API key (optional)" "" secret)
+	[[ $key != *[[:space:]]* ]] || die "API key contains whitespace."
+	if [[ $prefix != LLM && -z $key && -n $(env_get LLM_API_KEY) && $provider != "$(env_get LLM_PROVIDER)" ]]; then
+		die "Supply a ${prefix}_API_KEY or clear LLM_API_KEY before switching providers."
+	fi
+	env_set LLM_PROVIDER "$provider"
+	env_set "${prefix}_API_KEY" "$key" quote
+
+	mode=$(setting TRADING_MODE "Trading mode (paper recommended / live)" paper)
+	case $mode in
+	paper) ;;
+	live)
+		say "WARNING: live mode can place real orders and lose money. Wallet and eligibility checks still apply."
+		if ((!NONINTERACTIVE)); then ask_yes "Enable live mode?" n || die "Live mode cancelled."; fi
+		;;
+	*) die "Invalid TRADING_MODE" ;;
+	esac
+	balance=$(setting PAPER_STARTING_BALANCE_USD "Starting paper balance in USD" 1000)
+	[[ $balance =~ ^[0-9]{1,15}([.][0-9]{1,8})?$ && $balance =~ [1-9] ]] ||
+		die "PAPER_STARTING_BALANCE_USD must be a positive amount."
+	address=$(setting DEFAULT_WITHDRAW_ADDRESS "Default withdrawal address (optional)")
+	[[ -z $address || $address =~ ^0x[0-9a-fA-F]{40}$ ]] || die "Invalid DEFAULT_WITHDRAW_ADDRESS"
+	env_set TRADING_MODE "$mode"
+	env_set PAPER_STARTING_BALANCE_USD "$balance"
+	env_set DEFAULT_WITHDRAW_ADDRESS "$address"
+
+	token=$(setting TELEGRAM_BOT_TOKEN "Telegram bot token (optional)" "" secret)
+	if [[ -n $token ]]; then
+		[[ $token =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || die "Invalid TELEGRAM_BOT_TOKEN"
+		chat=$(setting TELEGRAM_CHAT_ID "Telegram chat ID")
+		user=$(setting TELEGRAM_USER_ID "Telegram user ID")
+		[[ $chat =~ ^-?[1-9][0-9]*$ && $user =~ ^[1-9][0-9]*$ ]] || die "Supply numeric Telegram chat and user IDs."
+		env_set TELEGRAM_CHAT_ID "$chat"
+		env_set TELEGRAM_USER_ID "$user"
+	fi
+	env_set TELEGRAM_BOT_TOKEN "$token" quote
 }
 
 # Host Caddy reaches the container through the loopback port. The address the bot then sees
@@ -224,34 +344,83 @@ s.HTTPServer(("0.0.0.0", 8080), H).serve_forever()') || die "Could not start the
 }
 
 set_proxy() {
-	local mode port domain answer
+	local mode port domain
+	domain=$(setting CADDY_DOMAIN "HTTPS domain (bot.example.com) or local for SSH only, blank defaults to local")
+	if ((NONINTERACTIVE)) && [[ ${CADDY_MODE:-} == local && -z ${CADDY_DOMAIN:-} ]]; then domain=""; fi
+	if [[ $domain == local ]]; then domain=""; fi
 	mode=$(env_get CADDY_MODE)
-	port=$(env_get HOST_PORT)
-	port=${port:-8090}
-	say "How will you open the console?"
-	say "  host       Caddy already runs on this server; it gets a site block to import"
-	say "  container  run Caddy in a container next to the bot (compose.caddy.yaml)"
-	say "  local      not on the web; use an SSH tunnel to 127.0.0.1:$port"
-	read -r -p "Choice [${mode:-host}]: " answer
-	mode=${answer:-${mode:-host}}
-	case $mode in host | container | local) ;; *) die "choose host, container or local" ;; esac
-	if [[ $mode == local ]]; then
+	if [[ -z $domain ]]; then
+		[[ ${CADDY_MODE:-local} == local ]] || die "CADDY_DOMAIN is required for HTTPS."
+		mode=local
+		port=$(setting HOST_PORT "Loopback port" 8090)
+		validate_port "$port"
 		env_set PUBLIC_ORIGIN "http://127.0.0.1:$port"
 		env_set FORWARDED_ALLOW_IPS ""
-		env_set CADDY_DOMAIN ""
 	else
-		domain=$(env_get CADDY_DOMAIN)
-		read -r -p "Domain name pointing at this server${domain:+ [$domain]}: " answer
-		domain=${answer:-$domain}
-		[[ $domain =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]] || die "HTTPS needs a valid domain name"
-		env_set CADDY_DOMAIN "$domain"
+		validate_domain "$domain"
+		[[ $mode != local ]] || env_set CADDY_MODE host
+		mode=$(setting CADDY_MODE "Caddy (host or container)" host)
+		port=${HOST_PORT:-$(env_get HOST_PORT)}
+		port=${port:-8090}
+		validate_port "$port"
+		case $mode in
+		container)
+			if [[ $ENGINE == podman ]] && ((EUID != 0)) && (($(</proc/sys/net/ipv4/ip_unprivileged_port_start) > 80)); then
+				die "Rootless Caddy cannot bind ports 80/443 on this host. Choose host Caddy or configure permission to bind those ports first."
+			fi
+			env_set FORWARDED_ALLOW_IPS 10.89.77.2
+			;;
+		host) ;;
+		*) die "CADDY_MODE must be host or container for HTTPS." ;;
+		esac
 		env_set PUBLIC_ORIGIN "https://$domain"
 	fi
+	env_set HOST_PORT "$port"
+	env_set CADDY_DOMAIN "$domain"
 	env_set CADDY_MODE "$mode"
-	case $mode in
-	container) env_set FORWARDED_ALLOW_IPS 10.89.77.2 ;;
-	host) detect_proxy_peer ;;
-	esac
+}
+
+install_caddy() {
+	local repo=https://dl.cloudsmith.io/public/caddy/stable
+	local key=/usr/share/keyrings/caddy-stable-archive-keyring.gpg
+	command -v caddy >/dev/null && return
+	ask_yes "Install official Caddy packages via apt-get?" y || die "Host HTTPS requires Caddy."
+	as_root apt-get update
+	as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates gnupg
+	curl -fsSL "$repo/gpg.key" | gpg --batch --dearmor | as_root install -m 644 /dev/stdin "$key"
+	printf 'deb [signed-by=%s] %s/deb/debian any-version main\n' "$key" "$repo" |
+		as_root install -m 644 /dev/stdin /etc/apt/sources.list.d/caddy-stable.list
+	as_root apt-get update
+	as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y caddy
+}
+
+configure_caddy() {
+	local config=/etc/caddy/Caddyfile site=/etc/caddy/polymarket_bot.caddy
+	local marker="# Managed by polymarket_bot in $PWD"
+	if [[ $(env_get CADDY_MODE) != host ]]; then
+		# Never leave this checkout's public proxy forwarding to a local-only dashboard.
+		if [[ -f $site ]] && grep -Fxq "$marker" "$site" && grep -q 'reverse_proxy' "$site"; then
+			echo "$marker" | as_root install -m 644 /dev/stdin "$site"
+			as_root systemctl reload caddy
+		fi
+		return
+	fi
+	as_root test -f "$config" || die "Expected $config. Import $RENDER_DIR/Caddyfile into your Caddy configuration."
+	if as_root test -e "$site"; then
+		as_root grep -Fxq "$marker" "$site" || die "Refusing to overwrite an unmanaged Caddy site."
+	fi
+	# Validate the proposed site alongside existing hosts before publishing the import.
+	{
+		as_root grep -Fvx "import $site" "$config" || [[ $? == 1 ]]
+		echo
+		cat "$RENDER_DIR/Caddyfile"
+	} | (cd /etc/caddy && as_root caddy validate --adapter caddyfile --config -)
+	{ echo "$marker"; cat "$RENDER_DIR/Caddyfile"; } | as_root install -m 644 /dev/stdin "$site"
+	if ! as_root grep -Fxq "import $site" "$config"; then
+		printf '\nimport %s\n' "$site" | as_root tee -a "$config" >/dev/null
+	fi
+	as_root systemctl enable --now caddy
+	as_root systemctl reload caddy
 }
 
 quadlet_accepts() { # quadlet_accepts DIR: does this Podman's Quadlet understand every key?
@@ -275,19 +444,19 @@ compose_up() {
 	POLYBOT_DATA_DIR=$DATA
 	POLYBOT_CADDYFILE=$(readlink -f "$RENDER_DIR/Caddyfile")
 	if [[ $ENGINE == podman ]]; then
-		if ((EUID != 0)) && (($(</proc/sys/net/ipv4/ip_unprivileged_port_start) > 80)) && [[ ${files[*]} == *caddy* ]]; then
-			die "Rootless Caddy cannot bind ports 80/443 on this host. Choose host Caddy or configure permission to bind those ports first."
-		fi
 		if podman compose version >/dev/null 2>&1; then
-			podman compose "${files[@]}" up -d
-		elif command -v podman-compose >/dev/null; then
-			podman-compose "${files[@]}" up -d
+			podman compose "${files[@]}" up -d --force-recreate
 		else
-			die "install podman-compose (>= 1.1) to run compose.yaml"
+			if ! command -v podman-compose >/dev/null; then
+				ask_yes "Install podman-compose with apt-get?" y || die "Container Caddy requires Compose."
+				as_root apt-get update
+				as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y podman-compose
+			fi
+			podman-compose "${files[@]}" up -d --force-recreate
 		fi
 		"${SYSTEMCTL[@]}" enable podman-restart.service || say "Enable podman-restart.service to start the containers at boot."
 	else
-		docker compose "${files[@]}" up -d
+		docker compose "${files[@]}" up -d --force-recreate
 	fi
 }
 
@@ -357,26 +526,28 @@ install_unit() {
 }
 
 summary() {
-	local mode port domain
-	mode=$(env_get CADDY_MODE)
+	local port
 	port=$(env_get HOST_PORT)
-	port=${port:-8090}
-	domain=$(env_get CADDY_DOMAIN)
-	say ""
-	say "Done. The bot runs in $(env_get TRADING_MODE) mode; the console listens on 127.0.0.1:$port only."
-	case $mode in
-	host)
-		say "Install the site file: sudo install -m 644 $(readlink -f "$RENDER_DIR")/Caddyfile /etc/caddy/polybot.caddy"
-		say "Add 'import /etc/caddy/polybot.caddy' to /etc/caddy/Caddyfile, then run sudo systemctl reload caddy."
-		say "Then open https://$domain"
-		;;
-	container) say "Caddy serves https://$domain once DNS points here." ;;
-	*) say "From your computer: ssh -L $port:127.0.0.1:$port this-server, then open http://127.0.0.1:$port" ;;
-	esac
-	say "Check it any time: $ENGINE exec polymarket-bot polybot doctor"
+	for _ in {1..30}; do
+		if curl --noproxy '*' -fs --max-time 2 "http://127.0.0.1:$port/healthz" >/dev/null; then
+			say "polymarket_bot health check passed on 127.0.0.1:$port."
+			say "Dashboard: $(env_get PUBLIC_ORIGIN)"
+			say "Configured trading mode: $(env_get TRADING_MODE). Verify the active mode in the dashboard."
+			if [[ $(env_get CADDY_MODE) == local ]]; then
+				say "Remote access: ssh -N -L $port:127.0.0.1:$port user@this-server"
+			else
+				say "HTTPS requires public DNS and open ports 80 and 443. The check covered the loopback service only."
+			fi
+			say "Diagnostics: $ENGINE exec polymarket-bot polybot doctor"
+			return
+		fi
+		sleep 1
+	done
+	die "Dashboard health check failed. Inspect $ENGINE logs polymarket-bot."
 }
 
 main() {
+	(( $# <= 1 )) || die "Too many arguments."
 	case ${1:-} in
 	--render-only)
 		render
@@ -384,20 +555,38 @@ main() {
 		return
 		;;
 	"") ;;
+	--non-interactive) NONINTERACTIVE=1 ;;
 	-h | --help)
-		sed -n '2,10p' "${BASH_SOURCE[0]}"
+		sed -n '2,11p' "${BASH_SOURCE[0]}"
 		return
 		;;
 	*) die "unknown option '$1' (try --help)" ;;
 	esac
+	case $NONINTERACTIVE in
+	1) exec </dev/null ;;
+	0) exec </dev/tty || die "Use --non-interactive if there is no terminal." ;;
+	*) die "NONINTERACTIVE must be 0 or 1." ;;
+	esac
+	export -n DASHBOARD_PASSWORD DASHBOARD_PASSWORD_HASH LLM_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY TELEGRAM_BOT_TOKEN
 	check_os
 	pick_engine
 	prepare_env
+	set_proxy
+	set_trading
 	build_image
 	set_password
-	set_proxy
+	if [[ $(env_get CADDY_MODE) == host ]]; then
+		install_caddy
+		detect_proxy_peer
+	else
+		configure_caddy
+	fi
+	mv "$ENV_FILE" "$TARGET"
+	trap - EXIT
+	ENV_FILE=$TARGET
 	render
 	install_unit
+	if [[ $(env_get CADDY_MODE) == host ]]; then configure_caddy; fi
 	summary
 }
 
