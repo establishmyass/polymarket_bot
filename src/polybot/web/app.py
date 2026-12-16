@@ -26,7 +26,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from polybot.config import Settings
 from polybot.db import Database
 from polybot.security import check_secret_path
-from polybot.web.api import Runtime, Trader, TradeRefused, guard, refused, router
+from polybot.web.api import REAL, Runtime, Trader, TradeRefused, guard, refused, router
 
 STATIC = Path(__file__).parent / "static"
 CSP = (
@@ -92,6 +92,35 @@ class SecurityHeaders:
         await self.app(scope, receive, send_with_headers)
 
 
+@asynccontextmanager
+async def data_lease(settings: Settings) -> AsyncIterator[Database]:
+    """The owner-only database, locked so one process at a time can trade or change secrets."""
+    db = Database(settings.db_path, paper_starting_balance_usd=settings.paper_starting_balance_usd)
+    check_secret_path(settings.data_path)
+    settings.data_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lease = os.open(settings.data_path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError("Trading data directory is already in use") from None
+        for suffix in ("", "-wal", "-shm"):
+            path = Path(str(settings.db_path) + suffix)
+            check_secret_path(path)
+            if path.exists():
+                info = path.stat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                    raise PermissionError("Expected an owner-only database file")
+                path.chmod(0o600)
+            elif not suffix:
+                path.touch(mode=0o600, exist_ok=False)
+        await db.connect()
+        yield db
+    finally:
+        os.close(lease)
+        await db.close()
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -111,45 +140,23 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        db = Database(settings.db_path, paper_starting_balance_usd=settings.paper_starting_balance_usd)
-        check_secret_path(settings.data_path)
-        settings.data_path.mkdir(mode=0o700, parents=True, exist_ok=True)
-        lease = os.open(settings.data_path, os.O_DIRECTORY | os.O_NOFOLLOW)
-        rt = None
-        try:
+        async with data_lease(settings) as db:
+            rt = None
             try:
-                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise RuntimeError("Trading data directory is already in use") from None
-            for suffix in ("", "-wal", "-shm"):
-                path = Path(str(settings.db_path) + suffix)
-                check_secret_path(path)
-                if path.exists():
-                    info = path.stat()
-                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
-                        raise PermissionError("Expected an owner-only database file")
-                    path.chmod(0o600)
-                elif not suffix:
-                    path.touch(mode=0o600, exist_ok=False)
-            await db.connect()
-            rt = await Runtime.open(settings, db, build=build)
-            if rt.mode == "live" and rt.verifier is None:
-                raise RuntimeError("A working dashboard password is required for live mode")
-            app.state.rt = rt
-            if trader_factory is not None:
-                rt.trader = trader_factory(rt)
-                await rt.trader.start()
-            yield
-        finally:
-            try:
+                rt = await Runtime.open(settings, db, build=build)
+                if rt.mode in REAL and rt.verifier is None:
+                    raise RuntimeError(f"A working dashboard password is required for {rt.mode} mode")
+                app.state.rt = rt
+                if trader_factory is not None:
+                    rt.trader = trader_factory(rt)
+                    await rt.trader.start()
+                yield
+            finally:
                 if rt is not None:
                     rt.hub.close()
                     await rt.oauth.aclose()
                     if rt.trader is not None:
                         await rt.trader.stop()
-            finally:
-                os.close(lease)
-                await db.close()
 
     app = FastAPI(
         title="polybot",

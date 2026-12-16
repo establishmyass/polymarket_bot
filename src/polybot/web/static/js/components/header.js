@@ -5,10 +5,17 @@ import { mmss, span } from "../format.js";
 import { on, state } from "../state.js";
 
 const WORDS = { running: "Running", paused: "Paused", stopped: "Stopped" };
+const MODES = {
+  paper: ["PAPER", "Paper", "Simulated money, live prices"],
+  shadow: ["SHADOW", "Shadow", "Live prices, recorded decisions, no orders sent"],
+  canary: ["$100 CANARY", "CANARY", "Real money, small and capped"],
+  live: ["LIVE", "LIVE", "Real money"],
+};
+export const real = (mode) => mode === "canary" || mode === "live";
 
-export const modeBand = (live) => [h("b", {}, live ? "LIVE" : "PAPER"), live ? "Real money" : "Simulated money, live prices"];
+export const modeBand = (mode) => { const [name, , text] = MODES[mode] ?? MODES.paper; return [h("b", {}, name), text]; };
 /** Repeated at the top of every money dialog: on a phone the dialog covers the header. */
-export const band = () => h("p.band", {}, ...modeBand(state.engine?.mode === "live"));
+export const band = () => h("p.band", {}, ...modeBand(state.engine?.mode));
 
 export function header({ band: bandEl, engine, loops, buttons, more, notice }) {
   const word = h("b"), sub = h("span.dim");
@@ -29,7 +36,7 @@ export function header({ band: bandEl, engine, loops, buttons, more, notice }) {
   });
   const pause = act("pause", "Pause new trades", "quiet", () => say("New trades are paused. Automatic exits keep running."));
   const scan = act("scan", "Scan now", "quiet", () => say("Scanning now. The last-scan funnel on the Desk updates when it finishes."));
-  const resume = h("button.primary", { type: "button", onclick: () => (state.engine.mode === "live" && state.engine.state === "stopped" ? askPassword() : doResume().catch((err) => say(err.message))) }, "Resume trading");
+  const resume = h("button.primary", { type: "button", onclick: () => (real(state.engine.mode) && state.engine.state === "stopped" ? askPassword() : doResume().catch((err) => say(err.message))) }, "Resume trading");
   buttons.append(resume, stop);
   more.append(pause, scan);
 
@@ -42,7 +49,7 @@ export function header({ band: bandEl, engine, loops, buttons, more, notice }) {
     sheet(h("form", { onsubmit: async (e) => {
       e.preventDefault();
       try { await doResume(pw.value); } catch (err) { error.textContent = err.message; }
-    } }, band(), h("h2", {}, "Resume live trading?"),
+    } }, band(), h("h2", {}, `Resume ${state.engine.mode} trading?`),
       h("p", {}, "The bot will open new trades with real money and run automatic exits again."),
       h("label", { for: "resume-pw" }, "Dashboard password"), pw, error,
       h("div.actions", {}, h("button.primary", { type: "submit" }, "Resume trading"), h("button.quiet", { type: "button", onclick: closeSheet }, "Stay stopped"))));
@@ -51,10 +58,9 @@ export function header({ band: bandEl, engine, loops, buttons, more, notice }) {
   const draw = () => {
     const e = state.engine;
     if (!e) return;
-    const live = e.mode === "live";
     document.documentElement.dataset.mode = e.mode;
-    bandEl.replaceChildren(...modeBand(live));
-    document.title = `${live ? "LIVE" : "Paper"}${state.inbox?.length ? ` (${state.inbox.length})` : ""} · Polybot`;
+    bandEl.replaceChildren(...modeBand(e.mode));
+    document.title = `${(MODES[e.mode] ?? MODES.paper)[1]}${state.inbox?.length ? ` (${state.inbox.length})` : ""} · Polybot`;
     engine.dataset.state = e.state;
     word.textContent = WORDS[e.state] ?? e.state;
     sub.textContent = e.state === "running"

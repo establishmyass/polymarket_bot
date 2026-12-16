@@ -8,6 +8,7 @@ import { cents, gain, gainPct, mmss, money, qty, span, tone, when } from "../for
 import { on, state } from "../state.js";
 
 const RANGES = { "24h": "24h", "7d": "7 days", "30d": "30 days", all: "All" };
+const STAGES = { paper: "Paper", shadow: "Shadow", canary: "$100 Canary", live: "Live" };
 const RESULT = {
   requested: "Ended. Result requested",
   proposed: "Ended. Result proposed, waiting out the dispute window",
@@ -19,8 +20,16 @@ export function desk(root) {
   const total = h("p.hero"), split = h("p.dim"), chart = h("div.chart"), ranges = h("div.tabs", { role: "group", "aria-label": "Chart period" });
   const positions = h("div.rows"), noPositions = h("p.dim"), orders = h("div.rows"), noOrders = h("p.dim", {}, "No open orders.");
   const events = h("div.meters"), noEvents = h("p.dim", {}, "Nothing in the market."), risk = h("div.meters"), funnel = h("ol.funnel"), skips = h("p.dim"), scanAt = h("p.dim");
+  const stages = h("ol.lifecycle", { "aria-label": "Trading stage" }, Object.entries(STAGES).map(([m, name]) => h("li", { "data-mode": m }, name)),
+    h("li", {}, h("a", { href: "#/system" }, "Promotion gate")));
+  on("engine", (e) => {
+    for (const li of stages.children) {
+      if (li.dataset.mode === e.mode) li.setAttribute("aria-current", "step");
+      else li.removeAttribute("aria-current");
+    }
+  });
   root.append(
-    h("section.wide", {}, h("h2", {}, "Equity"), total, split, ranges, chart),
+    h("section.wide", {}, stages, h("h2", {}, "Equity"), total, split, ranges, chart),
     h("section", {}, h("h2", {}, "Risk used"), risk, h("h3", {}, "By event"), noEvents, events),
     h("section.wide", {}, h("h2", {}, "Open positions"), noPositions, positions),
     h("section", {}, h("h2", {}, "Last scan"), scanAt, funnel, skips, h("h2", {}, "Open orders"), noOrders, orders));

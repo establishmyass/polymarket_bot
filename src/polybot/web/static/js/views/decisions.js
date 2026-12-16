@@ -91,6 +91,7 @@ function row(d) {
     stamp(d.at));
 }
 
+const pts = (x) => (x == null ? "—" : `${(x * 100).toFixed(1)} pts`); // a spread, so no sign
 const plus = (...xs) => (xs.some((x) => x == null) ? null : xs.reduce((a, b) => a + b, 0));
 /** All-in price: the ask plus fee and slippage per share, all for the side the bot would buy. */
 const allIn = (d) => plus(d.ask, d.fee ?? 0, d.slip ?? 0);
@@ -135,12 +136,36 @@ function body(d, close) {
   const byId = new Map(sources.map((s) => [s.id, s]));
   const calibrated = d.raw != null && d.ai != null && Math.abs(d.raw - d.ai) > 1e-9;
   const m = d.model ?? {};
+  const w = d.waterfall ?? {}, rules = d.rules ?? {}, votes = d.votes ?? [], ens = d.ensemble ?? {};
+  // The AI wanted to act and the engine did not (or the panel abstained): say so first, not in the small print.
+  const vetoed = d.llm_action && d.engine_action && d.llm_action !== d.engine_action;
+  const steps = [["Market mid", w.mid], ["Extremized AI", w.extremized], [`Blended p* (${d.side})`, w.blended]];
   return [
     h("header", {}, h("h2", {}, d.q), close),
+    (rules.hash || rules.oracle_kind) && h("p.rules", {}, h("span.badge", {}, rules.oracle_kind ? words(rules.oracle_kind) : "Rules"),
+      rules.dispute_hazard != null ? ` Dispute hazard ${pct(rules.dispute_hazard, 1)}. ` : " ", rules.hash && h("span.mono", {}, `rules ${rules.hash.slice(0, 10)}`)),
     h("p.verdict", {}, h("b", {}, d.action), ` ${d.why}`),
+    (vetoed || d.abstain) && h("p.veto", { role: "note" }, h("b", {}, d.abstain ? "Abstained. " : "Vetoed. "),
+      d.llm_action ? `The AI panel said ${words(d.llm_action)}; the engine did ${words(d.engine_action)}.` : "",
+      d.abstain ? ` Abstain code: ${words(d.abstain)}.` : ""),
     h("div.scale.big", {}, r,
       h("p.caption.axis-labels", { "aria-hidden": "true" }, h("span", {}, "0"), h("span", {}, "50¢"), h("span", {}, "100¢")),
       h("p.caption", {}, h("span", {}, `${d.side} market ${cents(d.mid)}`), h("span", {}, `needs ${cents(plus(cost, d.min))}`), h("span.ai", {}, `AI ${pct(d.ai, 1)}`))),
+
+    steps.some(([, p], i) => i && p != null) && [
+      h("h3", {}, "From market price to the bot’s probability"),
+      table(...steps.map(([label, p], i) => line(label, [pct(p, 1), i && p != null && steps[i - 1][1] != null ? ` (${points(p - steps[i - 1][1])})` : ""])),
+        line("Execution quote, all-in", cents(cost), "sum")),
+    ],
+    votes.length > 0 && [
+      h("h3", {}, "The AI panel"),
+      h("table", {}, h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Role"), h("th.num", { scope: "col" }, "YES"), h("th.num", { scope: "col" }, "Confidence"), h("th.num", { scope: "col" }, "Said"))),
+        h("tbody", {}, votes.map((v) => h("tr", {}, h("th", { scope: "row" }, words(v.role), h("span.dim", {}, ` ${[v.provider, v.model].filter(Boolean).join(", ")}`)),
+          h("td.num", {}, pct(v.p_raw, 1)), h("td.num", {}, pct(v.confidence)),
+          h("td.num", {}, words(v.recommended_action), v.rule_veto && [" ", h("span.failed", {}, "Rule veto")]))))),
+      h("p.dim", {}, `Disagreement ${pts(ens.disagreement)}`, ens.uncertainty != null ? `, uncertainty ±${pts(ens.uncertainty)}` : "",
+        ens.haircut ? `, dispute haircut ${pts(ens.haircut)}` : "", "."),
+    ],
 
     h("h3", {}, "Is the gap big enough?"),
     table(
@@ -191,6 +216,7 @@ function body(d, close) {
       (d.positions ?? []).map((p) => h("li", {}, `Position: ${qty(p.shares)} ${p.outcome} at ${cents(p.entry)}, ${words(p.status)}`,
         p.status === "open" ? ". " : h("span", { class: p.realized > 0 ? "up" : p.realized < 0 ? "down" : "" }, `, ${gain(p.realized)}. `), stamp(p.closed ?? p.at))))
       : h("p.dim", {}, d.traded ? "No order was recorded." : "Nothing: it was skipped."),
+    d.maker_scoring != null && h("p", {}, d.maker_scoring ? "The resting order earned maker rewards (scoring)." : "The resting order did not score for maker rewards."),
 
     h("p.dim", {}, [m.provider, m.name].filter(Boolean).join(", ") || "Unknown model",
       m.tokens_in ? `. ${qty(m.tokens_in, 0)} tokens in, ${qty(m.tokens_out, 0)} out` : "",

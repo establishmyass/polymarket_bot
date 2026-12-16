@@ -566,7 +566,8 @@ async def test_going_live_needs_password_checklist_and_closes_paper_requests(tmp
     async with running(make_settings(tmp_path)) as (_, client):
         csrf = await sign_in(client)
         assert (await client.post("/api/mode", headers=csrf, json={"mode": "live", "password": PASSWORD})).status_code == 409  # no engine
-    async with running(make_settings(tmp_path), trader=True) as (app, client):
+    # The shadow promotion gate has its own tests in test_v030_web_cli.py; this one covers the v0.2 checklist.
+    async with running(make_settings(tmp_path, enforce_shadow_promotion_gate=False), trader=True) as (app, client):
         csrf = await sign_in(client)
         await app.state.rt.db.create_action_request({"id": "a1", "mode": "paper", "kind": "ADD_GAS", "title": "Add POL"})
         assert (await client.post("/api/mode", headers=csrf, json={"mode": "live", "password": "nope"})).status_code == 403

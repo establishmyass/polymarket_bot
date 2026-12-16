@@ -1,8 +1,9 @@
-"""Command line: ``polybot run | doctor | hash-password | init-wallet | render-deploy``.
+"""Command line: ``polybot run | doctor | hash-password | init-wallet | init-session-signer |
+account-status | evaluate | render-deploy``.
 
 ``polybot`` and ``python -m polybot.cli`` share this parser; no subcommand means ``run``.
-Nothing here signs, broadcasts, deploys a wallet or sends a heartbeat: ``init-wallet``
-only writes an encrypted key file on this machine.
+Nothing here signs, broadcasts, deploys a wallet or sends a heartbeat: ``init-wallet`` and
+``init-session-signer`` only write encrypted keys on this machine and print public addresses.
 """
 
 from __future__ import annotations
@@ -10,6 +11,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import getpass
+import json
 import os
 import re
 import shutil
@@ -17,16 +19,27 @@ import sqlite3
 import sys
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pydantic import ValidationError
 
 from polybot.config import Settings, install_log_redaction
-from polybot.models import ComponentHealth, DoctorReport, TradingMode
+from polybot.db import Database
+from polybot.models import (
+    AccountReadiness,
+    ComponentHealth,
+    DoctorReport,
+    PromotionGateReport,
+    TradingMode,
+)
 from polybot.security import (
     check_secret_path,
     hash_password,
     resolve_password_verifier,
 )
+
+if TYPE_CHECKING:
+    from polybot.runtime_settings import RuntimeStore
 
 TEMPLATES = {
     "Caddyfile.template": "Caddyfile",
@@ -41,6 +54,8 @@ DOMAIN = re.compile(
 SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/+-]*$")  # no spaces, quotes, $ or systemd's % specifiers
 IMAGE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$")
 DEFAULT_IMAGE = "localhost/polymarket-bot:latest"
+CAPABILITIES = (("can_buy", "BUY"), ("can_sell", "SELL"), ("can_merge", "MERGE"), ("can_redeem", "REDEEM"),
+                ("can_withdraw", "WITHDRAW"), ("gas_sponsored", "GAS SPONSORED"))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -56,7 +71,13 @@ def build_parser() -> argparse.ArgumentParser:
     wallet = sub.add_parser("init-wallet", aliases=["generate-wallet"], help="create an encrypted wallet key file (explicit opt-in)")
     wallet.add_argument("--keystore", help="key file to create (default: WALLET_KEYSTORE_PATH or DATA_DIR/wallet.json)")
     wallet.add_argument("--password-file", help="passphrase file; created with a random passphrase if missing")
-    wallet.add_argument("--print-private-key", action="store_true", help="also print the private key; only on an offline machine")
+    sub.add_parser("init-session-signer", help="create the CLOB-only session signer, encrypted in DATA_DIR; prints only its address")
+    status = sub.add_parser("account-status", help="show what the trading account can do and the region it trades from")
+    status.add_argument("--offline", action="store_true", help="skip the region check")
+    status.add_argument("--json", action="store_true", help="print the readiness as JSON")
+    evaluate = sub.add_parser("evaluate", aliases=["replay"], help="score stored shadow decisions against the canary promotion gate")
+    evaluate.add_argument("--json", action="store_true", help="print the PromotionGateReport as JSON")
+    evaluate.add_argument("--require-canary-eligible", action="store_true", help="exit 1 unless the canary may be armed")
     render = sub.add_parser("render-deploy", help="render the Caddy and systemd files from .env")
     render.add_argument("--env-file", default=os.environ.get("ENV_FILE", ".env"))
     render.add_argument("--templates", default="deploy", help="directory holding the *.template files")
@@ -90,6 +111,18 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, OSError) as exc:
             print(f"Wallet setup failed ({type(exc).__name__}). Check the file paths and owner-only permissions.", file=sys.stderr)
             return 1
+    if command in ("init-session-signer", "account-status", "evaluate", "replay"):
+        install_log_redaction(settings)
+        os.umask(0o077)  # the database and its WAL files hold keys and trading history
+        try:
+            if command == "init-session-signer":
+                return cmd_init_session_signer(settings)
+            if command == "account-status":
+                return cmd_account_status(settings, offline=args.offline, as_json=args.json)
+            return cmd_evaluate(settings, as_json=args.json, require=args.require_canary_eligible)
+        except (RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
+            print(f"{command} failed: {exc}", file=sys.stderr)
+            return 1
     from polybot.main import serve
 
     serve(settings, debug=getattr(args, "debug", False))
@@ -122,23 +155,147 @@ def cmd_hash_password(args: argparse.Namespace) -> int:
 
 
 def cmd_init_wallet(settings: Settings, args: argparse.Namespace) -> int:
-    from polybot.polymarket.wallet_chain import initialize_wallet, load_wallet
+    from polybot.polymarket.wallet_chain import initialize_wallet
 
     keystore = Path(args.keystore) if args.keystore else settings.keystore_path
     password_file = Path(args.password_file or settings.wallet_password_file.strip() or keystore.with_name("wallet.password"))
     settings.wallet_keystore_path = str(keystore)
     settings.wallet_password_file = str(password_file)
     address = initialize_wallet(settings)
-    groups = " ".join([address[:2], *re.findall(".{1,4}", address[2:])])
     print(f"Created {keystore} (mode 0600), encrypted with the passphrase in {password_file}.")
     print(f"Address: {address}")
-    print(f"         {groups}")
+    print(f"         {_groups(address)}")
     print("Put these in .env, then restart:")
     print(f"  WALLET_KEYSTORE_PATH={keystore}\n  WALLET_PASSWORD_FILE={password_file}\n  POLYMARKET_FUNDER_ADDRESS={address}")
     print("Back up both files. Anyone with both can spend from this wallet.")
-    if args.print_private_key:
-        print(f"Private key (keep it offline): {load_wallet(settings).key.hex()}")
     return 0
+
+
+def _groups(address: str) -> str:
+    return " ".join([address[:2], *re.findall(".{1,4}", address[2:])])
+
+
+def _num(value: float | None, digits: int = 4) -> str:
+    return "—" if value is None else f"{value:.{digits}f}"
+
+
+# --- v0.3 account and promotion ------------------------------------------------------------
+
+
+async def _saved_settings(settings: Settings, db: Database, *, create_secret: bool = False) -> RuntimeStore | None:
+    """What the web panel saved (encrypted) over .env, and the mode a restart would trade in."""
+    from polybot.runtime_settings import RuntimeStore
+    from polybot.security import load_or_create_session_secret
+    from polybot.web.api import startup_mode
+
+    store = None
+    if create_secret or settings.session_secret or settings.session_secret_path.exists():
+        store = RuntimeStore(settings, db, load_or_create_session_secret(settings.session_secret_path, settings.session_secret))
+        await store.load()
+    saved = await db.get_runtime_setting("trading_mode")
+    settings.trading_mode = TradingMode(startup_mode(settings.trading_mode.value, saved))
+    return store
+
+
+def _reader(settings: Settings) -> Database:
+    """Read-only commands may run beside the bot; without a database they read an empty one."""
+    path = settings.db_path if settings.db_path.exists() else ":memory:"
+    return Database(path, paper_starting_balance_usd=settings.paper_starting_balance_usd)
+
+
+async def _init_session_signer(settings: Settings) -> tuple[str, bool]:
+    from polybot.runtime_settings import changes_for
+    from polybot.web.account import new_session_key, signer_address
+    from polybot.web.app import data_lease
+
+    # The lease refuses while the bot runs: it would keep trading on the settings it loaded.
+    async with data_lease(settings) as db:
+        store = await _saved_settings(settings, db, create_secret=True)
+        if address := signer_address(settings):
+            return address, False
+        key, address = new_session_key()
+        await store.save(changes_for(settings, {"session_private_key": key}))
+        return address, True
+
+
+def cmd_init_session_signer(settings: Settings) -> int:
+    from polybot.web.account import SESSION_ONLY
+
+    address, created = asyncio.run(_init_session_signer(settings))
+    print(f"{'Created the' if created else 'This server already has a'} session signer. Its key stays encrypted in {settings.data_path}.")
+    print(f"Session signer: {address}")
+    print(f"                {_groups(address)}")
+    print("Grant it CLOB trading for your Deposit Wallet:")
+    print("  1. On polymarket.com, authorize this address as a CLOB session key for the Deposit Wallet (orders only).")
+    print("  2. In the web console, Wallet > Trading account > Deposit Wallet + Session Key: enter the Deposit Wallet")
+    print("     holder address and record the grant. The engine verifies it before trading.")
+    print(SESSION_ONLY)
+    print("Fund the Deposit Wallet holder address only — NEVER send funds to the Session Signer address.")
+    return 0
+
+
+async def _account_status(settings: Settings, *, offline: bool) -> AccountReadiness:
+    from polybot.web.account import fallback_readiness, signer_address, stored_grant
+    from polybot.web.api import probe
+
+    db = _reader(settings)
+    try:
+        await db.connect()
+        await _saved_settings(settings, db)
+        grant = await stored_grant(db, settings.holder_address, signer_address(settings))
+    finally:
+        await db.close()
+    return fallback_readiness(settings, grant=grant, probe=None if offline else await probe("geoblock", settings))
+
+
+def cmd_account_status(settings: Settings, *, offline: bool, as_json: bool) -> int:
+    from polybot.web.account import REGION_WORDS
+
+    r = asyncio.run(_account_status(settings, offline=offline))
+    if as_json:
+        print(json.dumps({"mode": settings.trading_mode.value, "region": REGION_WORDS[r.geoblock_mode]} | r.model_dump(mode="json"), indent=2))
+        return 0
+    can = " · ".join(f"{label} {'yes' if getattr(r, name) else 'no'}" for name, label in CAPABILITIES)
+    print(f"Mode:       {settings.trading_mode.value}, connection {r.connection_mode.value} ({r.wallet_type.value if r.wallet_type else 'no wallet'})")
+    print(f"Holder:     {r.holder_address or '—'}")
+    print(f"Signer:     {r.signer_address or '—'}{' (never fund this address)' if r.signer_address else ''}")
+    print(f"Region:     {REGION_WORDS[r.geoblock_mode]}{f' ({r.country_code})' if r.country_code else ''}")
+    print(f"Can:        {can}")
+    if g := r.session_grant:
+        print(f"Grant:      {', '.join(g.scopes) or 'no scope'}, valid until {g.valid_until or 'not stated'}, "
+              f"{'verified' if g.verified_at and g.registry_active else 'not verified'}")
+    for reason in r.blocking_reasons:
+        print(f"[block] {reason}")
+    for warning in r.warnings:
+        print(f"[warn]  {warning}")
+    return 0
+
+
+async def _evaluate(settings: Settings) -> PromotionGateReport:
+    from polybot.web.promotion import evaluate_gate
+
+    db = _reader(settings)
+    try:
+        await db.connect()
+        await _saved_settings(settings, db)
+        return await evaluate_gate(db, settings)
+    finally:
+        await db.close()
+
+
+def cmd_evaluate(settings: Settings, *, as_json: bool, require: bool) -> int:
+    r = asyncio.run(_evaluate(settings))
+    if as_json:
+        print(r.model_dump_json(indent=2))
+    else:
+        print(f"Shadow record: {r.cohort_days} day(s), {r.resolved_clusters} resolved cluster(s), {r.simulated_cycles} scan(s)")
+        print(f"Brier: model {_num(r.model_brier)}, market {_num(r.market_brier)}; "
+              f"ΔBS {_num(r.paired_brier_delta)}, 95% upper bound {_num(r.paired_brier_upper_95)}; skill {_num(r.brier_skill_score, 3)}")
+        print(f"Shadow net PnL after fees: {r.shadow_net_pnl_usd:+.2f} USD; 60s markout: {_num(r.avg_markout_60s_bps, 1)} bps")
+        for reason in r.blocking_reasons:
+            print(f"[block] {reason}")
+        print("Eligible for the $100 canary." if r.eligible_for_canary else "Not eligible for the canary yet.")
+    return 1 if require and not r.eligible_for_canary else 0
 
 
 # --- render-deploy -----------------------------------------------------------------------

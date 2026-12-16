@@ -17,24 +17,36 @@ import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 import httpx
 import segno
-from eth_utils import is_checksum_address, to_checksum_address
+from eth_utils import is_address, is_checksum_address, to_checksum_address
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from fastapi.sse import EventSourceResponse
-from pydantic import BaseModel, Field, SecretStr, ValidationError
+from pydantic import AwareDatetime, BaseModel, Field, SecretStr, ValidationError
 
-from polybot.config import SECRET_FIELDS, SLOTS, Settings
+from polybot.config import ACCOUNT_SECRETS, SECRET_FIELDS, SLOTS, Settings
 from polybot.db import Database
 from polybot.llm.base import LLMError, LLMQuotaExceededError
 from polybot.llm.oauth_manager import CLIS, OAuthError, OAuthManager
-from polybot.llm.router import FallbackLLMRouter
-from polybot.models import MarketCandidate, ResearchBundle, TradingMode, utc_now
+from polybot.llm.router import FallbackLLMRouter, build_llm_client
+from polybot.models import (
+    AccountReadiness,
+    BridgeAssetInfo,
+    BridgeDepositInstructions,
+    ConnectionMode,
+    MarketCandidate,
+    PromotionGateReport,
+    ResearchBundle,
+    SessionGrantEvidence,
+    TradingMode,
+    utc_now,
+)
 from polybot.notify.inbox import (
     KNOWN_BLOCKED_CONTRACTS,
     InboxService,
@@ -53,6 +65,22 @@ from polybot.security import (
 )
 from polybot.strategy.engine import WithdrawalExecutionResult
 from polybot.strategy.health import HealthDiagnostics
+from polybot.web.account import (
+    DIRECT,
+    REGION_WORDS,
+    SESSION_ONLY,
+    SPONSORED,
+    V2,
+    direct_deposit,
+    fallback_readiness,
+    has,
+    new_session_key,
+    record_grant,
+    signer_address,
+    stored_grant,
+    verified_holder,
+)
+from polybot.web.promotion import evaluate_gate, record_run
 from polybot.web.stream import (
     DECISION_SQL,
     OPEN_ORDER_STATUSES,
@@ -90,6 +118,15 @@ LOOSER_IF_LOWER = frozenset({
     "llm_price_move_trigger", "scan_interval_seconds",
 })
 PROBES = {"database": "Database", "polygon_rpc": "Polygon RPC", "polymarket": "Polymarket", "geoblock": "Region check"}
+REAL = frozenset({"canary", "live"})  # modes that trade real money
+RISK = {"paper": 0, "shadow": 0, "canary": 1, "live": 2}
+
+
+def startup_mode(env_mode: str, saved: str | None) -> str:
+    """A restart keeps the saved switch unless it risks more real money than .env allows."""
+    if saved is None:
+        return env_mode
+    return saved if RISK.get(saved, 9) <= RISK[env_mode] else "paper"
 
 
 class TradeRefused(Exception):
@@ -170,6 +207,41 @@ class Trader(Protocol):
 
     async def switch_mode(self, mode: str, *, actor: str) -> int: ...
 
+    # Optional (v0.3). The dashboard calls each only when the trader defines it, and falls back
+    # to the database and saved settings when it is missing or returns None. None of them may
+    # return a private key or credential.
+
+    async def inspect_account_readiness(self) -> AccountReadiness | dict[str, Any] | None:
+        """Verified per-operation readiness: session grant, approvals, closed-only flag, region."""
+
+    async def generate_session_signer(self) -> dict[str, Any] | None:
+        """Create the session signer once, or return it: ``{"address", "created"}``."""
+
+    async def verify_session_grant(self, holder: str, signer: str, owner: str) -> SessionGrantEvidence | dict[str, Any] | None:
+        """Read the owner's grant for ``signer`` on ``holder`` from the session registry."""
+
+    async def authorize_session(
+        self, *, owner_credential: SecretStr, holder: str, signer: str, valid_until: datetime,
+    ) -> SessionGrantEvidence | dict[str, Any] | None:
+        """Sign the CLOB-only grant with temporary owner credentials, and keep nothing of them."""
+
+    async def provision_v2_account(self) -> dict[str, Any] | None:
+        """Builder flow: create the dedicated bot Deposit Wallet: ``{"holder_address", "evidence"}``."""
+
+    async def get_bridge_assets(self) -> list[BridgeAssetInfo | dict[str, Any]] | None:
+        """Source chains and tokens the Universal Bridge accepts."""
+
+    async def get_bridge_deposit_instructions(
+        self, holder: str, chain_id: str, token_address: str,
+    ) -> BridgeDepositInstructions | dict[str, Any] | None:
+        """Bridge deposit addresses that deliver to ``holder``, and only to it."""
+
+    async def evaluate_promotion_gate(self) -> PromotionGateReport | dict[str, Any] | None:
+        """The engine's own shadow evaluation, replacing ``web.promotion.evaluate_gate``."""
+
+    async def arm_canary(self, report: PromotionGateReport, *, actor: str) -> int | None:
+        """Enter canary with its hard ceilings. Like ``switch_mode`` it persists the mode and returns closed requests."""
+
 
 async def probe(name: str, settings: Settings, db: Database | None = None, *, timeout: float = 5.0) -> dict[str, Any]:
     """One read-only connection check. Signs nothing and only calls configured URLs."""
@@ -182,11 +254,7 @@ async def probe(name: str, settings: Settings, db: Database | None = None, *, ti
     return {
         "id": name, "name": PROBES[name], "state": state, "detail": detail,
         "ms": round((time.monotonic() - t0) * 1000), "at": time.time(), "testable": True,
-    }
-
-
-def has(secret: SecretStr | None) -> bool:
-    return bool(secret and secret.get_secret_value().strip())
+    } | {k: v for k, v in result.metadata.items() if k in ("blocked", "country")}
 
 
 @dataclass(eq=False)
@@ -228,7 +296,7 @@ class Runtime:
         await store.load()
         env_mode = settings.trading_mode.value
         saved = await db.get_runtime_setting("trading_mode")
-        mode = "live" if env_mode == "live" and saved in (None, "live") else "paper"  # a restart never turns paper into live
+        mode = startup_mode(env_mode, saved)  # a restart never turns paper into real money
         if saved and saved != mode:
             await db.close_open_requests_for_mode_switch(saved, actor="restart", new_mode=mode)
         elif saved != mode:
@@ -269,12 +337,57 @@ class Runtime:
         return self.settings.trading_mode.value
 
     def funding_address(self, wallet: dict[str, Any] | None) -> str | None:
-        if self.mode != "live" or not wallet or not wallet.get("eligibility_verified"):
+        if self.mode not in REAL or not wallet or not wallet.get("eligibility_verified"):
             return None
         address = wallet.get("address") or ""
         if not is_checksum_address(address) or not int(address, 16):
             return None
         return address if address.lower() == self.settings.polymarket_funder_address.lower() else None
+
+    async def deposit_address(self, wallet: dict[str, Any] | None) -> str | None:
+        """Where to send money. A V2 holder shows in every mode once the engine verified it."""
+        s = self.settings
+        if s.connection_mode not in V2:
+            return self.funding_address(wallet)
+        holder = s.holder_address
+        if not holder or holder.lower() == signer_address(s).lower():  # never the signer
+            return None
+        return holder if await verified_holder(self.db, holder) else None
+
+    async def ask(self, name: str, *args: Any, **kwargs: Any) -> Any:
+        """Call an optional ``Trader`` method; None without an engine or when it predates it."""
+        fn = getattr(self.trader, name, None)
+        return await fn(*args, **kwargs) if fn else None
+
+    async def readiness(self) -> tuple[AccountReadiness, bool]:
+        """The engine's verified readiness, else what configuration and recorded evidence show."""
+        found = await self.ask("inspect_account_readiness")
+        if found:
+            return AccountReadiness.model_validate(found), True
+        s = self.settings
+        grant = await stored_grant(self.db, s.holder_address, signer_address(s))
+        return fallback_readiness(s, grant=grant, probe=self.probes.get("geoblock")), False
+
+    async def promotion_report(self) -> PromotionGateReport:
+        found = await self.ask("evaluate_promotion_gate")
+        return PromotionGateReport.model_validate(found) if found else await evaluate_gate(self.db, self.settings)
+
+    def withdraw_block(self) -> str | None:
+        """Refusals the configuration alone decides; the page hides Send for these."""
+        if self.mode == "shadow":
+            return "Shadow mode records decisions without moving money. Switch to paper to practise a withdrawal."
+        if self.settings.connection_mode == ConnectionMode.SESSION_KEY:
+            return SESSION_ONLY
+        return None
+
+    async def withdraw_refusal(self) -> str | None:
+        if block := self.withdraw_block():
+            return block
+        if self.mode in REAL:
+            found = await self.ask("inspect_account_readiness")
+            if found and not AccountReadiness.model_validate(found).can_withdraw:
+                return "The engine reports that this account cannot withdraw."
+        return None
 
     def changed(self, *names: str) -> None:
         self.hub.changed(*names)
@@ -360,7 +473,7 @@ class Runtime:
             except Exception as exc:
                 log.exception("Cancelling orders failed")
                 return [{"id": o["id"], "reason": f"the exchange did not answer ({type(exc).__name__})"} for o in orders]
-        if self.mode == "live":
+        if self.mode in REAL:
             return [{"id": o["id"], "reason": "not connected to the exchange, so it is still open there"} for o in orders]
         for o in orders:
             await self.db.update_order_status(o["id"], "cancelled", reason="cancelled from the dashboard")
@@ -551,7 +664,7 @@ class PasswordBody(BaseModel):
 @private.post("/control/resume")
 async def resume(request: Request, user: User, rt: RT, body: PasswordBody | None = None) -> dict[str, Any]:
     current = await rt.db.get_engine_state()
-    if rt.mode == "live" and current["state"] == "stopped":
+    if rt.mode in REAL and current["state"] == "stopped":
         await rt.require_password(request, user.username, body.password if body else "", wrong="That password is not right. Trading is still stopped.")
     return await set_state(rt, "running", "", user.username, expected=current)
 
@@ -678,6 +791,22 @@ async def decision(did: int, rt: RT) -> dict[str, Any]:
     row = rows[0]
     trace = loads(row["trace_json"], {})
     rationale = loads(row["rationale_json"], {})
+    summary = decision_summary(row)
+    ensemble = loads(row["ensemble_json"], {})
+    votes = ensemble.get("role_votes") or []
+    rules = await rt.rows(
+        "SELECT oracle_kind, dispute_hazard FROM market_rule_versions WHERE market_id = ? AND rules_hash = ?",
+        row["market_id"], row["rules_hash"],
+    )
+    rules = rules[0] if rules else trace.get("rules") or {}
+    scoring = await rt.rows(
+        "SELECT k.is_scoring FROM order_markouts k JOIN orders o ON o.id = k.order_id "
+        "WHERE o.decision_id = ? AND o.mode = ? AND k.is_scoring IS NOT NULL ORDER BY k.recorded_at DESC LIMIT 1",
+        did, rt.mode,
+    )
+
+    def own(p_yes: float | None) -> float | None:
+        return None if p_yes is None else (1 - p_yes if summary["side"] == "NO" else p_yes)
     orders = await rt.rows(
         "SELECT id, side, outcome, price, requested_size AS size, filled_size AS filled, status, created_at "
         "FROM orders WHERE decision_id = ? AND mode = ? ORDER BY created_at", did, rt.mode,
@@ -686,7 +815,25 @@ async def decision(did: int, rt: RT) -> dict[str, Any]:
         "SELECT id, outcome, shares, avg_entry_price AS entry, status, realized_pnl_usd AS realized, opened_at, closed_at "
         "FROM positions WHERE decision_id = ? AND mode = ? ORDER BY opened_at", did, rt.mode,
     )
-    return decision_summary(row) | {
+    mid = ensemble.get("p_market_mid")
+    return summary | {
+        "rules": {
+            "hash": row["rules_hash"] or rules.get("rules_hash", ""),
+            "oracle_kind": rules.get("oracle_kind"), "dispute_hazard": rules.get("dispute_hazard"),
+        },
+        "votes": votes,
+        "ensemble": {
+            "disagreement": row["disagreement_std"], "uncertainty": ensemble.get("uncertainty_band"),
+            "haircut": ensemble.get("dispute_haircut"),
+        },
+        # All for the side the bot would buy, like the rest of the inspector.
+        "waterfall": {
+            "mid": summary["mid"] if mid is None else own(mid), "extremized": own(row["p_extremized"]),
+            "blended": own(row["p_blended"]), "quote": summary["ask"],
+        },
+        "llm_action": trace.get("llm_action") or (votes[0].get("recommended_action") if votes else None),
+        "engine_action": row["recommended_action"],
+        "maker_scoring": bool(scoring[0]["is_scoring"]) if scoring else None,
         "rationale": rationale if isinstance(rationale, dict) else {},
         "sources": loads(row["sources_json"], []),
         "kelly": trace.get("kelly") or {},
@@ -744,8 +891,12 @@ class DraftBody(BaseModel):
 
 
 @private.post("/withdrawals")
+@private.post("/wallet/withdraw")
 async def draft_withdrawal(body: DraftBody, user: User, rt: RT) -> dict[str, Any]:
     """Check the address and amount, and save exactly what would be sent, for review."""
+    if refusal := await rt.withdraw_refusal():
+        raise HTTPException(403, refusal)
+    real = rt.mode in REAL
     to = body.to.strip()
     if not ADDRESS_RE.match(to):
         raise HTTPException(422, "That is not a Polygon address. It starts with 0x and has 40 more letters and digits.")
@@ -757,15 +908,16 @@ async def draft_withdrawal(body: DraftBody, user: User, rt: RT) -> dict[str, Any
     if int(digits, 16) == 0:
         raise HTTPException(422, "That is the zero address. Anything sent there is lost for good.")
     live = await rt.trader.wallet() if rt.trader else None
-    if rt.mode == "live" and live is None:
+    if real and live is None:
         raise HTTPException(503, NO_ENGINE)
-    own = {a.lower() for a in (rt.settings.polymarket_funder_address, (live or {}).get("address"), (live or {}).get("signer")) if a}
+    own = {a.lower() for a in (rt.settings.polymarket_funder_address, rt.settings.holder_address, signer_address(rt.settings),
+                               (live or {}).get("address"), (live or {}).get("signer")) if a}
     if to.lower() in own:
         raise HTTPException(422, "That is the bot's own address.")
     if to.lower() in KNOWN_BLOCKED_CONTRACTS:
         raise HTTPException(422, "That is a Polymarket or token contract, not a wallet. Anything sent there is lost.")
-    if rt.mode == "paper":
-        available = Decimal(str((await rt.db.get_account("paper"))["cash_usd"]))
+    if not real:
+        available = Decimal(str((await rt.db.get_account(rt.mode))["cash_usd"]))
     else:
         available = Decimal(str(live.get("pusd") or 0)) + Decimal(str(live.get("usdce") or 0))
     if body.amount > available:
@@ -784,17 +936,20 @@ async def draft_withdrawal(body: DraftBody, user: User, rt: RT) -> dict[str, Any
         else {"ok": False, "text": "First time sending to this address"},
         {"ok": True, "text": f"Balance covers it: {available:.2f} available"},
     ]
-    if rt.mode == "live":
+    if real:
         pol = float(live.get("pol") or 0)
-        checks.append({"ok": pol >= rt.settings.min_pol_gas, "text": f"Gas: {pol:.2f} POL" + ("" if pol >= rt.settings.min_pol_gas else f", below the {rt.settings.min_pol_gas} you set")})
+        if live.get("wallet_type") in SPONSORED:
+            checks.append({"ok": True, "text": "Gas is sponsored for this wallet, so no POL is needed"})
+        else:
+            checks.append({"ok": pol >= rt.settings.min_pol_gas, "text": f"Gas: {pol:.2f} POL" + ("" if pol >= rt.settings.min_pol_gas else f", below the {rt.settings.min_pol_gas} you set")})
         checks += await rt.trader.check_destination(to)
     else:
         checks.append({"ok": True, "text": "Paper mode: nothing leaves a real wallet"})
     try:
         record = await request_withdrawal(
-            rt.db, TradingMode(rt.mode), live["address"] if rt.mode == "live" else "paper",
+            rt.db, TradingMode(rt.mode), live["address"] if real else "paper",
             body.amount, to, actor=user.username, action_request_id=body.action_id,
-            token_symbol="USDC.e" if rt.mode == "live" else "pUSD",
+            token_symbol="USDC.e" if real else "pUSD",
             checks={"items": checks, "channel": "dashboard"}, ttl_minutes=WITHDRAWAL_TTL_MINUTES,
         )
     except (ValueError, KeyError):
@@ -816,12 +971,17 @@ async def own_withdrawal(rt: Runtime, wid: str) -> dict[str, Any]:
 @private.post("/withdrawals/{wid}/confirm")
 async def confirm_withdrawal(wid: str, request: Request, user: User, rt: RT, body: PasswordBody | None = None) -> dict[str, Any]:
     w = await own_withdrawal(rt, wid)
-    live = rt.mode == "live"
+    live = rt.mode in REAL
     async def reauthenticate() -> None:
         await rt.require_password(request, user.username, body.password if body else "", wrong="That password is not right. Nothing was sent.")
         if not rt.sessions.is_session_active(user.session_id):
             raise HTTPException(401, "Sign in to continue.")
         rt.need_trader()
+
+    if refusal := await rt.withdraw_refusal():  # the connection may have changed since the draft
+        raise HTTPException(403, refusal)
+    if rt.mode == "canary":  # the inbox asks for the password itself only in live
+        await reauthenticate()
 
     async def execute(claimed: dict[str, Any]) -> WithdrawalExecutionResult:
         if not live:
@@ -857,7 +1017,7 @@ async def reject_withdrawal(wid: str, user: User, rt: RT) -> dict[str, Any]:
 
 
 async def confirm_live(rt: Runtime, request: Request, user: SessionRecord, password: str) -> None:
-    if rt.mode == "live":
+    if rt.mode in REAL:
         await rt.require_password(request, user.username, password)
         if not rt.sessions.is_session_active(user.session_id):
             raise HTTPException(401, "Sign in to continue.")
@@ -869,7 +1029,7 @@ async def init_wallet(rt: RT, request: Request, user: User, body: PasswordBody |
     settings = rt.settings
     if settings.polymarket_private_key or settings.keystore_path.exists():
         raise HTTPException(409, "A wallet already exists. Nothing changed.")
-    if rt.mode == "live":
+    if rt.mode in REAL:
         raise HTTPException(409, "Switch to paper before creating a new wallet.")
     try:
         address = await asyncio.to_thread(initialize_wallet, settings)
@@ -887,9 +1047,9 @@ async def init_wallet(rt: RT, request: Request, user: User, body: PasswordBody |
 @private.get("/wallet/qr.svg")
 async def wallet_qr(rt: RT, expected: str | None = Query(None, alias="for")) -> Response:
     live = await rt.trader.wallet() if rt.trader else None
-    address = rt.funding_address(live)
+    address = await rt.deposit_address(live)
     if not address or expected and expected != address:
-        raise HTTPException(409, "Verify the live funding holder before requesting a deposit code.")
+        raise HTTPException(409, "Verify the funding holder before requesting a deposit code.")
     out = io.BytesIO()
     # light="#fff": segno's default transparent background vanishes on a dark page.
     segno.make(address, error="m").save(out, kind="svg", light="#fff", dark="#000", border=4, scale=4, xmldecl=False)
@@ -995,7 +1155,7 @@ async def oauth_action(
 
 
 class AITestBody(BaseModel):
-    slot: Literal["primary", "fallback"] = "primary"
+    slot: Literal["primary", "fallback", "tertiary"] = "primary"
 
 
 @router.post("/ai/test")
@@ -1010,6 +1170,13 @@ async def test_ai(body: AITestBody, user: User, rt: RT) -> dict[str, Any]:
         mode = rt.mode
         live_router = getattr(rt.trader, "llm_router", None)
         router = live_router or FallbackLLMRouter.from_settings(rt.settings, db=rt.db)
+        own = None
+        client = getattr(router, slot, None)
+        if client is None:  # a router may hold fewer slots than are saved: test this one alone
+            config = rt.settings.ai_provider(slot)
+            client = own = build_llm_client(
+                config.provider, settings=rt.settings.model_copy(update={"fallback": config}), is_fallback=True,
+            )
         market = MarketCandidate(
             market_id="test", condition_id="test", slug="test", question="Will a fair coin land heads?",
             yes_token_id="yes", no_token_id="no", yes_price=0.5, no_price=0.5,
@@ -1018,7 +1185,7 @@ async def test_ai(body: AITestBody, user: User, rt: RT) -> dict[str, Any]:
         try:
             await router.check_quota()
             async with asyncio.timeout(rt.settings.llm_timeout_seconds):
-                result = await getattr(router, slot).forecast(market, ResearchBundle(query=market.question))
+                result = await client.forecast(market, ResearchBundle(query=market.question))
         except LLMQuotaExceededError as exc:
             raise HTTPException(429, str(exc)) from None
         except (LLMError, httpx.HTTPError, TimeoutError, ValueError, RuntimeError):
@@ -1026,6 +1193,8 @@ async def test_ai(body: AITestBody, user: User, rt: RT) -> dict[str, Any]:
         finally:
             if live_router is None:
                 await router.aclose()
+            if own is not None:
+                await own.aclose()
         latency = round((time.monotonic() - start) * 1000)
         key = f"ai_tests:{mode}:{utc_now().date()}"
         spend, calls = await rt.db.get_runtime_setting(key, [0.0, 0])
@@ -1043,23 +1212,34 @@ class ModeBody(BaseModel):
     password: str = Field("", max_length=1024)
 
 
+async def gate_real_money(rt: Runtime, new: str) -> PromotionGateReport:
+    """Canary and live need the shadow evidence, unless you turned the gate off, and every go-live check."""
+    report = await rt.promotion_report()
+    await record_run(rt.db, rt.mode, report)
+    if rt.settings.enforce_shadow_promotion_gate and not report.eligible_for_canary:
+        raise HTTPException(409, "The shadow promotion gate is not met. " + " ".join(report.blocking_reasons))
+    failed = [c["label"] for c in await rt.golive() if not c.get("ok")]
+    if failed:
+        raise HTTPException(409, f"Not ready for {new} trading: " + "; ".join(failed) + ".")
+    return report
+
+
 @private.post("/mode")
 async def switch_mode(body: ModeBody, request: Request, user: User, rt: RT) -> dict[str, Any]:
     new, old = body.mode.value, rt.mode
     if new == old:
         return {"mode": new, "closed_requests": 0}
     await rt.require_password(request, user.username, body.password, wrong="That password is not right. The mode did not change.")
-    if new == "live":
-        failed = [c["label"] for c in await rt.golive() if not c.get("ok")]
-        if failed:
-            raise HTTPException(409, "Not ready for live trading: " + "; ".join(failed) + ".")
+    report = await gate_real_money(rt, new) if new in REAL else None
     async with rt.hub.snapshot_lock:
         if not rt.sessions.is_session_active(user.session_id):
             raise HTTPException(401, "Sign in to continue.")
-        if rt.trader is not None:
-            closed = await rt.trader.switch_mode(new, actor=user.username)
-        else:
-            closed = await rt.db.close_open_requests_for_mode_switch(old, actor=user.username, new_mode=new)
+        closed = await rt.ask("arm_canary", report, actor=user.username) if new == "canary" else None
+        if closed is None:
+            closed = (
+                await rt.trader.switch_mode(new, actor=user.username) if rt.trader is not None
+                else await rt.db.close_open_requests_for_mode_switch(old, actor=user.username, new_mode=new)
+            )
         rt.settings.trading_mode = TradingMode(new)
     await rt.log(f"Switched from {old} to {new}; closed {closed} open request(s)", actor=user.username, level="warning")
     rt.changed(*rt.hub.slices)
@@ -1081,6 +1261,232 @@ async def test_connection(body: TestBody, user: User, rt: RT) -> dict[str, Any]:
     await rt.log(f"Tested {result['name']}: {result['state']}", actor=user.username, detail=result.get("detail", ""))
     rt.changed("health")
     return result
+
+
+# --- V2 account, session signer and Universal Bridge ---------------------------------------
+
+
+async def account_view(rt: Runtime) -> dict[str, Any]:
+    """Public addresses, which credentials are saved, and readiness. Never a key or secret."""
+    s = rt.settings
+    readiness, verified = await rt.readiness()
+    probe = rt.probes.get("geoblock") or {}
+    return {
+        "mode": rt.mode,
+        "connection_mode": s.connection_mode.value,
+        "holder_address": s.holder_address,
+        "owner_address": s.owner_address,
+        "signer_address": readiness.signer_address or signer_address(s),
+        "relayer_api_key_address": s.relayer_api_key_address,
+        "builder_code": s.builder_code,
+        "configured": {name: has(getattr(s, name)) for name in sorted(ACCOUNT_SECRETS)},
+        "readiness": readiness.model_dump(mode="json"),
+        "verified": verified,
+        "deposit_address": await rt.deposit_address(await rt.trader.wallet() if rt.trader else None),
+        "withdraw_blocked": await rt.withdraw_refusal(),
+        "region": {
+            "mode": readiness.geoblock_mode.value, "label": REGION_WORDS[readiness.geoblock_mode],
+            "country": readiness.country_code, "checked_at": probe.get("at"),
+        },
+    }
+
+
+def same(evidence: SessionGrantEvidence, holder: str, signer: str) -> SessionGrantEvidence:
+    if evidence.holder_address.lower() != holder.lower() or evidence.signer_address.lower() != signer.lower():
+        raise HTTPException(502, "The engine answered for a different holder or signer. Nothing was recorded.")
+    return evidence
+
+
+@private.get("/account")
+async def account(rt: RT) -> dict[str, Any]:
+    return await account_view(rt)
+
+
+@private.post("/account/session-signer")
+async def session_signer(user: User, rt: RT) -> dict[str, Any]:
+    """Create the signer once, or show it. Only its public address ever leaves the server."""
+    found = await rt.ask("generate_session_signer") or {}
+    address, created = found.get("address") or signer_address(rt.settings), bool(found.get("created"))
+    if not address:
+        key, address = new_session_key()
+        try:
+            updates = changes_for(rt.settings, {"session_private_key": key})
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+        await rt.store.save(updates)
+        if rt.trader is not None:
+            await rt.trader.settings_changed(updates)
+        created = True
+    if not is_address(address):
+        raise HTTPException(502, "The engine returned no valid signer address.")
+    if created:
+        await rt.log("Created the session signer", actor=user.username, address=address)
+        rt.changed("wallet", "health")
+    return {"address": to_checksum_address(address), "created": created}
+
+
+class VerifyBody(BaseModel, extra="forbid"):
+    holder_address: str = Field(max_length=100)
+    owner_address: str = Field("", max_length=100)
+    valid_until: AwareDatetime | None = None
+
+
+@private.post("/account/verify")
+async def verify_account(body: VerifyBody, user: User, rt: RT) -> dict[str, Any]:
+    """Save the Deposit Wallet and record its owner's grant. Only the engine can verify it on-chain."""
+    s = rt.settings
+    signer = signer_address(s)
+    if not signer:
+        raise HTTPException(409, "Generate the session signer first.")
+    try:
+        updates = changes_for(s, {"holder_address": body.holder_address.strip(), "owner_address": body.owner_address.strip()})
+    except ValidationError:
+        raise HTTPException(422, "Enter Polygon addresses.") from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+    holder, owner = updates.get("holder_address", s.holder_address), updates.get("owner_address", s.owner_address)
+    if not holder:
+        raise HTTPException(422, "Enter the Deposit Wallet holder address.")
+    if holder.lower() == signer.lower():
+        raise HTTPException(422, "That is the session signer. The holder is the Deposit Wallet that keeps the money.")
+    if updates:
+        await rt.store.save(updates)
+        if rt.trader is not None:
+            await rt.trader.settings_changed(updates)
+    found = await rt.ask("verify_session_grant", holder, signer, owner)
+    evidence = same(SessionGrantEvidence.model_validate(found), holder, signer) if found else SessionGrantEvidence(
+        holder_address=holder, signer_address=signer, owner_address=owner, scopes=("clob",), valid_until=body.valid_until,
+    )
+    await record_grant(rt.db, s, evidence)
+    verified = bool(evidence.verified_at and evidence.registry_active)
+    await rt.log("Verified the session grant" if verified else "Recorded an unverified session grant", actor=user.username, holder=holder)
+    rt.changed("wallet", "health")
+    return await account_view(rt)
+
+
+class AuthorizeBody(PasswordBody, extra="forbid"):
+    owner_credential: SecretStr = Field(min_length=1, max_length=16384)
+    valid_days: int = Field(30, ge=1, le=365)
+
+
+@private.post("/account/authorize-session")
+async def authorize_session(body: AuthorizeBody, request: Request, user: User, rt: RT) -> dict[str, Any]:
+    """One-step owner grant: the engine signs with the temporary owner credentials and keeps nothing."""
+    await rt.require_password(request, user.username, body.password, wrong="That password is not right. Nothing was signed.")
+    s, signer = rt.settings, signer_address(rt.settings)
+    if not (s.holder_address and signer):
+        raise HTTPException(409, "Enter the Deposit Wallet holder and generate the session signer first.")
+    if getattr(rt.trader, "authorize_session", None) is None:
+        raise HTTPException(503, NO_ENGINE)
+    until = utc_now() + timedelta(days=body.valid_days)
+    found = await rt.ask("authorize_session", owner_credential=body.owner_credential, holder=s.holder_address, signer=signer, valid_until=until)
+    if not found:
+        raise HTTPException(502, "The engine did not return a grant. Nothing was recorded.")
+    await record_grant(rt.db, s, same(SessionGrantEvidence.model_validate(found), s.holder_address, signer))
+    await rt.log("Authorized the session signer for CLOB trading", actor=user.username, holder=s.holder_address, days=body.valid_days)
+    rt.changed("wallet", "health")
+    return await account_view(rt)
+
+
+@private.post("/account/provision")
+async def provision_account(user: User, rt: RT) -> dict[str, Any]:
+    """Builder flow: the engine creates the dedicated bot Deposit Wallet."""
+    s = rt.settings
+    if s.connection_mode != ConnectionMode.BUILDER_BOT:
+        raise HTTPException(409, "Choose the Builder bot connection and save it first.")
+    if not all(has(getattr(s, f"builder_api_{k}")) for k in ("key", "secret", "passphrase")):
+        raise HTTPException(409, "Save the Builder API key, secret and passphrase first.")
+    if rt.mode in REAL:
+        raise HTTPException(409, "Switch to paper before changing wallet identity.")
+    if getattr(rt.trader, "provision_v2_account", None) is None:
+        raise HTTPException(503, NO_ENGINE)
+    found = await rt.ask("provision_v2_account") or {}
+    holder = found.get("holder_address") or ""
+    if not is_address(holder) or holder.lower() == signer_address(s).lower():
+        raise HTTPException(502, "The engine returned no usable Deposit Wallet address.")
+    try:
+        updates = changes_for(s, {"holder_address": holder})
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    if updates:
+        await rt.store.save(updates)
+        await rt.trader.settings_changed(updates)
+    if found.get("evidence"):
+        evidence = SessionGrantEvidence.model_validate(found["evidence"])
+        await record_grant(rt.db, s, same(evidence, s.holder_address, evidence.signer_address))
+    await rt.log("Provisioned the bot Deposit Wallet", actor=user.username, holder=s.holder_address)
+    rt.changed("wallet", "health")
+    return await account_view(rt)
+
+
+@private.get("/account/bridge/assets")
+async def bridge_assets(rt: RT) -> dict[str, Any]:
+    found = await rt.ask("get_bridge_assets")
+    assets = [BridgeAssetInfo.model_validate(a) for a in found] if found else list(DIRECT)
+    return {
+        "assets": [a.model_dump(mode="json") for a in assets],
+        "source": "bridge" if found else "built-in",
+        "holder_address": await rt.deposit_address(await rt.trader.wallet() if rt.trader else None),
+    }
+
+
+class BridgeBody(BaseModel, extra="forbid"):
+    chain_id: str = Field(max_length=32, pattern=r"^[0-9A-Za-z_-]+$")
+    token_address: str = Field(max_length=100)
+
+
+@private.post("/account/bridge/deposit")
+async def bridge_deposit(body: BridgeBody, rt: RT) -> dict[str, Any]:
+    """Where each source token goes so it arrives at the verified holder, and never the signer."""
+    holder = await rt.deposit_address(await rt.trader.wallet() if rt.trader else None)
+    if not holder:
+        raise HTTPException(409, "Verify the Deposit Wallet holder before funding it.")
+    if direct_deposit(body.chain_id, body.token_address):
+        found = BridgeDepositInstructions(
+            holder_address=holder, addresses={body.chain_id: holder},
+            note="Polygon pUSD and USDC.e go straight to the holder. No bridge is needed.",
+        )
+    else:
+        if getattr(rt.trader, "get_bridge_deposit_instructions", None) is None:
+            raise HTTPException(503, "Cross-chain deposit addresses come from the Universal Bridge, which needs the trading engine running.")
+        answer = await rt.ask("get_bridge_deposit_instructions", holder, body.chain_id, body.token_address)
+        if not answer:
+            raise HTTPException(502, "The bridge did not return a deposit address.")
+        found = BridgeDepositInstructions.model_validate(answer)
+    signer = signer_address(rt.settings).lower()
+    if found.holder_address.lower() != holder.lower() or signer and signer in {a.lower() for a in found.addresses.values()}:
+        raise HTTPException(502, "The bridge answered for a different address. Nothing is shown.")
+    return found.model_dump(mode="json")
+
+
+# --- Shadow to canary promotion ------------------------------------------------------------
+
+
+@private.get("/promotion/status")
+async def promotion_status(rt: RT) -> dict[str, Any]:
+    s = rt.settings
+    report = await rt.promotion_report()
+    nav = await rt.db.get_daily_nav_risk_metrics(rt.mode)
+    golive = await rt.golive()
+    return {
+        "mode": rt.mode,
+        "report": report.model_dump(mode="json"),
+        "enforced": s.enforce_shadow_promotion_gate,
+        "targets": {"clusters": s.promotion_min_resolved_clusters, "days": s.promotion_min_shadow_days},
+        "nav": {
+            "daily_pnl": nav["daily_pnl_usd"], "drawdown": nav["peak_drawdown_usd"], "nav": nav["current_nav_usd"],
+            "checkpointed": nav["has_checkpoint"], "loss_cap": s.canary_daily_loss_limit_usd,
+            "drawdown_cap": s.canary_max_drawdown_usd,
+        },
+        "canary": {"bankroll": s.canary_max_bankroll_usd, "order_risk": s.canary_max_order_risk_usd},
+        "golive": golive,
+        "can_arm": (report.eligible_for_canary or not s.enforce_shadow_promotion_gate) and all(c.get("ok") for c in golive),
+    }
+
+
+@private.post("/promotion/arm-canary")
+async def arm_canary(request: Request, user: User, rt: RT, body: PasswordBody | None = None) -> dict[str, Any]:
+    return await switch_mode(ModeBody(mode=TradingMode.CANARY, password=body.password if body else ""), request, user, rt)
 
 
 router.include_router(private)

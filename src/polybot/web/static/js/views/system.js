@@ -1,14 +1,21 @@
 import * as api from "../api.js";
 import { now } from "../clock.js";
-import { band } from "../components/header.js";
+import { band, real } from "../components/header.js";
 import { providers } from "../components/providers.js";
 import { closeSheet, h, sheet, stamp, sync } from "../dom.js";
-import { money, qty, span, words } from "../format.js";
+import { gain, money, qty, span, words } from "../format.js";
 import { on, state } from "../state.js";
 import { meter } from "./desk.js";
 
 const WORD = { ok: "Working", warn: "Degraded", fail: "Failing", off: "Off", unknown: "Not checked" };
 const LEVELS = { "": "All", info: "Info and worse", warning: "Warnings and errors", error: "Errors only" };
+const MODES = {
+  paper: ["Paper", "Switch to paper…", "Simulated money at live prices. Nothing is sent to the exchange."],
+  shadow: ["Shadow", "Switch to shadow…", "Live prices and recorded decisions; no orders are sent. Shadow results feed the promotion gate."],
+  canary: ["$100 Canary", "Arm $100 canary…", "Real money inside the canary caps."],
+  live: ["Live", "Switch to live…", "Trading with real money."],
+};
+const RISK = { paper: 0, shadow: 0, canary: 1, live: 2 };
 /** Settings in the order and words the page shows them. Fractions stay fractions: 0.06 is 6%. */
 const LABELS = {
   paper_starting_balance_usd: ["Starting paper balance", "USD, before the first order or withdrawal"],
@@ -59,7 +66,7 @@ const LABELS = {
 };
 
 function confirmLive(title, error, run) {
-  if (state.engine?.mode !== "live") {
+  if (!real(state.engine?.mode)) {
     run("").catch((err) => { error.textContent = err.message; });
     return;
   }
@@ -88,7 +95,7 @@ function connections(root, settings, title, fields) {
         form.append(h("label.check", {}, control, label));
         read[name] = () => control.checked === value ? undefined : control.checked;
       } else {
-        const control = h("input", { id, type: secret ? "password" : "text", value: value ?? "", maxlength: 8192,
+        const control = h("input", { id, type: secret ? "password" : "text", value: value ?? "", maxlength: 8192, inputmode: typeof value === "number" ? "decimal" : null,
           placeholder: secret?.masked, spellcheck: "false", autocomplete: secret ? "new-password" : "off" });
         form.append(h("div.field", {}, h("label", { for: id }, label), control));
         const clear = h("input", { type: "checkbox", onchange: () => {
@@ -96,8 +103,10 @@ function connections(root, settings, title, fields) {
           if (clear.checked) control.value = "";
         } });
         if (secret?.configured) form.append(h("label.check", {}, clear, `Clear saved ${label}`));
-        read[name] = () => clear.checked ? "" : secret ? control.value.trim() || undefined
-          : control.value.trim() === value ? undefined : control.value.trim();
+        read[name] = () => {
+          const v = control.value.trim();
+          return clear.checked ? "" : secret ? v || undefined : v === String(value ?? "") ? undefined : typeof value === "number" ? Number(v) : v;
+        };
       }
     }
     form.append(h("div.actions", {}, save), saved, error);
@@ -127,6 +136,10 @@ function connections(root, settings, title, fields) {
 export function system(root) {
   const checks = h("div.rows"), ai = h("div.meters"), aiNote = h("p.dim");
   const mode = h("div"), golive = h("ul.checks"), record = h("p");
+  const gateFigures = h("tbody"), gateNav = h("div.meters"), navNote = h("p.dim"), gateChecks = h("ul.checks"), gateNote = h("p.dim"), gateError = h("p.error", { role: "alert" });
+  const arm = h("button.primary", { type: "button", onclick: () => switchTo("canary") }, MODES.canary[1]);
+  const recheck = h("button.quiet", { type: "button", onclick: () => loadGate() }, "Check again");
+  let gate; // the last promotion status; read by the mode buttons too
   const form = h("form.settings"), formError = h("p.error", { role: "alert" }), saved = h("p.dim", { role: "status" }), readonly = h("dl.readonly");
   const log = h("ol.log"), logError = h("p.error", { role: "alert" }), user = h("p"), outError = h("p.error", { role: "alert" });
   const levels = h("select", { id: "log-level" }, Object.entries(LEVELS).map(([v, t]) => h("option", { value: v }, t)));
@@ -138,18 +151,20 @@ export function system(root) {
     h("div.full.config-grid", {}, research, notifications, wallet),
     h("section.wide", {}, h("h2", {}, "Connections"), checks),
     h("section", {}, h("h2", {}, "AI usage today"), ai, aiNote),
-    h("section", {}, h("h2", {}, "Trading mode"), mode, h("h3", {}, "Before going live"), golive, h("h3", {}, "Paper record"), record),
+    h("section", {}, h("h2", {}, "Trading mode"), mode, h("h3", {}, "Before trading real money"), golive, h("h3", {}, "Paper record"), record),
+    h("section.wide.gate", {}, h("h2", {}, "Promotion gate: shadow to canary"), gateNote, h("table", {}, gateFigures),
+      h("h3", {}, "Today’s NAV, UTC and flow-adjusted"), navNote, gateNav, h("h3", {}, "What still blocks promotion"), gateChecks,
+      h("div.actions", {}, arm, recheck), gateError),
     h("section.wide", {}, h("h2", {}, "Risk Guardrails & Strategy"), form, formError, saved, h("h3", {}, "Deployment"), readonly),
     h("section", {}, h("h2", {}, "Event log"), h("label", { for: "log-level" }, "Show"), levels, logError, log, h("div.actions", {}, older)),
     h("section", {}, h("h2", {}, "This browser"), h("label", { for: "theme" }, "Colours"), theme, user,
       h("div.actions", {}, h("button.quiet", { type: "button", onclick: () => api.logout().catch((err) => { outError.textContent = err.message; }) }, "Sign out")), outError));
 
   // Built once and updated in place: the engine slice arrives every 15 s and must not steal focus.
-  const modeText = h("p"), envNote = h("p.flag", {}, "TRADING_MODE in .env is paper, so a restart returns to paper.");
-  const toLive = h("button.quiet", { type: "button", onclick: () => switchTo("live") }, "Switch to live…");
-  const toPaper = h("button.quiet", { type: "button", onclick: () => switchTo("paper") }, "Switch to paper…");
-  const notReady = h("p.dim", {}, "Every item below must pass first.");
-  mode.append(modeText, envNote, h("div.actions", {}, toLive, toPaper), notReady);
+  const modeText = h("p"), envNote = h("p.flag");
+  const to = Object.fromEntries(Object.entries(MODES).map(([m, [, label]]) => [m, h("button.quiet", { type: "button", onclick: () => switchTo(m) }, label)]));
+  const notReady = h("p.dim", {}, "Canary and live need the promotion gate and every item below to pass first.");
+  mode.append(modeText, envNote, h("div.actions", {}, Object.values(to)), notReady);
   on("health", (hl) => {
     sync(checks, hl.checks, (c) => c.id, check);
     const a = hl.ai;
@@ -169,20 +184,69 @@ export function system(root) {
   function drawMode() {
     const e = state.engine, hl = state.health;
     if (!e || !hl) return;
-    const live = e.mode === "live", ready = hl.golive.every((c) => c.ok);
-    modeText.replaceChildren(h("b", {}, live ? "Live. " : "Paper. "), live ? "Trading with real money." : "Simulated money at live prices. Nothing is sent to the exchange.");
-    envNote.hidden = !(live && e.env_mode === "paper");
-    toLive.hidden = live;
-    toLive.disabled = !ready;
-    toPaper.hidden = !live;
-    notReady.hidden = live || ready;
+    const [name, , about] = MODES[e.mode] ?? MODES.paper, ready = gate ? gate.can_arm : hl.golive.every((c) => c.ok);
+    modeText.replaceChildren(h("b", {}, `${name}. `), about);
+    // A restart never raises the risk above TRADING_MODE in .env (startup_mode on the server).
+    envNote.hidden = !(RISK[e.mode] > RISK[e.env_mode]);
+    envNote.textContent = `TRADING_MODE in .env is ${e.env_mode}, so a restart returns to paper.`;
+    for (const [m, b] of Object.entries(to)) {
+      b.hidden = m === e.mode;
+      b.disabled = real(m) && !ready;
+    }
+    notReady.hidden = real(e.mode) || ready;
   }
+
+  // The gate reads the whole shadow record, so it is checked when this page opens, not on every update.
+  const figure = (label, value, ok) => h("tr", {}, h("th", { scope: "row" }, label, ok === false ? [" ", h("span.failed", {}, "Not met")] : ""), h("td.num", {}, value));
+  async function loadGate() {
+    recheck.disabled = true;
+    try {
+      gate = await api.promotion();
+      gateError.textContent = "";
+      drawGate();
+      drawMode();
+    } catch (err) { gateError.textContent = err.message; }
+    recheck.disabled = false;
+  }
+  function drawGate() {
+    const r = gate.report, n = gate.nav;
+    gateNote.textContent = gate.enforced ? `Canary needs ${gate.targets.days} shadow days, ${gate.targets.clusters} resolved clusters, a Brier upper bound below 0, a profit after fees and no toxic fills.`
+      : "The gate is reported but not enforced (ENFORCE_SHADOW_PROMOTION_GATE is off).";
+    gateFigures.replaceChildren(
+      figure("ΔBS, paired Brier: AI minus market", qty(r.paired_brier_delta, 4)),
+      figure("ΔBS, 95% upper bound", qty(r.paired_brier_upper_95, 4), r.paired_brier_upper_95 != null && r.paired_brier_upper_95 < 0),
+      figure("Brier skill score", qty(r.brier_skill_score, 3)),
+      figure("Resolved clusters", `${r.resolved_clusters} of ${gate.targets.clusters}`, r.resolved_clusters >= gate.targets.clusters),
+      figure("Shadow days", `${r.cohort_days} of ${gate.targets.days}`, r.cohort_days >= gate.targets.days),
+      figure("Shadow net profit after fees", gain(r.shadow_net_pnl_usd), r.shadow_net_pnl_usd > 0),
+      figure("60 s markout", r.avg_markout_60s_bps == null ? "—" : `${qty(r.avg_markout_60s_bps, 1)} bps`));
+    navNote.textContent = `${gain(n.daily_pnl)} today on ${money(n.nav)} in ${gate.mode}${n.checkpointed ? "" : ", from the start of the record"}. Limits are the canary caps.`;
+    sync(gateNav, [
+      { name: "Lost today", used: Math.max(0, -n.daily_pnl), cap: n.loss_cap },
+      { name: "Peak drawdown", used: n.drawdown, cap: n.drawdown_cap },
+    ], (m) => m.name, meter);
+    const blocked = [...r.blocking_reasons, ...gate.golive.filter((c) => !c.ok).map((c) => c.label)];
+    gateChecks.replaceChildren(...(blocked.length ? blocked.map((t) => h("li.warn", {}, t)) : [h("li.ok", {}, "Nothing. The canary can be armed.")]));
+    arm.hidden = real(gate.mode);
+    arm.disabled = !gate.can_arm;
+  }
+  const enterGate = () => { if (location.hash === "#/system") loadGate(); };
+  addEventListener("hashchange", enterGate);
+  enterGate();
 
   // Settings: read once, edited in place, and a diff to approve before anything is saved.
   let current = {};
   const load = () => api.settings().then((s) => {
     draw(s);
     providers(providersRoot, s, confirmLive);
+    const ensemble = h("section.provider");
+    providersRoot.insertBefore(ensemble, providersRoot.lastChild); // before the shared error line
+    connections(ensemble, s, "Ensemble", {
+      enable_ensemble_panel: "Ask all three models and blend them (blind forecaster, rule lawyer, supervisor)",
+      market_blend_weight_ai: "Weight of the AI in the blend with the market price (0 to 1)",
+      enable_endgame_data_bonds: "Trade near-certain endgame markets backed by official data",
+      enable_structural_scanner: "Scan for structural mispricing across related markets",
+    });
     connections(research, s, "Research", {
       enable_rss_news: "Enable RSS news", extra_rss_feeds: "Extra RSS feeds (comma separated)",
       searxng_base_url: "SearXNG URL", tavily_api_key: "Tavily API key",
@@ -236,7 +300,7 @@ export function system(root) {
     review(changes);
   });
   function review(changes) {
-    const live = state.engine?.mode === "live", error = h("p.error", { role: "alert" });
+    const live = real(state.engine?.mode), error = h("p.error", { role: "alert" });
     const pw = live && h("input", { id: "settings-pw", type: "password", autocomplete: "current-password" });
     const go = h("button.primary", { type: "submit" }, "Save");
     sheet(h("form", { onsubmit: async (e) => {
@@ -257,18 +321,21 @@ export function system(root) {
   }
 
   function switchTo(next) {
-    const live = next === "live", error = h("p.error", { role: "alert" });
+    const error = h("p.error", { role: "alert" }), caps = gate?.canary;
     const pw = h("input", { id: "mode-pw", type: "password", required: true, autocomplete: "current-password" });
-    const go = h("button.primary", { type: "submit" }, live ? "Switch to live trading" : "Switch to paper");
+    const go = h("button.primary", { type: "submit" }, { paper: "Switch to paper", shadow: "Switch to shadow", canary: "Arm the canary", live: "Switch to live trading" }[next]);
+    const text = {
+      paper: ["Go back to paper?", "New trades become simulated. Open requests from this mode are closed, and the views show paper figures only."],
+      shadow: ["Switch to shadow?", "The bot records what it would trade at live prices and sends no orders. Open requests from this mode are closed."],
+      canary: ["Arm the $100 canary?", `The bot trades real money from the Wallet tab inside the canary caps${caps ? `: ${money(caps.bankroll)} in total, ${money(caps.order_risk)} per order` : ""}. It stops for the day at the canary loss limit.`],
+      live: ["Trade with real money?", "The bot will place real orders from the wallet on the Wallet tab. Open requests from this mode are closed, and the views show live figures only."],
+    }[next];
     sheet(h("form", { onsubmit: async (e) => {
       e.preventDefault();
       go.disabled = true;
       error.textContent = "";
-      try { await api.switchMode(next, pw.value); closeSheet(); } catch (err) { error.textContent = err.message; go.disabled = false; }
-    } }, band(), h("h2", {}, live ? "Trade with real money?" : "Go back to paper?"),
-      h("p", {}, live
-        ? "The bot will place real orders from the wallet on the Wallet tab. Open paper requests are closed, and the views show live figures only."
-        : "New trades become simulated. Open live requests are closed, and the views show paper figures only."),
+      try { await (next === "canary" ? api.armCanary(pw.value) : api.switchMode(next, pw.value)); closeSheet(); } catch (err) { error.textContent = err.message; go.disabled = false; }
+    } }, band(), h("h2", {}, text[0]), h("p", {}, text[1]),
       h("label", { for: "mode-pw" }, "Dashboard password"), pw, error,
       h("div.actions", {}, go, h("button.quiet", { type: "button", onclick: closeSheet }, `Stay in ${state.engine?.mode ?? "this mode"}`))));
   }

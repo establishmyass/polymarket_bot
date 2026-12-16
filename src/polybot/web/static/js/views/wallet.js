@@ -1,5 +1,6 @@
 import { initWallet, rejectWithdrawal, transactions } from "../api.js";
 import { now } from "../clock.js";
+import { account, bridge, SIGNER_WARNING } from "../components/account.js";
 import { openWithdraw, review } from "../components/withdraw.js";
 import { address, closeSheet, h, sheet, stamp, sync } from "../dom.js";
 import { qty, when, words } from "../format.js";
@@ -25,10 +26,12 @@ export function wallet(root) {
   const balances = h("tbody"), synced = h("p.dim"), noBalances = h("p.dim");
   const sends = h("div.rows"), noSends = h("p.dim", {}, "No withdrawals yet.");
   const setup = h("div"), deposit = h("div"), chain = h("div.rows"), noChain = h("p.dim"), chainError = h("p.error", { role: "alert" });
+  const send = h("button.primary", { type: "button", onclick: () => openWithdraw() }, "Send to a wallet…"), blocked = h("p.dim");
+  const connection = h("section.wide");
   root.append(
-    h("section.wide", {}, h("h2", {}, "Balances"), noBalances, h("table", {}, balances), synced,
-      h("div.actions", {}, h("button.primary", { type: "button", onclick: () => openWithdraw() }, "Send to a wallet…"))),
+    h("section.wide", {}, h("h2", {}, "Balances"), noBalances, h("table", {}, balances), synced, blocked, h("div.actions", {}, send)),
     h("section", {}, h("h2", {}, "Wallet setup"), setup, deposit),
+    connection,
     h("section.wide", {}, h("h2", {}, "Withdrawals"), noSends, sends),
     h("section", {}, h("h2", {}, "On-chain transactions"), noChain, chainError, chain));
 
@@ -49,25 +52,29 @@ export function wallet(root) {
       error, h("div.actions", {}, confirm, h("button.quiet", { type: "button", onclick: closeSheet }, "Cancel")));
   } }, "Create wallet");
   setup.append(create, created);
+  account(connection);
   let shown;
   on("wallet", (w) => {
-    create.hidden = w.has_wallet || w.mode === "live";
+    // Session keys cannot withdraw at all, and shadow moves no money: no Send button to press.
+    send.hidden = !!w.withdraw_blocked;
+    blocked.textContent = w.withdraw_blocked ?? "";
+    create.hidden = w.has_wallet || ["canary", "live"].includes(w.mode);
     if (w.has_wallet && !created.textContent) created.textContent = "A wallet is configured.";
     const b = w.balances;
     noBalances.hidden = !!b;
     noBalances.textContent = "Balances appear after the trading engine syncs the wallet.";
     balances.replaceChildren(...(b ? TOKENS.map(([key, name, note]) => {
-      const low = key === "pol" && b.pol != null && b.pol < w.min_pol;
+      const low = key === "pol" && !w.gas_sponsored && b.pol != null && b.pol < w.min_pol;
       return h("tr", {}, h("th", { scope: "row" }, name, " ", low
         ? h("span.flag", {}, `${qty(b.pol, 4)} POL left. Below ${qty(w.min_pol, 4)} the bot may not be able to redeem or send.`)
-        : h("span.dim", {}, w.mode === "paper" && key === "pol" ? "no network fees in paper mode" : note)),
+        : h("span.dim", {}, key !== "pol" ? note : ["paper", "shadow"].includes(w.mode) ? `no network fees in ${w.mode} mode` : w.gas_sponsored ? "not needed: gas is sponsored for this wallet" : note)),
         h("td.num", {}, b[key] == null ? "—" : Number(b[key]).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: key === "pol" ? 4 : 2 })));
     }) : []));
-    synced.textContent = w.mode === "paper" ? "Paper balances: simulated money." : w.updated_at ? `Synced ${when(w.updated_at)}.` : "";
+    synced.textContent = ["paper", "shadow"].includes(w.mode) ? `${w.mode === "paper" ? "Paper" : "Shadow"} balances: simulated money.` : w.updated_at ? `Synced ${when(w.updated_at)}.` : "";
 
     if (shown !== `${w.mode} ${w.address}`) { // redraw only when it changes, so a copied address stays selected
       shown = `${w.mode} ${w.address}`;
-      deposit.replaceChildren(...addMoney(w).filter(Boolean));
+      deposit.replaceChildren(...addMoney(w).flat(Infinity).filter(Boolean));
     }
     sync(sends, w.withdrawals, (x) => x.id, withdrawal);
     noSends.hidden = w.withdrawals.length > 0;
@@ -92,7 +99,8 @@ export function wallet(root) {
 }
 
 function addMoney(w) {
-  if (!w.address) return [h("p.dim", {}, "Deposit instructions appear only for a verified live funding wallet.")];
+  const v2 = ["session_key", "relayer_account", "builder_bot"].includes(w.connection_mode);
+  if (!w.address) return [h("p.dim", {}, v2 ? "Deposit instructions appear once the Deposit Wallet holder is verified." : "Deposit instructions appear only for a verified live funding wallet.")];
   const copied = h("span.dim", { role: "status" });
   return [
     h("p", {}, "Send pUSD or USDC.e to this address, on the Polygon network only."),
@@ -102,6 +110,8 @@ function addMoney(w) {
       try { await navigator.clipboard.writeText(w.address); copied.textContent = "Copied. Compare it with the groups above after pasting."; } catch { copied.textContent = "Copying is blocked here; select the address instead."; }
     } }, "Copy address"), copied),
     h("p.dim", {}, `Wallet type: ${words(w.wallet_type)}.`),
+    w.signer && h("p.flag", {}, SIGNER_WARNING),
+    bridge(),
   ];
 }
 

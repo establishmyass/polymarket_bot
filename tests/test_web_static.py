@@ -25,7 +25,7 @@ def test_every_import_resolves_to_a_real_export() -> None:
     names = {p.relative_to(STATIC.resolve() / "js").as_posix() for p in JS}
     assert names == {
         "app.js", "api.js", "stream.js", "state.js", "clock.js", "dom.js", "format.js",
-        *(f"components/{n}.js" for n in ("header", "inbox", "withdraw", "ruler", "profit-chart", "providers")),
+        *(f"components/{n}.js" for n in ("header", "inbox", "withdraw", "ruler", "profit-chart", "providers", "account")),
         *(f"views/{n}.js" for n in ("desk", "decisions", "wallet", "system")),
     }
     for path, code in JS.items():
