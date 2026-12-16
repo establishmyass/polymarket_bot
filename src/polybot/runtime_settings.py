@@ -13,13 +13,15 @@ from Crypto.Hash import SHA256
 from Crypto.Protocol.KDF import HKDF
 from pydantic import SecretStr, ValidationError
 
-from polybot.config import MODELS, SECRET_FIELDS, SLOTS, AIProvider, Settings
+from polybot.config import ACCOUNT_SECRETS, MODELS, SECRET_FIELDS, SLOTS, AIProvider, Settings
 from polybot.db import Database
 from polybot.endpoints import validate_endpoint
 from polybot.notify.inbox import validate_withdrawal_destination
 
 log = logging.getLogger(__name__)
-WALLET_FIELDS = {
+ACCOUNT_ADDRESSES = {"holder_address", "owner_address", "relayer_api_key_address"}
+WALLET_FIELDS = ACCOUNT_ADDRESSES | ACCOUNT_SECRETS | {
+    "connection_mode", "builder_code",
     "polymarket_funder_address", "polymarket_verified_eoa",
     "polymarket_allow_approvals", "polymarket_allow_operator_approvals",
 }
@@ -67,6 +69,26 @@ def _provider(old: AIProvider, patch: Any) -> AIProvider:
 def changes_for(settings: Settings, changes: dict[str, Any]) -> dict[str, Any]:
     """Validate the whole patch before writing anything, including cross-field restrictions."""
     trial = settings.model_copy()
+    # Keep the endpoint and key bound in the same authenticated provider record.
+    fields = {"tertiary_llm_provider", "tertiary_llm_model", "tertiary_llm_base_url"}
+    if fields & changes.keys() or (
+        "tertiary_llm_api_key" in changes and (settings.tertiary or "tertiary" in changes)
+    ):
+        changes = changes.copy()
+        patch = changes.get("tertiary", {})
+        if not isinstance(patch, dict):
+            raise ValueError("Expected a provider configuration.")
+        flat = {
+            name.removeprefix("tertiary_llm_"): changes.pop(name)
+            for name in fields | {"tertiary_llm_api_key"} if name in changes
+        }
+        if flat.keys() & patch.keys():
+            raise ValueError("Supply each third provider setting only once.")
+        if "provider" in flat:
+            flat["enabled"] = bool(flat["provider"])
+            if flat["provider"] == "":
+                del flat["provider"]
+        changes["tertiary"] = flat | patch
     allowed = set(settings.to_public_dict()["mutable"]) | SECRET_FIELDS | set(SLOTS)
     updates = {}
     for name, value in changes.items():
@@ -80,7 +102,7 @@ def changes_for(settings: Settings, changes: dict[str, Any]) -> dict[str, Any]:
                 validate_endpoint(value, query=True)
             if name == "telegram_bot_token" and value and not re.fullmatch(r"[1-9]\d*:[A-Za-z0-9_-]+", value):
                 raise ValueError("Invalid Telegram bot token.")
-        elif name in {"default_withdraw_address", "polymarket_funder_address", "polymarket_verified_eoa"}:
+        elif name in ACCOUNT_ADDRESSES or name in {"default_withdraw_address", "polymarket_funder_address", "polymarket_verified_eoa"}:
             if not isinstance(value, str):
                 raise ValueError("Expected a Polygon address.")
             if value:
@@ -109,12 +131,12 @@ def changes_for(settings: Settings, changes: dict[str, Any]) -> dict[str, Any]:
         ):
             raise ValueError("Set the Telegram token and both IDs before enabling confirmations.")
     if updates.keys() & WALLET_FIELDS:
-        if settings.trading_mode == "live":
+        if settings.trading_mode in {"live", "canary"}:
             raise ValueError("Switch to paper before changing wallet identity or approval permissions.")
         if trial.polymarket_verified_eoa and trial.polymarket_verified_eoa != trial.polymarket_funder_address:
             raise ValueError("The verified EOA must match the funding holder.")
-    if updates.keys() & {"default_withdraw_address", "polymarket_funder_address"} and trial.default_withdraw_address and (
-        trial.default_withdraw_address.lower() == trial.polymarket_funder_address.lower()
+    if updates.keys() & {"default_withdraw_address", "polymarket_funder_address", "holder_address"} and trial.default_withdraw_address and (
+        trial.default_withdraw_address.lower() in {trial.polymarket_funder_address.lower(), trial.holder_address.lower()}
     ):
         raise ValueError("Choose a destination other than this wallet.")
     return updates
@@ -169,6 +191,7 @@ class RuntimeStore:
         async with self.db.write_tx() as conn:
             if "paper_starting_balance_usd" in updates:
                 amount = updates["paper_starting_balance_usd"]
+                previous = (await self.db.get_account("paper"))["cash_usd"]
                 result = await conn.execute(
                     """UPDATE accounts SET cash_usd=?, initial_balance_usd=?, profit_baseline_usd=?
                        WHERE mode='paper' AND cash_usd=initial_balance_usd AND net_flows_usd=0
@@ -180,6 +203,7 @@ class RuntimeStore:
                 )
                 if not result.rowcount:
                     raise ValueError("The paper balance can only be set before the first order or withdrawal.")
+                await self.db.record_nav_checkpoint("paper", amount, amount - previous)
             await conn.executemany(
                 "INSERT OR REPLACE INTO runtime_secrets (key, envelope) VALUES (?, ?)",
                 [(name, self._encrypt(name, value)) for name, value in updates.items()],

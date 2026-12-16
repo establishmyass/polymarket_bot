@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import sqlite3
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -19,6 +20,7 @@ from polybot.models import (
     ActionRequestRecord,
     DecisionRecord,
     EngineStateName,
+    EnsembleForecastSummary,
     OrderRecord,
     PositionRecord,
     TradingMode,
@@ -44,6 +46,21 @@ def _json_dumps(obj: Any) -> str:
     return json.dumps(obj, separators=(",", ":"), sort_keys=True, default=str)
 
 
+def _binary_label(resolved_yes: int | None, payout_ratio: float | None) -> int | None:
+    """Only terminal zero or unit YES payouts can enter binary calibration."""
+    if resolved_yes not in (None, 0, 1):
+        raise ValueError("Expected a binary outcome")
+    if payout_ratio is None:
+        return resolved_yes
+    if not 0 <= payout_ratio <= 1:
+        raise ValueError("Invalid YES payout ratio")
+    if payout_ratio not in (0, 1):
+        return None
+    if resolved_yes is not None and resolved_yes != payout_ratio:
+        raise ValueError("Outcome disagrees with YES payout")
+    return int(payout_ratio)
+
+
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS accounts (
     mode TEXT PRIMARY KEY,
@@ -64,6 +81,80 @@ CREATE TABLE IF NOT EXISTS runtime_settings (
 CREATE TABLE IF NOT EXISTS runtime_secrets (
     key TEXT PRIMARY KEY,
     envelope BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS account_profiles (
+    account_id TEXT PRIMARY KEY,
+    chain_id INTEGER NOT NULL DEFAULT 137,
+    environment TEXT NOT NULL,
+    connection_mode TEXT NOT NULL,
+    wallet_type TEXT NOT NULL,
+    holder_address TEXT NOT NULL COLLATE NOCASE,
+    signer_address TEXT NOT NULL,
+    owner_address TEXT NOT NULL,
+    builder_code TEXT NOT NULL DEFAULT '',
+    policy_hash TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(chain_id, environment, holder_address)
+);
+
+CREATE TABLE IF NOT EXISTS session_grants (
+    grant_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES account_profiles(account_id),
+    signer_address TEXT NOT NULL,
+    scopes_json TEXT NOT NULL,
+    valid_until TEXT,
+    verified_at TEXT,
+    registry_active INTEGER NOT NULL DEFAULT 0,
+    withdraw_capable INTEGER NOT NULL DEFAULT 0,
+    evidence_hash TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS market_rule_versions (
+    market_id TEXT NOT NULL,
+    rules_hash TEXT NOT NULL,
+    description TEXT NOT NULL,
+    clarifications_json TEXT NOT NULL DEFAULT '[]',
+    oracle_kind TEXT NOT NULL,
+    dispute_hazard REAL NOT NULL CHECK(dispute_hazard BETWEEN 0 AND 1),
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY (market_id, rules_hash)
+);
+
+CREATE TABLE IF NOT EXISTS order_markouts (
+    order_id TEXT NOT NULL,
+    market_id TEXT NOT NULL,
+    fill_price REAL NOT NULL,
+    mid_at_fill REAL,
+    mid_10s REAL,
+    mid_60s REAL,
+    mid_300s REAL,
+    markout_60s_bps REAL,
+    is_scoring INTEGER,
+    recorded_at TEXT NOT NULL,
+    PRIMARY KEY (order_id, recorded_at)
+);
+
+CREATE TABLE IF NOT EXISTS promotion_gate_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    evaluated_at TEXT NOT NULL,
+    eligible_for_canary INTEGER NOT NULL,
+    metrics_json TEXT NOT NULL,
+    blocking_reasons_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nav_checkpoints (
+    mode TEXT NOT NULL,
+    utc_date TEXT NOT NULL,
+    opening_nav_usd REAL NOT NULL,
+    peak_nav_usd REAL NOT NULL,
+    net_external_flows_usd REAL NOT NULL,
+    latest_nav_usd REAL NOT NULL,
+    updated_at TEXT NOT NULL,
+    ledger_nav_usd REAL NOT NULL,
+    ledger_flows_usd REAL NOT NULL,
+    PRIMARY KEY (mode, utc_date)
 );
 
 CREATE TABLE IF NOT EXISTS positions (
@@ -275,6 +366,26 @@ CREATE TABLE IF NOT EXISTS processed_telegram_updates (
 """
 
 
+_ADDITIVE_COLUMNS = {
+    # Historical events have no trustworthy mode. Keep them outside mode-scoped views.
+    "event_log": {"mode": "TEXT"},
+    "positions": {"risk_factor": "TEXT NOT NULL DEFAULT 'uncategorized'"},
+    "orders": {"risk_factor": "TEXT NOT NULL DEFAULT 'uncategorized'"},
+    "ai_decisions": {
+        "condition_id": "TEXT NOT NULL DEFAULT ''",
+        "rules_hash": "TEXT NOT NULL DEFAULT ''",
+        "p_extremized": "REAL",
+        "p_blended": "REAL",
+        "disagreement_std": "REAL",
+        "abstain_code": "TEXT NOT NULL DEFAULT ''",
+        "ensemble_json": "TEXT NOT NULL DEFAULT '{}'",
+        "payout_ratio": "REAL CHECK(payout_ratio BETWEEN 0 AND 1)",
+        "uma_state": "TEXT NOT NULL DEFAULT ''",
+        "resolved_at": "TEXT",
+    },
+}
+
+
 class Database:
     """Locked async SQLite repository for polybot."""
 
@@ -374,36 +485,35 @@ class Database:
                 if sql:
                     await conn.execute(sql)
 
-            # Historical events have no trustworthy mode. Retain them outside both dashboards.
-            columns = await conn.execute_fetchall("PRAGMA table_info(event_log)")
-            if not any(row["name"] == "mode" for row in columns):
-                await conn.execute("ALTER TABLE event_log ADD COLUMN mode TEXT")
+            for table, additions in _ADDITIVE_COLUMNS.items():
+                columns = await conn.execute_fetchall(f"PRAGMA table_info({table})")
+                existing = {row["name"] for row in columns}
+                for name, definition in additions.items():
+                    if name not in existing:
+                        await conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
             await conn.execute("CREATE INDEX IF NOT EXISTS idx_events_mode_id ON event_log(mode,id)")
-
-            # Seed paper and live accounts idempotently
             await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_decisions_unresolved ON ai_decisions(market_id,condition_id) "
+                "WHERE resolved_yes IS NULL AND resolved_at IS NULL"
+            )
+
+            # Simulated ledgers start funded. Real balances require reconciliation.
+            await conn.executemany(
                 """
                 INSERT OR IGNORE INTO accounts
                     (mode, cash_usd, initial_balance_usd, net_flows_usd,
                      profit_baseline_usd, total_withdrawn_usd, updated_at)
                 VALUES (?, ?, ?, 0.0, ?, 0.0, ?)
                 """,
-                (
-                    TradingMode.PAPER.value,
-                    self.paper_starting_balance_usd,
-                    self.paper_starting_balance_usd,
-                    self.paper_starting_balance_usd,
-                    now,
-                ),
-            )
-            await conn.execute(
-                """
-                INSERT OR IGNORE INTO accounts
-                    (mode, cash_usd, initial_balance_usd, net_flows_usd,
-                     profit_baseline_usd, total_withdrawn_usd, updated_at)
-                VALUES (?, 0.0, 0.0, 0.0, 0.0, 0.0, ?)
-                """,
-                (TradingMode.LIVE.value, now),
+                [
+                    (mode, balance, balance, balance, now)
+                    for mode, balance in (
+                        (TradingMode.PAPER, self.paper_starting_balance_usd),
+                        (TradingMode.SHADOW, self.paper_starting_balance_usd),
+                        (TradingMode.CANARY, 0.0),
+                        (TradingMode.LIVE, 0.0),
+                    )
+                ],
             )
 
             # Seed default engine_state only if absent (preserves Stop/Pause across restarts)
@@ -563,12 +673,13 @@ class Database:
                     status, shares, avg_entry_price, current_bid, cost_basis_usd,
                     fees_paid_usd, entry_slippage_bps, realized_pnl_usd,
                     take_profit_price, stop_loss_price, end_date, resolution_status,
-                    marked_at, opened_at, closed_at
+                    marked_at, opened_at, closed_at, risk_factor
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 ON CONFLICT(id) DO UPDATE SET
+                    risk_factor = COALESCE(NULLIF(excluded.risk_factor, 'uncategorized'), positions.risk_factor),
                     status = excluded.status,
                     shares = excluded.shares,
                     avg_entry_price = excluded.avg_entry_price,
@@ -618,6 +729,7 @@ class Database:
                     _utc_iso(data.get("marked_at")) if data.get("marked_at") else now,
                     _utc_iso(data.get("opened_at")) if data.get("opened_at") else now,
                     _utc_iso(data["closed_at"]) if data.get("closed_at") is not None else None,
+                    data.get("risk_factor") or "uncategorized",
                 ),
             )
 
@@ -648,14 +760,16 @@ class Database:
     async def exposure_rows(self, mode: TradingMode | str) -> list[dict[str, Any]]:
         """Include the unfilled commitment on an order alongside any filled position."""
         rows = await self.conn.execute_fetchall(
-            """SELECT market_id, token_id, event_id, event_title, category, question, cost_basis_usd
+            """SELECT market_id, token_id, event_id, event_title, category, question, cost_basis_usd,
+                      risk_factor
                FROM positions WHERE mode=? AND status='open'
                UNION ALL
                SELECT o.market_id, o.token_id, json_extract(s.value_json, '$.market.event_id'),
                       json_extract(s.value_json, '$.market.event_title'),
                       json_extract(s.value_json, '$.market.category'),
                       COALESCE(json_extract(s.value_json, '$.market.question'), o.market_id),
-                      o.reserved_usd
+                      o.reserved_usd, COALESCE(NULLIF(o.risk_factor, 'uncategorized'),
+                          json_extract(s.value_json, '$.market.risk_factor'), 'uncategorized')
                FROM orders o LEFT JOIN runtime_settings s ON s.key='clob:' || o.mode || ':' || o.id
                WHERE o.mode=? AND o.side='BUY' AND o.reserved_usd>0
                  AND o.status NOT IN ('filled','cancelled','failed','rejected')""",
@@ -681,12 +795,120 @@ class Database:
     async def get_total_exposure_usd(self, mode: TradingMode | str) -> float:
         return await self._exposure(mode)
 
-    async def daily_pnl_usd(self, mode: TradingMode | str) -> float:
+    async def get_factor_exposure_usd(self, risk_factor: str, mode: TradingMode | str) -> float:
+        return await self._exposure(mode, "risk_factor", risk_factor or "uncategorized")
+
+    async def _nav_reference(self, mode: TradingMode | str, day: str) -> sqlite3.Row:
+        # Capture ledger changes since the last supplied NAV, including fills between syncs.
+        rows = await self.conn.execute_fetchall(
+            """SELECT n.*, EXISTS(SELECT 1 FROM nav_checkpoints
+                     WHERE mode=a.mode AND utc_date>?) AS historical,
+                     a.cash_usd + COALESCE((
+                     SELECT SUM(shares*current_bid) FROM positions
+                     WHERE mode=a.mode AND status='open'), 0) AS marked_nav,
+                     a.net_flows_usd AS flows
+               FROM accounts a LEFT JOIN nav_checkpoints n ON n.mode=a.mode AND n.utc_date=(
+                   SELECT MAX(utc_date) FROM nav_checkpoints WHERE mode=a.mode AND utc_date<=?)
+               WHERE a.mode=?""",
+            (day, day, mode),
+        )
+        if not rows:
+            raise KeyError(f"Unknown account mode: {mode}")
+        return rows[0]
+
+    async def record_nav_checkpoint(
+        self, mode: TradingMode | str, nav_usd: float, external_flow_delta_usd: float = 0.0,
+        now: datetime | None = None,
+    ) -> None:
+        """Record post-flow NAV. Positive flows are deposits, negative flows withdrawals."""
+        # Account adjustments and their flow must commit together.
+        async with nullcontext() if self._writer is asyncio.current_task() else self.write_tx():
+            await self._record_nav(mode, nav_usd, external_flow_delta_usd, _utc_iso(now))
+
+    async def _record_nav(
+        self, mode: TradingMode | str, nav: float, flow: float, stamp: str,
+        *, cumulative_flows: float | None = None,
+    ) -> float:
+        day = stamp[:10]
+        previous = await self._nav_reference(mode, day)
+        if previous["historical"] or (previous["updated_at"] and previous["updated_at"] > stamp):
+            raise ValueError("Out-of-order NAV checkpoint")
+        if cumulative_flows is not None and previous["utc_date"]:
+            # Wallet snapshots supply a running total. Explicit checkpoints already include their delta.
+            prior = await self.conn.execute_fetchall(
+                "SELECT net_flows_usd FROM equity_snapshots WHERE mode=? AND created_at=? ORDER BY id DESC LIMIT 1",
+                (mode, previous["updated_at"]),
+            )
+            flow = cumulative_flows - (prior[0][0] if prior else previous["ledger_flows_usd"])
+        if not math.isfinite(nav) or not math.isfinite(flow) or (
+            cumulative_flows is not None and not math.isfinite(cumulative_flows)
+        ):
+            raise ValueError("NAV and external flows must be finite")
+        if previous["utc_date"] == day:
+            opening = previous["opening_nav_usd"]
+            flows = previous["net_external_flows_usd"] + flow
+        else:
+            # Carry the closing mark through midnight, including a move before the first sync.
+            opening = previous["latest_nav_usd"] if previous["utc_date"] else nav - flow
+            flows = flow
+        # Shift the high-water mark by each flow so a withdrawal cannot trigger a drawdown.
+        peak = max(nav, previous["peak_nav_usd"] + flow) if previous["utc_date"] else nav
+        await self.conn.execute(
+            """INSERT OR REPLACE INTO nav_checkpoints
+               (mode, utc_date, opening_nav_usd, peak_nav_usd, net_external_flows_usd,
+                latest_nav_usd, updated_at, ledger_nav_usd, ledger_flows_usd)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (mode, day, opening, peak, flows, nav, stamp, previous["marked_nav"], previous["flows"]),
+        )
+        return round(nav - opening - flows, 10)
+
+    async def get_daily_nav_risk_metrics(
+        self, mode: TradingMode | str, current_nav_usd: float | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Read the UTC baseline and flow-adjusted high-water mark without moving either."""
+        day = _utc_iso(now)[:10]
+        row = await self._nav_reference(mode, day)
+        nav = current_nav_usd
+        if nav is not None and not math.isfinite(nav):
+            raise ValueError("NAV must be finite")
+        if row["utc_date"]:
+            today = row["utc_date"] == day
+            opening = row["opening_nav_usd"] if today else row["latest_nav_usd"]
+            pending_flow = 0.0 if row["historical"] else row["flows"] - row["ledger_flows_usd"]
+            flows = (row["net_external_flows_usd"] if today else 0.0) + pending_flow
+            if nav is None:
+                nav = row["latest_nav_usd"]
+                if not row["historical"]:
+                    nav += row["marked_nav"] - row["ledger_nav_usd"]
+            peak = max(nav, row["peak_nav_usd"] + pending_flow)
+            daily = round(nav - opening - flows, 10)
+        else:
+            # Legacy ledgers have no independent opening mark. Never infer promotion evidence.
+            nav = row["marked_nav"] if nav is None else nav
+            opening, peak, flows = None, nav, 0.0
+            daily = await self._legacy_daily_pnl_usd(mode, day)
+        return {
+            "utc_date": day, "has_checkpoint": row["utc_date"] is not None,
+            "opening_nav_usd": opening, "net_external_flows_usd": flows,
+            "latest_nav_usd": row["latest_nav_usd"], "updated_at": row["updated_at"],
+            "current_nav_usd": nav, "daily_pnl_usd": daily, "peak_nav_usd": peak,
+            "peak_drawdown_usd": round(max(0.0, peak - nav), 10),
+        }
+
+    async def get_daily_pnl_usd(
+        self, mode: TradingMode | str, *, now: datetime | None = None,
+    ) -> float:
+        return (await self.get_daily_nav_risk_metrics(mode, now=now))["daily_pnl_usd"]
+
+    daily_pnl_usd = get_daily_pnl_usd
+
+    async def _legacy_daily_pnl_usd(self, mode: TradingMode | str, day: str) -> float:
         rows = await self.conn.execute_fetchall(
             """SELECT COALESCE(SUM(realized_pnl_usd +
                     CASE WHEN status='open' THEN shares*current_bid-cost_basis_usd ELSE 0 END),0)
-               FROM positions WHERE mode=? AND (status='open' OR closed_at>=?)""",
-            (mode, datetime.now(UTC).strftime("%Y-%m-%dT00:00:00")),
+               FROM positions WHERE mode=? AND (status='open' OR substr(closed_at,1,10)=?)""",
+            (mode, day),
         )
         return float(rows[0][0])
 
@@ -705,9 +927,9 @@ class Database:
                     exchange_order_id, mode, market_id, condition_id, token_id,
                     protocol_version, settlement_route, side, outcome, order_type,
                     post_only, price, requested_size, filled_size, fee_usd,
-                    reserved_usd, status, reason, expires_at, created_at, updated_at
+                    reserved_usd, status, reason, expires_at, created_at, updated_at, risk_factor
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -737,6 +959,7 @@ class Database:
                     _utc_iso(data["expires_at"]) if data.get("expires_at") is not None else None,
                     _utc_iso(data.get("created_at")) if data.get("created_at") else now,
                     _utc_iso(data.get("updated_at")) if data.get("updated_at") else now,
+                    data.get("risk_factor") or "uncategorized",
                 ),
             )
 
@@ -800,6 +1023,10 @@ class Database:
 
     async def insert_ai_decision(self, decision: DecisionRecord | dict[str, Any]) -> int:
         data = decision.model_dump() if isinstance(decision, DecisionRecord) else dict(decision)
+        ensemble = data.get("ensemble") or {}
+        if isinstance(ensemble, EnsembleForecastSummary):
+            ensemble = ensemble.model_dump(mode="json")
+        resolved_yes = _binary_label(data.get("resolved_yes"), data.get("payout_ratio"))
         rationale_json = (
             data["rationale_json"]
             if "rationale_json" in data
@@ -825,9 +1052,11 @@ class Database:
                     kelly_stake_usd, recommended_action, skip_code, rationale_json,
                     sources_json, trace_json, news_hash, provider_name, model_name,
                     prompt_tokens, completion_tokens, estimated_cost_usd, resolved_yes,
-                    created_at
+                    created_at, condition_id, rules_hash, p_extremized, p_blended, disagreement_std,
+                    abstain_code, ensemble_json, payout_ratio, uma_state, resolved_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -852,11 +1081,49 @@ class Database:
                     int(data.get("prompt_tokens", 0)),
                     int(data.get("completion_tokens", 0)),
                     float(data.get("estimated_cost_usd", 0.0)),
-                    data.get("resolved_yes"),
+                    resolved_yes,
                     created_at,
+                    data.get("condition_id", ""),
+                    data.get("rules_hash") or ensemble.get("rules_hash", ""),
+                    *(data[key] if data.get(key) is not None else ensemble.get(key)
+                      for key in ("p_extremized", "p_blended", "disagreement_std")),
+                    data.get("abstain_code") or ensemble.get("abstain_code", ""),
+                    data["ensemble_json"] if "ensemble_json" in data else _json_dumps(ensemble),
+                    data.get("payout_ratio"),
+                    data.get("uma_state", ""),
+                    _utc_iso(data["resolved_at"]) if data.get("resolved_at") else None,
                 ),
             )
             return int(cur.lastrowid or 0)
+
+    async def update_decision_resolution(
+        self,
+        *,
+        market_id: str = "",
+        condition_id: str = "",
+        resolved_yes: int | None = None,
+        payout_ratio: float | None = None,
+        uma_state: str = "",
+        resolved_at: datetime | None = None,
+    ) -> int:
+        """Label all decisions across modes, including skips and pre-condition-id rows."""
+        market_id, condition_id = market_id.strip(), condition_id.strip()
+        if not (market_id or condition_id) or (payout_ratio is None and resolved_yes is None):
+            raise ValueError("Resolution needs a market or condition and a terminal payout")
+        label = _binary_label(resolved_yes, payout_ratio)
+        if payout_ratio is None:
+            payout_ratio = resolved_yes
+        async with self.write_tx() as conn:
+            cur = await conn.execute(
+                """UPDATE ai_decisions
+                   SET resolved_yes=?, payout_ratio=?, uma_state=?, resolved_at=?
+                   WHERE resolved_yes IS NULL AND resolved_at IS NULL AND payout_ratio IS NULL
+                     AND (?='' OR market_id=?)
+                     AND (?='' OR condition_id=? OR (condition_id='' AND ?!=''))""",
+                (label, payout_ratio, uma_state, _utc_iso(resolved_at),
+                 market_id, market_id, condition_id, condition_id, market_id),
+            )
+            return cur.rowcount
 
     async def get_ai_decision(self, decision_id: int) -> dict[str, Any] | None:
         async with self.conn.execute(
@@ -1371,7 +1638,11 @@ class Database:
         daily_pnl_usd: float = 0.0,
         created_at: datetime | str | None = None,
     ) -> int:
+        stamp = _utc_iso(datetime.fromisoformat(created_at) if isinstance(created_at, str) else created_at)
         async with self.write_tx() as conn:
+            daily_pnl_usd = await self._record_nav(
+                mode, total_equity_usd, 0.0, stamp, cumulative_flows=net_flows_usd,
+            )
             cur = await conn.execute(
                 """
                 INSERT INTO equity_snapshots (
@@ -1388,7 +1659,7 @@ class Database:
                     float(unrealized_pnl_usd),
                     float(realized_pnl_usd),
                     float(daily_pnl_usd),
-                    _utc_iso(created_at),
+                    stamp,
                 ),
             )
             return int(cur.lastrowid or 0)

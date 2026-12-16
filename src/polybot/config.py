@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import math
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,14 +15,15 @@ from pydantic import AliasChoices, BaseModel, Field, PrivateAttr, SecretStr, fie
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from polybot.endpoints import local_host
-from polybot.models import LLMProviderKind, TradingMode, WalletType
+from polybot.models import ConnectionMode, LLMProviderKind, TradingMode, WalletType
 
 _PRIVATE_KEY_RE = re.compile(r"(?i)\b0x[a-f0-9]{64,}\b")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*")
 _TELEGRAM_TOKEN_RE = re.compile(r"\bbot\d{6,}:[A-Za-z0-9_-]{20,}\b")
 _URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 _CREDENTIAL_RE = re.compile(
-    r"""(?i)(\b(?:password|private[_-]?key|(?:x-)?api[_-]?key|x-csrf-token|poly_signature|"""
+    r"""(?i)(\b(?:session_private_key|relayer_api_key|builder_api_(?:key|secret|passphrase)|tertiary_llm_api_key|"""
+    r"""password|private[_-]?key|(?:x-)?api[_-]?key|x-csrf-token|poly_signature|"""
     r"""poly_api_key|poly_passphrase|signature|raw_signed_hex|polybot_session)\b['"]?\s*[:=]\s*['"]?)[^\s'",;}]+"""
 )
 
@@ -70,8 +72,15 @@ def _secret_str_val(secret: SecretStr | None) -> str:
     return secret.get_secret_value().strip()
 
 
-SECRET_FIELDS = frozenset({"tavily_api_key", "exa_api_key", "brave_api_key", "telegram_bot_token", "webhook_url"})
-SLOTS = ("primary", "fallback")
+ACCOUNT_SECRETS = frozenset({
+    "session_private_key", "relayer_api_key", "builder_api_key", "builder_api_secret",
+    "builder_api_passphrase",
+})
+SECRET_FIELDS = ACCOUNT_SECRETS | {
+    "tavily_api_key", "exa_api_key", "brave_api_key", "telegram_bot_token", "webhook_url",
+    "tertiary_llm_api_key",
+}
+SLOTS = ("primary", "fallback", "tertiary")
 MODELS = {
     "openai_compat": ["gpt-4o-mini", "gpt-5.4", "gpt-5-mini"],
     "anthropic": ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
@@ -137,6 +146,16 @@ class Settings(BaseSettings):
     trading_mode: TradingMode = TradingMode.PAPER
     paper_starting_balance_usd: float = Field(default=1000.0, gt=0.0)
     auto_create_wallet: bool = False
+    connection_mode: ConnectionMode = ConnectionMode.OBSERVE
+    holder_address: str = ""
+    owner_address: str = ""
+    session_private_key: SecretStr | None = None
+    relayer_api_key: SecretStr | None = None
+    relayer_api_key_address: str = ""
+    builder_api_key: SecretStr | None = None
+    builder_api_secret: SecretStr | None = None
+    builder_api_passphrase: SecretStr | None = None
+    builder_code: str = ""
     wallet_keystore_path: str = ""
     wallet_password_file: str = ""
     polymarket_private_key: SecretStr | None = None
@@ -158,6 +177,7 @@ class Settings(BaseSettings):
     # --- AI Providers & Calibration ------------------------------------------
     primary: AIProvider | None = None
     fallback: AIProvider | None = None
+    tertiary: AIProvider | None = None
     claude_code_oauth_token: SecretStr | None = None
     llm_timeout_seconds: float = Field(default=90, ge=1, le=600)
     _signed_in: set[str] = PrivateAttr(default_factory=set)
@@ -186,6 +206,15 @@ class Settings(BaseSettings):
     llm_fallback_api_key: SecretStr | None = None
     llm_fallback_model: str = ""
 
+    tertiary_llm_provider: LLMProviderKind | Literal[""] = ""
+    tertiary_llm_base_url: str = ""
+    tertiary_llm_api_key: SecretStr | None = None
+    tertiary_llm_model: str = ""
+
+    enable_ensemble_panel: bool = False
+    platt_extremize_alpha: float = Field(default=1.25, gt=0)
+    market_blend_weight_ai: float = Field(default=0.30, ge=0, le=1)
+    max_plausible_edge: float = Field(default=0.35, gt=0, le=1)
     llm_prior_shrinkage: float = Field(default=0.35, ge=0.0, le=1.0)
     max_llm_calls_per_day: int = Field(default=150, ge=1)
     max_daily_llm_budget_usd: float = Field(default=5.0, ge=0.0)
@@ -200,6 +229,11 @@ class Settings(BaseSettings):
     brave_api_key: SecretStr | None = None
 
     # --- Hybrid Strategy & Risk Guardrails -----------------------------------
+    enable_endgame_data_bonds: bool = False
+    endgame_bond_max_price: float = Field(default=0.975, gt=0, le=0.98)
+    enable_structural_scanner: bool = False
+    max_factor_exposure_pct: float = Field(default=0.25, gt=0, le=1)
+    quote_jump_cancel_cents: float = Field(default=0.03, gt=0, le=1)
     max_position_usd: float = Field(default=0, ge=0.0)
     max_daily_loss_pct: float = Field(default=0, ge=0.0, le=1.0)
     max_trade_usd: float = Field(default=25.0, gt=0.0)
@@ -222,6 +256,16 @@ class Settings(BaseSettings):
     prefer_maker_post_only: bool = True
     resting_order_ttl_seconds: int = Field(default=900, ge=30)
     max_markets_per_scan: int = Field(default=8, ge=1)
+
+    # --- Shadow promotion and hard canary ceilings ---------------------------
+    enforce_shadow_promotion_gate: bool = True
+    canary_max_bankroll_usd: float = Field(default=100.0, gt=0, le=100)
+    canary_max_order_risk_usd: float = Field(default=5.0, gt=0, le=5)
+    canary_daily_loss_limit_usd: float = Field(default=2.0, gt=0, le=2)
+    canary_max_drawdown_usd: float = Field(default=5.0, gt=0, le=5)
+    canary_max_open_positions: int = Field(default=1, ge=1, le=1)
+    promotion_min_resolved_clusters: int = Field(default=30, ge=1)
+    promotion_min_shadow_days: int = Field(default=7, ge=1)
 
     # --- Arbitrage Guardrails ------------------------------------------------
     enable_live_arb: bool = False
@@ -319,23 +363,30 @@ class Settings(BaseSettings):
         saved = getattr(self, slot)
         if saved and (kind is None or saved.provider == kind):
             return saved
-        fallback = slot == "fallback"
-        name = kind or (self.llm_fallback_provider if fallback else self.llm_provider) or "openai_compat"
+        if slot == "tertiary":
+            provider, model = self.tertiary_llm_provider, self.tertiary_llm_model
+            key = self.tertiary_llm_api_key
+            url = self.tertiary_llm_base_url or "https://api.openai.com/v1"
+        elif slot == "fallback":
+            provider, model = self.llm_fallback_provider, self.llm_fallback_model
+            key, url = self.llm_fallback_api_key, self.llm_fallback_base_url
+        else:
+            provider, model = self.llm_provider, ""
+            key, url = self.llm_primary_api_key, self.llm_base_url
+        name = kind or provider or "openai_compat"
         oauth = name.endswith("_oauth")
-        key = self.llm_fallback_api_key if fallback else self.llm_primary_api_key
-        model = self.llm_fallback_model if fallback else ""
         base_url = ""
         if name == "openai_compat":
-            base_url = (self.llm_fallback_base_url if fallback else "") or self.llm_base_url
+            base_url = url or self.llm_base_url
             model = model or self.llm_model
         elif name in ("anthropic", "gemini"):
             credential = getattr(self, f"{name}_api_key")
-            key = (key or credential) if fallback else (credential or key)
+            key = (credential or key) if slot == "primary" else (key or credential)
             model = model or getattr(self, f"{name}_model")
         elif oauth:
             key = None
         return AIProvider(
-            enabled=not fallback or bool(self.llm_fallback_provider),
+            enabled=bool(provider),
             auth_mode="oauth" if oauth else "api_key", provider=name,
             model=model or MODELS[name][0], effort="high" if oauth else None,
             base_url=base_url, allow_local=local_host(urlsplit(base_url).hostname or ""),
@@ -353,36 +404,36 @@ class Settings(BaseSettings):
         )
 
     def daily_loss_limit(self, equity: float) -> float:
+        limit = self.max_daily_loss_usd
+        if self.trading_mode == TradingMode.CANARY:
+            limit = min(limit, self.canary_daily_loss_limit_usd)
         if self.max_daily_loss_pct and equity > 0:
-            return min(self.max_daily_loss_usd, equity * self.max_daily_loss_pct)
-        return self.max_daily_loss_usd
+            limit = min(limit, equity * self.max_daily_loss_pct)
+        return limit
+
+    def canary_order_risk_limit(
+        self, *, current_nav_usd: float, daily_pnl_usd: float, peak_drawdown_usd: float,
+        open_positions: int, working_orders: int,
+    ) -> float:
+        """Worst-case dollars available for a new entry after promotion and reconciliation."""
+        if (
+            not all(math.isfinite(v) for v in (current_nav_usd, daily_pnl_usd, peak_drawdown_usd))
+            or not 0 < current_nav_usd <= self.canary_max_bankroll_usd
+            or peak_drawdown_usd < 0
+            or open_positions != 0 or working_orders != 0
+        ):
+            return 0.0
+        return max(0.0, min(
+            self.max_trade_usd, self.canary_max_order_risk_usd, current_nav_usd * 0.05,
+            min(self.canary_daily_loss_limit_usd, self.daily_loss_limit(current_nav_usd)) + daily_pnl_usd,
+            self.canary_max_drawdown_usd - peak_drawdown_usd,
+        ))
 
     def collect_secret_values(self) -> list[str]:
         """Collect all non-empty raw secret strings for log scrubbing."""
-        secret_fields: list[SecretStr | None] = [
-            self.dashboard_password,
-            self.dashboard_password_hash,
-            self.session_secret,
-            self.polymarket_private_key,
-            self.llm_primary_api_key,
-            self.anthropic_api_key,
-            self.gemini_api_key,
-            self.llm_fallback_api_key,
-            self.tavily_api_key,
-            self.exa_api_key,
-            self.brave_api_key,
-            self.telegram_bot_token,
-            self.webhook_url,
-            self.claude_code_oauth_token,
-            self.primary.api_key if self.primary else None,
-            self.fallback.api_key if self.fallback else None,
-        ]
-        values: list[str] = []
-        for item in secret_fields:
-            raw = _secret_str_val(item)
-            if len(raw) >= 6:
-                values.append(raw)
-        return values
+        secrets = [value for value in vars(self).values() if isinstance(value, SecretStr)]
+        secrets.extend(value.api_key for value in vars(self).values() if isinstance(value, AIProvider))
+        return [raw for item in secrets if (raw := _secret_str_val(item))]
 
     def to_public_dict(self) -> dict[str, Any]:
         """Export masked settings safe for GET /api/settings responses."""
@@ -394,8 +445,34 @@ class Settings(BaseSettings):
                 for slot in SLOTS
             },
             "models": MODELS,
-            "secrets": {key: credential_status(getattr(self, key)) for key in SECRET_FIELDS},
+            "secrets": {
+                key: {"configured": bool(getattr(self, key))} if key in ACCOUNT_SECRETS
+                else credential_status(getattr(self, key))
+                for key in SECRET_FIELDS
+            },
             "mutable": {
+                "connection_mode": self.connection_mode.value,
+                "holder_address": self.holder_address,
+                "owner_address": self.owner_address,
+                "relayer_api_key_address": self.relayer_api_key_address,
+                "builder_code": self.builder_code,
+                "enable_ensemble_panel": self.enable_ensemble_panel,
+                "platt_extremize_alpha": self.platt_extremize_alpha,
+                "market_blend_weight_ai": self.market_blend_weight_ai,
+                "max_plausible_edge": self.max_plausible_edge,
+                "enable_endgame_data_bonds": self.enable_endgame_data_bonds,
+                "endgame_bond_max_price": self.endgame_bond_max_price,
+                "enable_structural_scanner": self.enable_structural_scanner,
+                "max_factor_exposure_pct": self.max_factor_exposure_pct,
+                "quote_jump_cancel_cents": self.quote_jump_cancel_cents,
+                "enforce_shadow_promotion_gate": self.enforce_shadow_promotion_gate,
+                "canary_max_bankroll_usd": self.canary_max_bankroll_usd,
+                "canary_max_order_risk_usd": self.canary_max_order_risk_usd,
+                "canary_daily_loss_limit_usd": self.canary_daily_loss_limit_usd,
+                "canary_max_drawdown_usd": self.canary_max_drawdown_usd,
+                "canary_max_open_positions": self.canary_max_open_positions,
+                "promotion_min_resolved_clusters": self.promotion_min_resolved_clusters,
+                "promotion_min_shadow_days": self.promotion_min_shadow_days,
                 "paper_starting_balance_usd": self.paper_starting_balance_usd,
                 "llm_timeout_seconds": self.llm_timeout_seconds,
                 "enable_rss_news": self.enable_rss_news,
@@ -486,7 +563,7 @@ class RedactingLogFilter(logging.Filter):
 
     def update(self, secret_values: Sequence[str]) -> None:
         self._secrets: list[str] = sorted(
-            {s for s in secret_values if len(s) >= 6},
+            {s for s in secret_values if s},
             key=len,
             reverse=True,
         )

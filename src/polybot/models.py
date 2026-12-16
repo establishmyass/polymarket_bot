@@ -29,7 +29,30 @@ class BasePolyModel(BaseModel):
 
 class TradingMode(StrEnum):
     PAPER = "paper"
+    SHADOW = "shadow"
+    CANARY = "canary"
     LIVE = "live"
+
+    @property
+    def uses_real_funds(self) -> bool:
+        return self in (TradingMode.CANARY, TradingMode.LIVE)
+
+
+class ConnectionMode(StrEnum):
+    OBSERVE = "observe"
+    SESSION_KEY = "session_key"
+    RELAYER_ACCOUNT = "relayer_account"
+    BUILDER_BOT = "builder_bot"
+    LEGACY_SMART_WALLET = "legacy_smart_wallet"
+    ALLOWLISTED_EOA = "allowlisted_eoa"
+
+
+class GeoblockMode(StrEnum):
+    UNRESTRICTED = "unrestricted"
+    FRONTEND_CLOSE_ONLY_API_OPEN = "frontend_close_only_api_open"
+    CLOSE_ONLY = "close_only"
+    FULLY_BLOCKED = "fully_blocked"
+    UNKNOWN = "unknown"
 
 
 class EngineStateName(StrEnum):
@@ -91,6 +114,82 @@ class ActionRequestKind(StrEnum):
     CIRCUIT_BREAKER = "CIRCUIT_BREAKER"
     UNMATCHED_ARB_LEG = "UNMATCHED_ARB_LEG"
     SYSTEM_ALERT = "SYSTEM_ALERT"
+
+
+# ---------------------------------------------------------------------------
+# Public account evidence and bridge routing
+# ---------------------------------------------------------------------------
+
+
+class SessionGrantEvidence(BasePolyModel):
+    holder_address: str
+    signer_address: str
+    owner_address: str
+    scopes: tuple[str, ...] = ()
+    valid_until: datetime | None = None
+    verified_at: datetime | None = None
+    registry_active: bool = False
+    withdraw_capable: bool = False
+
+
+class AccountReadiness(BasePolyModel):
+    connection_mode: ConnectionMode = ConnectionMode.OBSERVE
+    wallet_type: WalletType | None = None
+    holder_address: str = ""
+    signer_address: str = ""
+    geoblock_mode: GeoblockMode = GeoblockMode.UNKNOWN
+    country_code: str = ""
+    closed_only_account: bool = False
+    can_buy: bool = False
+    can_sell: bool = False
+    can_merge: bool = False
+    can_redeem: bool = False
+    can_withdraw: bool = False
+    gas_sponsored: bool = False
+    missing_approvals: list[str] = Field(default_factory=list)
+    session_grant: SessionGrantEvidence | None = None
+    blocking_reasons: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class BridgeAssetInfo(BasePolyModel):
+    chain_id: str
+    chain_name: str
+    token_address: str
+    token_symbol: str
+    token_name: str = ""
+    decimals: int = Field(ge=0, le=255)
+    min_checkout_usd: float = Field(ge=0, allow_inf_nan=False)
+
+
+class BridgeQuoteInfo(BasePolyModel):
+    quote_id: str
+    from_chain_id: str
+    from_token_address: str
+    from_amount_base_unit: str = Field(pattern=r"^[0-9]+$")
+    to_chain_id: str
+    to_token_address: str
+    est_to_amount_base_unit: str = Field(pattern=r"^[0-9]+$")
+    est_checkout_time_ms: int | None = Field(default=None, ge=0)
+    est_fee_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+class BridgeDepositInstructions(BasePolyModel):
+    holder_address: str
+    addresses: dict[str, str]
+    note: str = ""
+
+
+class BridgeTransferStatus(BasePolyModel):
+    deposit_address: str
+    status: str
+    from_chain_id: str
+    from_token_address: str
+    from_amount_base_unit: str = Field(pattern=r"^[0-9]+$")
+    to_chain_id: str
+    to_token_address: str
+    tx_hash: str = ""
+    created_at: datetime | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -502,6 +601,36 @@ class MarketCandidate(BasePolyModel):
     end_date: datetime | None = None
     resolution_status: str | None = None
     resolution_source: str | None = None
+    description: str = ""
+    clarifications_text: str = ""
+    rules_hash: str = ""
+    clear_book_on_start: bool = False
+    taker_delay_ms: int = Field(default=0, ge=0)
+    itode_enabled: bool = False
+    game_start_at: datetime | None = None
+    neg_risk_market_id: str = ""
+    onchain_event_id: str = ""
+    neg_risk_augmented: bool = False
+    is_other_or_placeholder: bool = False
+    rewards_min_size: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    rewards_max_spread_cents: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    rewards_daily_rate_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+    risk_factor: str = "uncategorized"
+    oracle_kind: str = "uma_objective"
+    dispute_hazard: float = Field(default=0.01, ge=0, le=1)
+    uma_state: str = ""
+
+
+class CompiledMarketRules(BasePolyModel):
+    rules_hash: str
+    oracle_kind: str
+    primary_source: str = ""
+    cutoff_utc: datetime | None = None
+    timezone_note: str = ""
+    subjective_terms: list[str] = Field(default_factory=list)
+    dispute_hazard: float = Field(default=0.01, ge=0, le=1)
+    is_tradable_rule: bool = False
+    rejection_reason: str = ""
 
 
 class ResearchSnippet(BasePolyModel):
@@ -532,7 +661,32 @@ class WhyBullet(BasePolyModel):
     sources: list[int] = Field(default_factory=list)
 
 
-class ForecastResult(BasePolyModel):
+class EnsembleRoleVote(BasePolyModel):
+    role: str
+    provider: str
+    model: str
+    p_raw: float = Field(ge=0, le=1)
+    confidence: float = Field(ge=0, le=1)
+    recommended_action: str = "SKIP"
+    cited_source_ids: list[int] = Field(default_factory=list)
+    rule_veto: bool = False
+    latency_ms: int = Field(default=0, ge=0)
+    estimated_cost_usd: float = Field(default=0.0, ge=0, allow_inf_nan=False)
+
+
+class EnsembleForecastSummary(BasePolyModel):
+    p_extremized: float | None = Field(default=None, ge=0, le=1)
+    p_market_mid: float | None = Field(default=None, ge=0, le=1)
+    p_blended: float | None = Field(default=None, ge=0, le=1)
+    disagreement_std: float | None = Field(default=None, ge=0, le=1)
+    uncertainty_band: float = Field(default=0.0, ge=0, le=1)
+    dispute_haircut: float = Field(default=0.0, ge=0, le=1)
+    abstain_code: str = ""
+    rules_hash: str = ""
+    role_votes: list[EnsembleRoleVote] = Field(default_factory=list)
+
+
+class ForecastResult(EnsembleForecastSummary):
     """Structured AI probability forecast and calibration metadata."""
 
     raw_probability_yes: float = Field(ge=0.0, le=1.0)
@@ -595,6 +749,34 @@ class ArbOpportunity(BasePolyModel):
     reject_reason: str | None = None
 
 
+class StructuralSignal(BasePolyModel, allow_inf_nan=False):
+    kind: Literal["barrier_implication", "negrisk_sum", "endgame_data_bond"]
+    market_ids: list[str]
+    legs: list[dict[str, Any]]
+    min_terminal_payout_usd: float
+    all_in_cost_usd: float = Field(ge=0)
+    net_edge_usd: float
+    rules_verified: bool = False
+    notes: list[str] = Field(default_factory=list)
+
+
+class PromotionGateReport(BasePolyModel, allow_inf_nan=False):
+    evaluated_at: datetime = Field(default_factory=utc_now)
+    cohort_days: int = Field(default=0, ge=0)
+    resolved_clusters: int = Field(default=0, ge=0)
+    simulated_cycles: int = Field(default=0, ge=0)
+    labeled_ratio: float = Field(default=0, ge=0, le=1)
+    model_brier: float | None = Field(default=None, ge=0, le=1)
+    market_brier: float | None = Field(default=None, ge=0, le=1)
+    paired_brier_delta: float | None = None
+    paired_brier_upper_95: float | None = None
+    brier_skill_score: float | None = None
+    shadow_net_pnl_usd: float = 0.0
+    avg_markout_60s_bps: float | None = None
+    eligible_for_canary: bool = False
+    blocking_reasons: list[str] = Field(default_factory=list)
+
+
 class PositionRecord(BasePolyModel):
     """Persisted open or closed trading position."""
 
@@ -605,6 +787,7 @@ class PositionRecord(BasePolyModel):
     event_id: str = ""
     event_title: str = ""
     category: str = ""
+    risk_factor: str = "uncategorized"
     market_slug: str
     question: str
     outcome: OutcomeSide
@@ -644,6 +827,7 @@ class OrderRecord(BasePolyModel):
     mode: TradingMode
     market_id: str
     condition_id: str = ""
+    risk_factor: str = "uncategorized"
     token_id: str
     protocol_version: Literal["v1", "v2"] = "v1"
     settlement_route: SettlementRoute = SettlementRoute.V1_STANDARD
@@ -669,6 +853,7 @@ class DecisionRecord(BasePolyModel):
     id: int | None = None
     mode: TradingMode
     market_id: str
+    condition_id: str = ""
     event_id: str = ""
     question: str
     market_price_yes: float
@@ -688,7 +873,16 @@ class DecisionRecord(BasePolyModel):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     estimated_cost_usd: float = 0.0
-    resolved_yes: int | None = None
+    rules_hash: str = ""
+    p_extremized: float | None = Field(default=None, ge=0, le=1)
+    p_blended: float | None = Field(default=None, ge=0, le=1)
+    disagreement_std: float | None = Field(default=None, ge=0, le=1)
+    abstain_code: str = ""
+    ensemble: EnsembleForecastSummary | None = None
+    resolved_yes: Literal[0, 1] | None = None
+    payout_ratio: float | None = Field(default=None, ge=0, le=1)
+    uma_state: str = ""
+    resolved_at: datetime | None = None
     created_at: datetime = Field(default_factory=utc_now)
 
 
