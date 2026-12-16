@@ -1,13 +1,26 @@
-"""Market quality pre-filters and pre-LLM material-change trigger gating."""
+"""Market quality pre-filters, Tier-3 trap blockers, Tier-1 ranking/diversification, and pre-LLM gating."""
 
 from __future__ import annotations
 
+import math
+import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
 from polybot.config import Settings
 from polybot.models import MarketCandidate, OrderBookSnapshot
+
+_SHORT_CRYPTO_RE = re.compile(
+    r"\b(?:5[\s-]?m(?:in(?:ute)?)?|15[\s-]?m(?:in(?:ute)?)?|1[\s-]?h(?:our|r)?|"
+    r"5m|15m|1h)\b.*\b(?:up\s+or\s+down|higher\s+or\s+lower|up/down)\b|"
+    r"\b(?:btc|bitcoin|eth|ethereum|sol|solana|xrp)\b.*\b(?:5m|15m|1h|5[\s-]?min|15[\s-]?min|1[\s-]?hour)\b|"
+    r"\b(?:up\s+or\s+down)\b.*\b(?:5[\s-]?min|15[\s-]?min|1[\s-]?hour|5m|15m|1h)\b",
+    re.IGNORECASE,
+)
+_DISPUTED_UMA_STATES = frozenset({"challenged", "disputed", "arbitration"})
+_DATA_ORACLES = frozenset({"data_oracle", "chainlink_twap"})
 
 
 @dataclass(slots=True)
@@ -42,6 +55,38 @@ def _parse_iso_dt(value: datetime | str | None) -> datetime | None:
         return None
 
 
+def is_short_crypto_latency_market(market: MarketCandidate, *, now: datetime | None = None) -> bool:
+    """Return True for Tier-3 5m/15m/1h ultra-short crypto Up/Down latency markets."""
+    haystack = f"{market.question} {market.slug} {market.event_title}"
+    if _SHORT_CRYPTO_RE.search(haystack):
+        return True
+    if market.oracle_kind == "chainlink_twap" and market.end_date is not None:
+        ts_now = (now or datetime.now(UTC)).astimezone(UTC)
+        end_dt = _parse_iso_dt(market.end_date)
+        if end_dt is not None and (end_dt - ts_now).total_seconds() <= 7200:
+            return True
+    return False
+
+
+def is_delayed_or_inplay_sports(market: MarketCandidate, *, now: datetime | None = None) -> bool:
+    """Return True for Tier-3 delayed-match or already-started in-play sports markets."""
+    if market.taker_delay_ms > 0:
+        return True
+    if market.game_start_at is not None:
+        ts_now = (now or datetime.now(UTC)).astimezone(UTC)
+        start_dt = _parse_iso_dt(market.game_start_at)
+        if start_dt is not None and ts_now >= start_dt:
+            return True
+    return False
+
+
+def is_high_prob_judgment_bond(market: MarketCandidate, *, threshold: float = 0.98) -> bool:
+    """Return True for >0.98 judgment bonds (99:1 wipe-ratio trap on subjective/UMA markets)."""
+    if market.oracle_kind in _DATA_ORACLES:
+        return False
+    return market.yes_price > threshold or market.no_price > threshold
+
+
 def evaluate_market_filters(
     market: MarketCandidate,
     settings: Settings,
@@ -52,12 +97,8 @@ def evaluate_market_filters(
     min_price: float = 0.02,
     max_price: float = 0.98,
 ) -> FilterResult:
-    """Evaluate tradability, liquidity, spread, horizon, and blocklist rules on ``market``.
-
-    Returns every individual check so ``scan_runs`` and ``ai_decisions.trace_json`` capture
-    the exact values and limits evaluated at decision time.
-    """
-    ts_now = now or datetime.now(UTC)
+    """Evaluate tradability, Tier-3 trap blockers, liquidity, spread, horizon, and blocklist rules."""
+    ts_now = (now or datetime.now(UTC)).astimezone(UTC)
     checks: list[dict[str, Any]] = []
     first_failure: tuple[str, str] | None = None
 
@@ -91,14 +132,57 @@ def evaluate_market_filters(
         "not_accepting_orders",
         "Market is not accepting orders",
     )
+    is_placeholder = bool(market.is_augmented_placeholder or market.is_other_or_placeholder)
     _record(
         "not_placeholder",
-        not market.is_augmented_placeholder,
+        not is_placeholder,
         True,
-        not market.is_augmented_placeholder,
+        not is_placeholder,
         "augmented_placeholder",
-        "Augmented NegRisk placeholder outcome excluded",
+        "Augmented NegRisk Other/placeholder outcome excluded",
     )
+
+    uma_state_norm = (market.uma_state or "").strip().lower()
+    uma_ok = uma_state_norm not in _DISPUTED_UMA_STATES
+    _record(
+        "uma_not_disputed",
+        uma_state_norm or "clear",
+        "not_disputed",
+        uma_ok,
+        "uma_disputed",
+        f"Market oracle is in disputed state: {uma_state_norm}",
+    )
+
+    short_crypto = is_short_crypto_latency_market(market, now=ts_now)
+    _record(
+        "not_tier3_short_crypto",
+        not short_crypto,
+        True,
+        not short_crypto,
+        "tier3_short_crypto",
+        "Ultra-short 5m/15m/1h crypto latency market blocked (Tier-3 trap)",
+    )
+
+    delayed_sports = is_delayed_or_inplay_sports(market, now=ts_now)
+    _record(
+        "not_tier3_delayed_sports",
+        not delayed_sports,
+        True,
+        not delayed_sports,
+        "tier3_delayed_sports",
+        f"Delayed/in-play sports market blocked (taker_delay_ms={market.taker_delay_ms})",
+    )
+
+    judgment_bond = is_high_prob_judgment_bond(market, threshold=max_price)
+    _record(
+        "not_tier3_judgment_bond",
+        not judgment_bond,
+        True,
+        not judgment_bond,
+        "tier3_judgment_bond",
+        "High-probability (>0.98) judgment bond blocked (wipe-ratio trap)",
+    )
+
     _record(
         "not_blocked",
         not is_blocked,
@@ -178,6 +262,135 @@ def evaluate_market_filters(
     return FilterResult(passed=True, skip_code=None, reason="passed", checks=checks)
 
 
+def score_tier1_edge_potential(
+    market: MarketCandidate,
+    *,
+    now: datetime | None = None,
+) -> float:
+    """Score a market by Tier-1 AI edge potential (low fees, mid-liquidity, 3-60d catalyst window)."""
+    ts_now = (now or datetime.now(UTC)).astimezone(UTC)
+    score = 0.0
+
+    # 1. Fee tier preference: zero/1% fee categories vastly outperform 5% fee traps
+    rate = market.fee_schedule.rate
+    if rate <= 0.0:
+        score += 4.0
+    elif rate <= 0.01:
+        score += 3.0
+    elif rate <= 0.025:
+        score += 0.5
+    else:
+        score -= 2.0
+
+    # 2. Mid-liquidity sweet spot ($10k - $250k): calibration error ~3x higher than mega-liquid books
+    liq = market.liquidity_usd
+    if 10_000.0 <= liq <= 250_000.0:
+        score += 3.5
+    elif 5_000.0 <= liq < 10_000.0 or 250_000.0 < liq <= 1_000_000.0:
+        score += 1.0
+    else:
+        score -= 0.5
+
+    # 3. Catalyst horizon sweet spot: 3 - 60 days to resolution
+    if market.end_date is not None:
+        end_dt = _parse_iso_dt(market.end_date)
+        if end_dt is not None:
+            days = max(0.0, (end_dt - ts_now).total_seconds() / 86400.0)
+            if 3.0 <= days <= 60.0:
+                score += 3.0
+            elif 1.0 <= days < 3.0 or 60.0 < days <= 90.0:
+                score += 1.0
+            else:
+                score -= 1.0
+
+    # 4. Mid-probability uncertainty region (0.15 - 0.85) has richer forecasting alpha
+    if 0.15 <= market.yes_price <= 0.85:
+        score += 1.0
+
+    # 5. Tight spread & low dispute hazard
+    if market.spread is not None and market.spread <= 0.03:
+        score += 0.75
+    if market.oracle_kind in ("data_oracle", "uma_objective"):
+        score += 0.75
+    score -= 12.0 * max(0.0, market.dispute_hazard)
+
+    # 6. Mild log-volume tiebreaker
+    score += 0.25 * math.log10(max(1.0, market.volume_24h_usd))
+    return round(score, 6)
+
+
+def _factor_bucket(market: MarketCandidate) -> str:
+    rf = (market.risk_factor or "").strip().lower()
+    if rf and rf != "uncategorized":
+        return f"factor:{rf}"
+    if market.event_id:
+        return f"event:{market.event_id}"
+    return f"market:{market.market_id}"
+
+
+def rank_and_diversify_candidates(
+    candidates: Sequence[tuple[MarketCandidate, list[dict[str, Any]]]],
+    settings: Settings,
+    *,
+    max_per_factor: int = 2,
+    max_per_event: int = 2,
+    now: datetime | None = None,
+) -> list[tuple[MarketCandidate, list[dict[str, Any]]]]:
+    """Rank candidates by Tier-1 edge potential and diversify across ``risk_factor`` and ``event_id``.
+
+    Prevents correlated families (e.g. 5 BTC barriers) from monopolizing an 8-slot scan.
+    """
+    limit = settings.max_markets_per_scan
+    scored = sorted(
+        candidates,
+        key=lambda item: (
+            score_tier1_edge_potential(item[0], now=now),
+            item[0].volume_24h_usd,
+            item[0].liquidity_usd,
+        ),
+        reverse=True,
+    )
+
+    selected: list[tuple[MarketCandidate, list[dict[str, Any]]]] = []
+    selected_ids: set[str] = set()
+    factor_counts: dict[str, int] = {}
+    event_counts: dict[str, int] = {}
+
+    # Pass 1: strictly diversify (max 1 per factor and 1 per event)
+    for item in scored:
+        if len(selected) >= limit:
+            break
+        m = item[0]
+        f_key = _factor_bucket(m)
+        e_key = m.event_id or m.market_id
+        if factor_counts.get(f_key, 0) >= 1 or event_counts.get(e_key, 0) >= 1:
+            continue
+        selected.append(item)
+        selected_ids.add(m.market_id)
+        factor_counts[f_key] = factor_counts.get(f_key, 0) + 1
+        event_counts[e_key] = event_counts.get(e_key, 0) + 1
+
+    # Pass 2: allow up to max_per_factor / max_per_event to fill remaining scan slots
+    for item in scored:
+        if len(selected) >= limit:
+            break
+        m = item[0]
+        if m.market_id in selected_ids:
+            continue
+        f_key = _factor_bucket(m)
+        e_key = m.event_id or m.market_id
+        if factor_counts.get(f_key, 0) >= max_per_factor:
+            continue
+        if event_counts.get(e_key, 0) >= max_per_event:
+            continue
+        selected.append(item)
+        selected_ids.add(m.market_id)
+        factor_counts[f_key] = factor_counts.get(f_key, 0) + 1
+        event_counts[e_key] = event_counts.get(e_key, 0) + 1
+
+    return selected
+
+
 def evaluate_pre_llm_trigger_gate(
     market: MarketCandidate,
     news_hash: str,
@@ -186,6 +399,7 @@ def evaluate_pre_llm_trigger_gate(
     settings: Settings,
     orderbook: OrderBookSnapshot | None = None,
     has_open_position: bool = False,
+    rules_hash: str = "",
     now: datetime | None = None,
     position_recheck_interval_seconds: int = 3600,
 ) -> TriggerGateResult:
@@ -193,11 +407,12 @@ def evaluate_pre_llm_trigger_gate(
 
     Triggers when any of:
     1. Never evaluated previously (``last_decision is None``)
-    2. ``|mid_now - last_price| >= settings.llm_price_move_trigger``
-    3. ``news_hash != last_news_hash``
-    4. Open position scheduled re-check interval has elapsed
+    2. Settlement ``rules_hash`` changed since last decision
+    3. ``|mid_now - last_price| >= settings.llm_price_move_trigger``
+    4. ``news_hash != last_news_hash``
+    5. Open position scheduled re-check interval has elapsed
     """
-    ts_now = now or datetime.now(UTC)
+    ts_now = (now or datetime.now(UTC)).astimezone(UTC)
     mid_now = (
         orderbook.mid_price
         if (orderbook is not None and orderbook.mid_price is not None)
@@ -210,6 +425,12 @@ def evaluate_pre_llm_trigger_gate(
             reason="first_evaluation",
             checks=[{"id": "trigger_gate", "value": "never_evaluated", "limit": "evaluate", "ok": True}],
         )
+
+    effective_rules_hash = rules_hash or market.rules_hash or ""
+    last_rules_hash = str(last_decision.get("rules_hash", "") or "")
+    rules_changed = bool(
+        effective_rules_hash and last_rules_hash and effective_rules_hash != last_rules_hash
+    )
 
     last_price = float(last_decision.get("market_price_yes", mid_now))
     price_delta = abs(mid_now - last_price)
@@ -227,6 +448,12 @@ def evaluate_pre_llm_trigger_gate(
     recheck_due = bool(has_open_position and elapsed_seconds >= position_recheck_interval_seconds)
 
     checks = [
+        {
+            "id": "rules_hash_changed",
+            "value": rules_changed,
+            "limit": True,
+            "ok": rules_changed,
+        },
         {
             "id": "price_retrigger_delta",
             "value": round(price_delta, 4),
@@ -247,6 +474,8 @@ def evaluate_pre_llm_trigger_gate(
         },
     ]
 
+    if rules_changed:
+        return TriggerGateResult(should_call_llm=True, reason="rules_changed", checks=checks)
     if price_moved:
         return TriggerGateResult(should_call_llm=True, reason="price_moved", checks=checks)
     if news_changed:
@@ -256,7 +485,7 @@ def evaluate_pre_llm_trigger_gate(
 
     return TriggerGateResult(
         should_call_llm=False,
-        reason="No material price move or news change since last evaluation",
+        reason="No material price move, rule edit, or news change since last evaluation",
         skip_code="no_material_change",
         checks=checks,
     )

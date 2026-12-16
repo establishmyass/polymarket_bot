@@ -17,12 +17,16 @@ from polybot.db import Database
 from polybot.llm.base import LLMError, LLMQuotaExceededError
 from polybot.llm.router import FallbackLLMRouter
 from polybot.models import (
+    AccountReadiness,
     ActionRequestKind,
     ActionRequestRecord,
+    CompiledMarketRules,
     DecisionRecord,
     EngineStateName,
     EngineStatus,
+    EnsembleForecastSummary,
     FeeScheduleModel,
+    ForecastResult,
     MarketCandidate,
     OrderBookSnapshot,
     OrderRecord,
@@ -34,14 +38,30 @@ from polybot.models import (
 )
 from polybot.polymarket.execution import CANCELLABLE, spendable_profit
 from polybot.research.aggregator import ResearchAggregator
+from polybot.research.rules import (
+    apply_compiled_rules_to_market,
+    compile_market_rules,
+    persist_rule_snapshot,
+)
 from polybot.strategy.arbitrage import quote_binary_arbitrage
 from polybot.strategy.exits import evaluate_position_exit, find_stale_resting_orders
-from polybot.strategy.filters import evaluate_market_filters, evaluate_pre_llm_trigger_gate
+from polybot.strategy.filters import (
+    evaluate_market_filters,
+    evaluate_pre_llm_trigger_gate,
+    rank_and_diversify_candidates,
+)
+from polybot.strategy.promotion import may_increase_risk
 from polybot.strategy.quant import (
     evaluate_directional_trade,
     is_daily_loss_breached,
     next_utc_midnight,
 )
+from polybot.strategy.quotes import (
+    check_quote_cancel_triggers,
+    compute_maker_vs_taker_plan,
+    should_replace_resting_quote,
+)
+from polybot.strategy.structure import scan_structural_opportunities
 
 logger = logging.getLogger(__name__)
 
@@ -172,8 +192,38 @@ def _parse_dt(val: datetime | str | None) -> datetime | None:
         return None
 
 
+def _forecast_from_decision_row(row: dict[str, Any] | None) -> ForecastResult | None:
+    """Reconstruct a lightweight ``ForecastResult`` from a persisted ``ai_decisions`` row."""
+    if not row:
+        return None
+    raw_p = row.get("raw_ai_prob_yes")
+    cal_p = row.get("calibrated_ai_prob_yes")
+    p_blended = row.get("p_blended")
+    if raw_p is None and cal_p is None and p_blended is None:
+        return None
+    base_cal = float(p_blended if p_blended is not None else (cal_p if cal_p is not None else raw_p))
+    base_raw = float(raw_p if raw_p is not None else base_cal)
+    conf = float(row.get("confidence") if row.get("confidence") is not None else 0.5)
+    action = str(row.get("recommended_action") or "SKIP").upper()
+    return ForecastResult(
+        raw_probability_yes=max(0.0, min(1.0, base_raw)),
+        calibrated_probability_yes=max(0.0, min(1.0, base_cal)),
+        p_blended=max(0.0, min(1.0, float(p_blended))) if p_blended is not None else None,
+        p_extremized=float(row["p_extremized"]) if row.get("p_extremized") is not None else None,
+        disagreement_std=(
+            float(row["disagreement_std"]) if row.get("disagreement_std") is not None else None
+        ),
+        abstain_code=str(row.get("abstain_code") or ""),
+        rules_hash=str(row.get("rules_hash") or ""),
+        confidence=max(0.0, min(1.0, conf)),
+        recommended_action=action,
+        provider_name=str(row.get("provider_name") or ""),
+        model_name=str(row.get("model_name") or ""),
+    )
+
+
 class BotEngine:
-    """Three-loop trading supervisor with persistent SQLite engine state and SSE updates."""
+    """Three-loop trading supervisor with persistent SQLite engine state, rule guards, and SSE updates."""
 
     def __init__(
         self,
@@ -181,11 +231,12 @@ class BotEngine:
         settings: Settings,
         db: Database,
         adapter: TradingAdapterProtocol,
-        llm_router: FallbackLLMRouter,
-        researcher: ResearchAggregator,
+        llm_router: FallbackLLMRouter | None,
+        researcher: ResearchAggregator | None,
         hub: SliceNotifierProtocol | None = None,
         inbox: Any | None = None,
         alert_callback: Any | None = None,
+        account_readiness: AccountReadiness | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -195,6 +246,7 @@ class BotEngine:
         self.hub = hub
         self.inbox = inbox
         self.alert_callback = alert_callback
+        self.account_readiness = account_readiness
 
         self.mode: TradingMode = adapter.mode
         self.state: EngineStateName = EngineStateName.RUNNING
@@ -210,6 +262,9 @@ class BotEngine:
         self._tasks: list[asyncio.Task[Any]] = []
         self._pending_cancel_retry: dict[str, dict[str, Any]] = {}
         self._last_markets: list[MarketCandidate] = []
+        self._markets_by_id: dict[str, MarketCandidate] = {}
+        self._compiled_rules_by_id: dict[str, CompiledMarketRules] = {}
+        self._last_order_mid: dict[str, float] = {}
 
     def _emit(self, *slices: str) -> None:
         if self.hub is not None and slices:
@@ -226,6 +281,79 @@ class BotEngine:
             loop_heartbeats=dict(self.loop_heartbeats),
         )
 
+    async def _resolve_account_readiness(self) -> AccountReadiness | None:
+        getter = getattr(self.adapter, "get_account_readiness", None)
+        if callable(getter):
+            try:
+                res = getter()
+                if asyncio.iscoroutine(res):
+                    res = await res
+                if isinstance(res, AccountReadiness):
+                    return res
+            except Exception as exc:
+                logger.warning("Adapter get_account_readiness failed: %s", type(exc).__name__)
+        return self.account_readiness
+
+    async def _maybe_sync_resolutions(self) -> int:
+        sync_fn = getattr(self.adapter, "sync_resolutions", None)
+        if not callable(sync_fn):
+            return 0
+        try:
+            res = sync_fn()
+            if asyncio.iscoroutine(res):
+                res = await res
+            if isinstance(res, int):
+                return res
+            if isinstance(res, dict):
+                return int(res.get("labeled", res.get("count", 0)) or 0)
+        except Exception as exc:
+            logger.warning("Resolution sync failed (%s)", type(exc).__name__)
+        return 0
+
+    async def _cancel_resting_entry_orders(
+        self,
+        *,
+        market_id: str | None = None,
+        reason: str = "risk_cancel",
+    ) -> int:
+        """Immediately cancel open/resting BUY entry orders (globally or for one market)."""
+        open_orders = await self.db.list_orders(self.mode, statuses=CANCELLABLE, limit=-1)
+        targets = [
+            o
+            for o in open_orders
+            if str(o.get("side", "")).upper() == OrderSide.BUY.value
+            and (market_id is None or str(o.get("market_id")) == market_id)
+        ]
+        if not targets:
+            return 0
+
+        cancelled_count = 0
+        for order in targets:
+            oid = str(order["id"])
+            try:
+                ok, fail_reason = await self.adapter.cancel_order(
+                    oid,
+                    order.get("exchange_order_id"),
+                )
+            except Exception as exc:
+                ok, fail_reason = False, type(exc).__name__
+            if ok:
+                cancelled_count += 1
+                self._pending_cancel_retry.pop(oid, None)
+                self._last_order_mid.pop(oid, None)
+            else:
+                self._pending_cancel_retry[oid] = order
+                logger.warning("Failed to cancel entry order %s (%s): %s", oid, reason, fail_reason)
+        if cancelled_count:
+            await self.db.log_event(
+                "WARNING",
+                "orders",
+                f"Cancelled {cancelled_count} resting entry order(s): {reason}",
+                data={"market_id": market_id, "reason": reason, "count": cancelled_count},
+            )
+            self._emit("orders", "log")
+        return cancelled_count
+
     async def load_state(self) -> EngineStatus:
         """Load persistent ``engine_state`` from SQLite BEFORE any background loop begins."""
         raw = await self.db.get_engine_state()
@@ -239,8 +367,22 @@ class BotEngine:
         return self.status
 
     async def start(self) -> None:
-        """Load persisted state first, then launch the 3 supervised async loops."""
+        """Load persisted state, enforce boot promotion gate for real-funds modes, then start loops."""
         await self.load_state()
+        if self.mode.uses_real_funds and self.state == EngineStateName.RUNNING:
+            readiness = await self._resolve_account_readiness()
+            allowed, reasons, _report = await may_increase_risk(
+                self.db,
+                self.settings,
+                mode=self.mode,
+                account_readiness=readiness,
+                persist_gate=True,
+            )
+            if not allowed:
+                await self.pause(
+                    reason=f"Promotion/readiness gate blocked boot: {', '.join(reasons[:3])}",
+                    actor="system",
+                )
         if self._tasks:
             return
         self._stop_event.clear()
@@ -263,7 +405,8 @@ class BotEngine:
         if self.settings.cancel_open_orders_on_shutdown:
             open_orders = await self.db.list_orders(
                 self.mode,
-                statuses=CANCELLABLE, limit=-1,
+                statuses=CANCELLABLE,
+                limit=-1,
             )
             if open_orders:
                 await self.adapter.cancel_all_open_orders(open_orders)
@@ -275,7 +418,7 @@ class BotEngine:
         resumes_at: datetime | None = None,
         actor: str = "operator",
     ) -> EngineStatus:
-        """Pause new trade entries while keeping exits and wallet sync active."""
+        """Pause new trade entries, immediately cancel resting entry orders, and keep exits active."""
         await self.db.set_engine_state(
             EngineStateName.PAUSED,
             reason=reason,
@@ -283,6 +426,7 @@ class BotEngine:
         )
         if (await self.load_state()).state != EngineStateName.PAUSED:
             return self.status
+        await self._cancel_resting_entry_orders(reason=f"pause:{reason}")
         await self.db.log_event(
             "WARNING",
             "engine",
@@ -294,7 +438,7 @@ class BotEngine:
         return self.status
 
     async def resume(self, *, actor: str = "operator") -> EngineStatus:
-        """Resume autonomous trading."""
+        """Resume autonomous trading after verifying unified promotion/readiness gate."""
         current = await self.db.get_engine_state()
         if (
             self.mode == TradingMode.LIVE and current["state"] == "stopped"
@@ -304,6 +448,28 @@ class BotEngine:
             )
         ):
             return await self.load_state()
+
+        if self.mode.uses_real_funds:
+            readiness = await self._resolve_account_readiness()
+            allowed, reasons, _report = await may_increase_risk(
+                self.db,
+                self.settings,
+                mode=self.mode,
+                account_readiness=readiness,
+                persist_gate=True,
+                check_engine_state=False,
+            )
+            if not allowed:
+                await self.db.log_event(
+                    "WARNING",
+                    "engine",
+                    f"Resume blocked by promotion gate: {', '.join(reasons[:3])}",
+                    actor=actor,
+                    data={"blocking_reasons": reasons},
+                )
+                self._emit("engine", "log")
+                return await self.load_state()
+
         await self.db.set_engine_state(EngineStateName.RUNNING, expected=current)
         if (await self.load_state()).state != EngineStateName.RUNNING:
             return self.status
@@ -318,16 +484,15 @@ class BotEngine:
         reason: str = "Stopped by operator",
     ) -> dict[str, Any]:
         """Emergency Stop: persist ``stopped`` FIRST, cancel owned open orders, report failures."""
-        # 1. Persist stopped state BEFORE network calls so restarts never undo Stop
         self.state = EngineStateName.STOPPED
         self.reason = reason
         self.resumes_at = None
         await self.db.set_engine_state(EngineStateName.STOPPED, reason=reason, resumes_at=None)
 
-        # 2. Cancel all owned open/resting orders
         open_orders = await self.db.list_orders(
             self.mode,
-            statuses=CANCELLABLE, limit=-1,
+            statuses=CANCELLABLE,
+            limit=-1,
         )
         order_by_id = {str(o["id"]): o for o in open_orders}
 
@@ -346,6 +511,7 @@ class BotEngine:
 
         for oid in cancelled:
             self._pending_cancel_retry.pop(oid, None)
+            self._last_order_mid.pop(oid, None)
 
         for entry in not_cancelled:
             oid = str(entry.get("id", ""))
@@ -367,7 +533,7 @@ class BotEngine:
         }
 
     # -----------------------------------------------------------------------
-    # Loop 1: Discovery, Research, AI Forecast & Quant Execution
+    # Loop 1: Discovery, Rules, Research, AI Forecast, Quoter & Structural Scan
     # -----------------------------------------------------------------------
 
     def refresh_timers(self, changes: dict[str, Any], *, activated: bool) -> None:
@@ -378,7 +544,10 @@ class BotEngine:
     async def _next_tick(self, name: str) -> None:
         event = self._wake[name]
         with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(event.wait(), timeout=getattr(self.settings, f"{name}_interval_seconds"))
+            await asyncio.wait_for(
+                event.wait(),
+                timeout=getattr(self.settings, f"{name}_interval_seconds"),
+            )
         event.clear()
 
     async def _scan_loop(self) -> None:
@@ -432,7 +601,6 @@ class BotEngine:
                         await self.alert_callback(req)
             return req
 
-        # Direct DB fallback if InboxService isn't attached
         existing = await self.db.list_open_action_requests(self.mode)
         for item in existing:
             if item.get("kind") == kind.value:
@@ -459,19 +627,76 @@ class BotEngine:
             cash += self.latest_balances.usdce
         return cash
 
+    async def _resolve_market_for_id(self, market_id: str) -> MarketCandidate | None:
+        cached = self._markets_by_id.get(market_id)
+        if cached is not None:
+            return cached
+        getter = getattr(self.adapter, "get_market", None)
+        if callable(getter):
+            try:
+                res = getter(market_id)
+                if asyncio.iscoroutine(res):
+                    res = await res
+                if isinstance(res, MarketCandidate):
+                    self._markets_by_id[res.market_id] = res
+                    return res
+            except Exception:
+                return None
+        return None
+
+    async def _check_nav_circuit_breaker(
+        self,
+        *,
+        bankroll_usd: float,
+        ts_now: datetime,
+    ) -> tuple[bool, float, float]:
+        """Check UTC flow-adjusted daily NAV loss and peak drawdown breaches."""
+        nav_metrics = await self.db.get_daily_nav_risk_metrics(self.mode, now=ts_now)
+        daily_pnl = float(nav_metrics["daily_pnl_usd"])
+        peak_dd = float(nav_metrics["peak_drawdown_usd"])
+
+        breached, loss_limit = is_daily_loss_breached(
+            daily_pnl,
+            self.settings,
+            bankroll_usd=bankroll_usd,
+        )
+        dd_breached = (
+            self.mode == TradingMode.CANARY
+            and peak_dd >= self.settings.canary_max_drawdown_usd
+        )
+        if breached or dd_breached:
+            resumes = next_utc_midnight(ts_now)
+            reason = (
+                f"Canary peak drawdown reached (${peak_dd:.2f} >= ${self.settings.canary_max_drawdown_usd:.2f})"
+                if dd_breached
+                else f"Daily loss limit reached (${daily_pnl:.2f} <= -${loss_limit:.2f})"
+            )
+            await self.pause(reason=reason, resumes_at=resumes, actor="system")
+            await self._raise_action_request(
+                kind=ActionRequestKind.CIRCUIT_BREAKER,
+                title="Risk circuit breaker tripped — trading paused until UTC midnight",
+                payload={
+                    "daily_pnl_usd": round(daily_pnl, 2),
+                    "peak_drawdown_usd": round(peak_dd, 2),
+                    "resumes_at": resumes.isoformat(),
+                },
+            )
+            return True, daily_pnl, peak_dd
+        return False, daily_pnl, peak_dd
+
     async def run_scan_once(
         self,
         *,
         trigger: str = "scheduled",
         now: datetime | None = None,
     ) -> dict[str, Any]:
-        """Execute one full discovery -> filter -> research -> LLM -> quant -> execution pass."""
+        """Execute one full discovery -> rules -> filter -> research -> LLM -> quant -> execution pass."""
         await self.load_state()
         if self._scan_lock.locked():
             raise ScanAlreadyRunningError("A market scan is already in progress")
 
         async with self._scan_lock:
-            ts_now = now or datetime.now(UTC)
+            ts_now = (now or datetime.now(UTC)).astimezone(UTC)
             self.loop_heartbeats["scan"] = time.time()
 
             # Auto-resume from scheduled daily-loss pause once UTC midnight arrives
@@ -497,22 +722,14 @@ class BotEngine:
             positions_val = sum(
                 float(p["shares"]) * float(p["current_bid"]) for p in open_positions
             )
-            bankroll_usd = max(0, cash_usd + positions_val)
-            daily_pnl = await self.db.daily_pnl_usd(self.mode)
+            bankroll_usd = max(0.0, cash_usd + positions_val)
 
-            breached, loss_limit = is_daily_loss_breached(daily_pnl, self.settings, bankroll_usd=bankroll_usd)
-            if breached:
+            cb_tripped, daily_pnl, peak_dd = await self._check_nav_circuit_breaker(
+                bankroll_usd=bankroll_usd,
+                ts_now=ts_now,
+            )
+            if cb_tripped:
                 resumes = next_utc_midnight(ts_now)
-                await self.pause(
-                    reason=f"Daily loss limit reached (${daily_pnl:.2f} <= -${loss_limit:.2f})",
-                    resumes_at=resumes,
-                    actor="system",
-                )
-                await self._raise_action_request(
-                    kind=ActionRequestKind.CIRCUIT_BREAKER,
-                    title="Daily loss limit reached — trading paused until UTC midnight",
-                    payload={"daily_pnl_usd": round(daily_pnl, 2), "resumes_at": resumes.isoformat()},
-                )
                 return {
                     "skipped": True,
                     "reason": "daily_loss_limit_reached",
@@ -520,6 +737,26 @@ class BotEngine:
                     "steps": {},
                     "skips": {"daily_loss_limit_reached": 1},
                 }
+
+            # Unified promotion & readiness gate for real-funds modes (CANARY / LIVE)
+            if self.mode.uses_real_funds:
+                readiness = await self._resolve_account_readiness()
+                allowed, block_reasons, _gate = await may_increase_risk(
+                    self.db,
+                    self.settings,
+                    mode=self.mode,
+                    account_readiness=readiness,
+                    persist_gate=True,
+                    now=ts_now,
+                )
+                if not allowed:
+                    return {
+                        "skipped": True,
+                        "reason": "promotion_gate_blocked",
+                        "blocking_reasons": block_reasons,
+                        "steps": {},
+                        "skips": {"promotion_gate_blocked": 1},
+                    }
 
             if self.llm_router is None or not self.llm_router.configured:
                 self._emit("engine", "health", "inbox")
@@ -533,6 +770,7 @@ class BotEngine:
                 "llm_evaluated": 0,
                 "had_edge": 0,
                 "traded": 0,
+                "structural_signals": 0,
             }
             skips: dict[str, int] = {}
             error_msg: str | None = None
@@ -541,12 +779,38 @@ class BotEngine:
                 skips[code] = skips.get(code, 0) + 1
 
             try:
-                markets = await self.adapter.discover_markets(limit=100)
-                self._last_markets = list(markets)
-                steps["open"] = len(markets)
+                raw_markets = await self.adapter.discover_markets(limit=100)
+                enriched_markets: list[MarketCandidate] = []
+                require_verified_rules = self.mode != TradingMode.PAPER
+
+                for raw_mkt in raw_markets:
+                    compiled = compile_market_rules(raw_mkt)
+                    rules_changed, _prev = await persist_rule_snapshot(
+                        self.db, raw_mkt, compiled, observed_at=ts_now
+                    )
+                    mkt = apply_compiled_rules_to_market(raw_mkt, compiled)
+                    self._markets_by_id[mkt.market_id] = mkt
+                    self._compiled_rules_by_id[mkt.market_id] = compiled
+                    enriched_markets.append(mkt)
+                    if rules_changed or mkt.clear_book_on_start:
+                        await self._cancel_resting_entry_orders(
+                            market_id=mkt.market_id,
+                            reason="rules_changed" if rules_changed else "clear_book_on_start",
+                        )
+
+                self._last_markets = list(enriched_markets)
+                steps["open"] = len(enriched_markets)
 
                 passed_candidates: list[tuple[MarketCandidate, list[dict[str, Any]]]] = []
-                for market in markets:
+                for market in enriched_markets:
+                    compiled = self._compiled_rules_by_id[market.market_id]
+                    if compiled.rejection_reason == "contradictory_rules":
+                        _bump_skip("contradictory_rules")
+                        continue
+                    if require_verified_rules and not compiled.is_tradable_rule:
+                        _bump_skip(compiled.rejection_reason or "unverified_rules")
+                        continue
+
                     blocked = await self.db.is_market_blocked(
                         market.market_id,
                         self.mode,
@@ -565,33 +829,58 @@ class BotEngine:
 
                 steps["passed_filters"] = len(passed_candidates)
 
-                # Prioritize highest 24h volume / liquidity candidates up to max_markets_per_scan
-                passed_candidates.sort(
-                    key=lambda item: (item[0].volume_24h_usd, item[0].liquidity_usd),
-                    reverse=True,
+                # Rank by Tier-1 edge potential and diversify across risk_factor & event_id
+                selected = rank_and_diversify_candidates(
+                    passed_candidates,
+                    self.settings,
+                    now=ts_now,
                 )
-                selected = passed_candidates[: self.settings.max_markets_per_scan]
 
-                open_market_ids = {str(p["market_id"]) for p in open_positions}
+                # Always review ALL held open-position markets even if they dropped out of top-N!
+                selected_ids = {m.market_id for m, _ in selected}
+                open_by_market: dict[str, dict[str, Any]] = {
+                    str(p["market_id"]): p for p in open_positions
+                }
+                for held_mid in open_by_market:
+                    if held_mid in selected_ids:
+                        continue
+                    held_mkt = await self._resolve_market_for_id(held_mid)
+                    if held_mkt is not None:
+                        compiled = compile_market_rules(held_mkt)
+                        await persist_rule_snapshot(self.db, held_mkt, compiled, observed_at=ts_now)
+                        held_mkt = apply_compiled_rules_to_market(held_mkt, compiled)
+                        self._markets_by_id[held_mkt.market_id] = held_mkt
+                        self._compiled_rules_by_id[held_mkt.market_id] = compiled
+                        selected.append((held_mkt, [{"id": "held_position_review", "ok": True}]))
+                        selected_ids.add(held_mid)
+
+                open_market_ids = set(open_by_market.keys())
+                scanned_books: dict[str, OrderBookSnapshot] = {}
 
                 for market, filter_checks in selected:
                     if self.state != EngineStateName.RUNNING:
                         break
                     try:
                         yes_book = await self.adapter.get_orderbook(market.yes_token_id)
+                        scanned_books[market.yes_token_id] = yes_book
                     except Exception as exc:
-                        logger.warning("Quote unavailable for %s (%s)", market.market_id, type(exc).__name__)
+                        logger.warning(
+                            "Quote unavailable for %s (%s)", market.market_id, type(exc).__name__
+                        )
                         _bump_skip("book_unavailable")
                         continue
 
                     router, researcher = self.llm_router, self.researcher
-                    if not router.configured:
+                    if router is None or not router.configured or researcher is None:
                         break
-                    research = await researcher.gather(market.question)
+                    research = await researcher.gather(market.question, now=ts_now)
                     steps["researched"] += 1
 
                     last_decision = await self._get_latest_market_decision(market.market_id)
                     has_open = market.market_id in open_market_ids
+                    existing_pos = open_by_market.get(market.market_id)
+                    compiled_rules = self._compiled_rules_by_id.get(market.market_id)
+
                     gate = evaluate_pre_llm_trigger_gate(
                         market,
                         research.news_hash,
@@ -599,6 +888,7 @@ class BotEngine:
                         settings=self.settings,
                         orderbook=yes_book,
                         has_open_position=has_open,
+                        rules_hash=compiled_rules.rules_hash if compiled_rules else market.rules_hash,
                         now=ts_now,
                     )
                     if not gate.should_call_llm:
@@ -613,6 +903,9 @@ class BotEngine:
                             research,
                             is_open_position=has_open,
                             orderbook=yes_book,
+                            existing_position=existing_pos,
+                            compiled_rules=compiled_rules,
+                            now=ts_now,
                         )
                     except LLMQuotaExceededError:
                         _bump_skip("llm_budget_exhausted")
@@ -623,9 +916,21 @@ class BotEngine:
                         continue
 
                     steps["llm_evaluated"] += 1
+                    ensemble_summary = EnsembleForecastSummary(
+                        p_extremized=forecast.p_extremized,
+                        p_market_mid=forecast.p_market_mid,
+                        p_blended=forecast.p_blended,
+                        disagreement_std=forecast.disagreement_std,
+                        uncertainty_band=forecast.uncertainty_band,
+                        dispute_haircut=forecast.dispute_haircut,
+                        abstain_code=forecast.abstain_code,
+                        rules_hash=forecast.rules_hash or market.rules_hash,
+                        role_votes=list(forecast.role_votes),
+                    )
                     decision = DecisionRecord(
                         mode=self.mode,
                         market_id=market.market_id,
+                        condition_id=market.condition_id,
                         event_id=market.event_id,
                         question=market.question,
                         market_price_yes=market.yes_price,
@@ -644,6 +949,12 @@ class BotEngine:
                         prompt_tokens=forecast.prompt_tokens,
                         completion_tokens=forecast.completion_tokens,
                         estimated_cost_usd=forecast.estimated_cost_usd,
+                        rules_hash=forecast.rules_hash or market.rules_hash,
+                        p_extremized=forecast.p_extremized,
+                        p_blended=forecast.p_blended,
+                        disagreement_std=forecast.disagreement_std,
+                        abstain_code=forecast.abstain_code,
+                        ensemble=ensemble_summary,
                         created_at=ts_now,
                     )
 
@@ -651,35 +962,54 @@ class BotEngine:
                         decision.skip_code = "settings_changed"
                         await self.db.insert_ai_decision(decision)
                         break
-                    # Record paid forecasts even when Stop or stale books preclude a trade.
                     if self.state != EngineStateName.RUNNING:
                         decision.skip_code = "engine_not_running"
                         await self.db.insert_ai_decision(decision)
                         break
+
                     try:
                         yes_book, no_book = await asyncio.gather(
                             self.adapter.get_orderbook(market.yes_token_id),
                             self.adapter.get_orderbook(market.no_token_id),
                         )
+                        scanned_books[market.yes_token_id] = yes_book
+                        scanned_books[market.no_token_id] = no_book
                     except Exception as exc:
-                        logger.warning("Quote refresh failed for %s (%s)", market.market_id, type(exc).__name__)
+                        logger.warning(
+                            "Quote refresh failed for %s (%s)", market.market_id, type(exc).__name__
+                        )
                         decision.skip_code = "book_unavailable"
                         decision.trace = {"checks": filter_checks + gate.checks}
                         await self.db.insert_ai_decision(decision)
                         _bump_skip(decision.skip_code)
                         continue
-                    # Refresh live exposure numbers before sizing
+
+                    # Refresh live exposures including risk_factor and canary limits
                     account = await self.db.get_account(self.mode)
                     cash_usd = self._order_budget(account)
                     mkt_exp = await self.db.get_market_exposure_usd(self.mode, market.market_id)
                     evt_exp = await self.db.get_event_exposure_usd(self.mode, market.event_id)
                     cat_exp = await self.db.get_category_exposure_usd(self.mode, market.category)
+                    fac_exp = await self.db.get_factor_exposure_usd(market.risk_factor, self.mode)
                     tot_exp = await self.db.get_total_exposure_usd(self.mode)
                     event_open_count = sum(
                         1
                         for p in open_positions
                         if market.event_id and str(p.get("event_id", "")) == market.event_id
                     )
+
+                    canary_cap: float | None = None
+                    if self.mode == TradingMode.CANARY:
+                        working_orders = await self.db.list_orders(
+                            self.mode, statuses=CANCELLABLE, limit=-1
+                        )
+                        canary_cap = self.settings.canary_order_risk_limit(
+                            current_nav_usd=bankroll_usd,
+                            daily_pnl_usd=daily_pnl,
+                            peak_drawdown_usd=peak_dd,
+                            open_positions=len(open_positions),
+                            working_orders=len(working_orders),
+                        )
 
                     evaluation = evaluate_directional_trade(
                         market,
@@ -693,8 +1023,10 @@ class BotEngine:
                         event_exposure_usd=evt_exp,
                         open_positions_in_event=event_open_count,
                         category_exposure_usd=cat_exp,
+                        factor_exposure_usd=fac_exp,
                         total_exposure_usd=tot_exp,
                         daily_pnl_usd=daily_pnl,
+                        canary_max_stake_usd=canary_cap,
                         now=ts_now,
                         prior_checks=filter_checks + gate.checks,
                     )
@@ -704,8 +1036,14 @@ class BotEngine:
 
                     decision.net_edge = evaluation.sizing.net_edge
                     decision.kelly_stake_usd = evaluation.sizing.stake_usd
-                    decision.recommended_action = evaluation.recommended_action
+                    decision.recommended_action = (
+                        forecast.recommended_action.upper()
+                        if forecast.recommended_action.upper() == "EXIT"
+                        else evaluation.recommended_action
+                    )
                     decision.skip_code = evaluation.skip_code
+                    decision.p_extremized = evaluation.p_extremized
+                    decision.p_blended = evaluation.p_blended
                     decision.trace = evaluation.trace
                     decision_id = await self.db.insert_ai_decision(decision)
 
@@ -718,6 +1056,59 @@ class BotEngine:
                         market.yes_token_id if chosen_side == OutcomeSide.YES else market.no_token_id
                     )
                     chosen_book = yes_book if chosen_side == OutcomeSide.YES else no_book
+                    fair_side = (
+                        (evaluation.p_blended or forecast.calibrated_probability_yes)
+                        if chosen_side == OutcomeSide.YES
+                        else (1.0 - (evaluation.p_blended or forecast.calibrated_probability_yes))
+                    )
+
+                    # Maker-first EV_make vs EV_take quote planning & FIFO queue preservation
+                    order_price = evaluation.order_price
+                    order_shares = evaluation.sizing.shares
+                    post_only = evaluation.post_only
+                    if self.settings.prefer_maker_post_only:
+                        qplan = compute_maker_vs_taker_plan(
+                            market,
+                            chosen_book,
+                            chosen_side,
+                            fair_prob=fair_side,
+                            stake_usd=evaluation.sizing.stake_usd,
+                            settings=self.settings,
+                            hurdle_cost=evaluation.hurdle_cost,
+                            uncertainty_band=forecast.uncertainty_band,
+                        )
+                        if qplan.mode == "skip":
+                            _bump_skip(qplan.reason or "negative_quote_ev")
+                            continue
+                        order_price = qplan.price
+                        order_shares = qplan.shares
+                        post_only = qplan.post_only
+
+                        # Preserve FIFO queue on existing resting BUY order if drift is small
+                        existing_orders = await self.db.list_orders(
+                            self.mode, statuses=CANCELLABLE, limit=-1
+                        )
+                        same_token_resting = [
+                            o
+                            for o in existing_orders
+                            if str(o.get("token_id")) == token_id
+                            and str(o.get("side", "")).upper() == OrderSide.BUY.value
+                            and bool(o.get("post_only"))
+                        ]
+                        if same_token_resting:
+                            if not should_replace_resting_quote(
+                                same_token_resting[0],
+                                target_price=order_price,
+                                target_shares=order_shares,
+                                tick_size=market.tick_size,
+                            ):
+                                _bump_skip("queue_preserved")
+                                continue
+                            for old_ord in same_token_resting:
+                                await self.adapter.cancel_order(
+                                    str(old_ord["id"]),
+                                    old_ord.get("exchange_order_id"),
+                                )
 
                     order = OrderRecord(
                         id=f"ord_{uuid.uuid4().hex[:12]}",
@@ -726,15 +1117,16 @@ class BotEngine:
                         mode=self.mode,
                         market_id=market.market_id,
                         condition_id=market.condition_id,
+                        risk_factor=market.risk_factor,
                         token_id=token_id,
                         protocol_version=market.protocol_version,
                         settlement_route=market.settlement_route,
                         side=OrderSide.BUY,
                         outcome=chosen_side,
-                        order_type="LIMIT" if evaluation.post_only else "FOK",
-                        post_only=evaluation.post_only,
-                        price=evaluation.order_price,
-                        requested_size=evaluation.sizing.shares,
+                        order_type="LIMIT" if post_only else "FOK",
+                        post_only=post_only,
+                        price=order_price,
+                        requested_size=order_shares,
                         reserved_usd=evaluation.sizing.stake_usd,
                         status="pending",
                         reason=f"ai_directional_edge:{evaluation.sizing.net_edge:.4f}",
@@ -745,16 +1137,35 @@ class BotEngine:
                     try:
                         exec_res = await self.adapter.place_order(order, orderbook=chosen_book)
                     except ValueError as exc:
-                        logger.warning("Order preflight failed for %s (%s)", market.market_id, type(exc).__name__)
+                        logger.warning(
+                            "Order preflight failed for %s (%s)", market.market_id, type(exc).__name__
+                        )
                         _bump_skip("order_preflight")
                         continue
                     if exec_res.accepted:
+                        if chosen_book.mid_price is not None:
+                            self._last_order_mid[order.id] = chosen_book.mid_price
                         if exec_res.filled_size:
                             steps["traded"] += 1
                             open_positions = await self.db.list_positions(self.mode, status="open")
                             open_market_ids.add(market.market_id)
                     else:
                         _bump_skip(exec_res.reason or exec_res.status)
+
+                # Optional rule-verified Structural & Endgame Data-Oracle Bond scanners
+                if (
+                    self.state == EngineStateName.RUNNING
+                    and (self.settings.enable_endgame_data_bonds or self.settings.enable_structural_scanner)
+                    and enriched_markets
+                ):
+                    struct_signals = scan_structural_opportunities(
+                        enriched_markets,
+                        scanned_books,
+                        self.settings,
+                        compiled_rules_by_id=self._compiled_rules_by_id,
+                        now=ts_now,
+                    )
+                    steps["structural_signals"] = len(struct_signals)
             except Exception as exc:
                 error_msg = type(exc).__name__
                 logger.exception("Scan run %d failed: %s", scan_id, exc)
@@ -778,10 +1189,16 @@ class BotEngine:
                     "log",
                 )
 
-            return {"scan_id": scan_id, "trigger": trigger, "steps": steps, "skips": skips, "error": error_msg}
+            return {
+                "scan_id": scan_id,
+                "trigger": trigger,
+                "steps": steps,
+                "skips": skips,
+                "error": error_msg,
+            }
 
     # -----------------------------------------------------------------------
-    # Loop 2: Guardian (Bid Mark-to-Market, Exits, Stale Orders & Binary Arb)
+    # Loop 2: Guardian (Jump/Rule Cancels, Bid Mark-to-Market, Exits & Binary Arb)
     # -----------------------------------------------------------------------
 
     async def _guardian_loop(self) -> None:
@@ -793,20 +1210,22 @@ class BotEngine:
             await self._next_tick("guardian")
 
     async def run_guardian_once(self, *, now: datetime | None = None) -> dict[str, Any]:
-        """Mark open positions to best_bid, retry halt cancels, sweep stale orders, run exits & arb."""
+        """Mark open positions, run jump/rule cancel reflexes, sweep stale orders, run exits & arb."""
         await self.load_state()
-        ts_now = now or datetime.now(UTC)
+        ts_now = (now or datetime.now(UTC)).astimezone(UTC)
         self.loop_heartbeats["guardian"] = time.time()
 
         summary: dict[str, Any] = {
             "retried_cancels": 0,
             "marked_positions": 0,
             "stale_cancelled": 0,
+            "reflex_cancelled": 0,
             "exits_executed": 0,
             "arbs_executed": 0,
+            "resolutions_synced": 0,
         }
 
-        # Always retry any orders that failed to cancel during halt()
+        # Always retry any orders that failed to cancel during halt() or pause()
         if self._pending_cancel_retry:
             for oid, order in list(self._pending_cancel_retry.items()):
                 ok, _reason = await self.adapter.cancel_order(
@@ -815,6 +1234,7 @@ class BotEngine:
                 )
                 if ok:
                     self._pending_cancel_retry.pop(oid, None)
+                    self._last_order_mid.pop(oid, None)
                     summary["retried_cancels"] += 1
 
         if self.state == EngineStateName.STOPPED:
@@ -823,13 +1243,16 @@ class BotEngine:
             return summary
 
         await self.adapter.reconcile_resting()
+        summary["resolutions_synced"] = await self._maybe_sync_resolutions()
 
-        # 1. Sweep stale resting post_only orders
+        # 1. Sweep stale resting post_only orders & jump/rule/dispute cancel reflexes
         open_orders = await self.db.list_orders(
             self.mode,
-            statuses=CANCELLABLE, limit=-1,
+            statuses=CANCELLABLE,
+            limit=-1,
         )
         stale_orders = find_stale_resting_orders(open_orders, self.settings, now=ts_now)
+        stale_ids = {str(o["id"]) for o in stale_orders}
         for stale in stale_orders:
             ok, _reason = await self.adapter.cancel_order(
                 str(stale["id"]),
@@ -837,8 +1260,56 @@ class BotEngine:
             )
             if ok:
                 summary["stale_cancelled"] += 1
+                self._last_order_mid.pop(str(stale["id"]), None)
 
-        # 2. Mark open positions to best_bid & evaluate automatic exits
+        # Jump / rule-change / dispute / stale-book cancel reflexes on remaining BUY resting orders
+        for order in open_orders:
+            oid = str(order["id"])
+            if oid in stale_ids or str(order.get("side", "")).upper() != OrderSide.BUY.value:
+                continue
+            mkt_id = str(order.get("market_id", ""))
+            tok_id = str(order.get("token_id", ""))
+            market = await self._resolve_market_for_id(mkt_id)
+
+            rules_changed = False
+            if market is not None:
+                compiled = compile_market_rules(market)
+                rules_changed, _ = await persist_rule_snapshot(
+                    self.db, market, compiled, observed_at=ts_now
+                )
+                market = apply_compiled_rules_to_market(market, compiled)
+                self._markets_by_id[market.market_id] = market
+                self._compiled_rules_by_id[market.market_id] = compiled
+
+            book: OrderBookSnapshot | None = None
+            try:
+                book = await self.adapter.get_orderbook(tok_id)
+            except Exception:
+                book = None
+
+            ref_mid = self._last_order_mid.get(oid)
+            should_cancel, cancel_reason = check_quote_cancel_triggers(
+                market=market,
+                book=book,
+                reference_mid=ref_mid,
+                settings=self.settings,
+                rules_changed=rules_changed,
+            )
+            if should_cancel:
+                ok, _ = await self.adapter.cancel_order(oid, order.get("exchange_order_id"))
+                if ok:
+                    summary["reflex_cancelled"] += 1
+                    self._last_order_mid.pop(oid, None)
+                    await self.db.log_event(
+                        "WARNING",
+                        "orders",
+                        f"Reflex-cancelled resting order {oid} ({cancel_reason})",
+                        data={"order_id": oid, "market_id": mkt_id, "reason": cancel_reason},
+                    )
+            elif book is not None and book.mid_price is not None and ref_mid is None:
+                self._last_order_mid[oid] = book.mid_price
+
+        # 2. Mark ALL open positions to best_bid & evaluate automatic exits (with latest forecast!)
         open_positions = await self.db.list_positions(self.mode, status="open")
         pair_counts: dict[str, int] = {}
         for p in open_positions:
@@ -868,12 +1339,15 @@ class BotEngine:
 
             pair_id = pos.get("pair_id")
             has_matched_pair = bool(pair_id and pair_counts.get(str(pair_id), 0) >= 2)
+            latest_dec_row = await self._get_latest_market_decision(str(pos["market_id"]))
+            latest_forecast = _forecast_from_decision_row(latest_dec_row)
 
             signal = evaluate_position_exit(
                 pos,
                 book,
                 fee_schedule,
                 self.settings,
+                latest_forecast=latest_forecast,
                 has_matched_pair=has_matched_pair,
             )
             if signal.should_exit:
@@ -882,14 +1356,27 @@ class BotEngine:
                     continue
                 try:
                     closed = await self._execute_position_close(
-                        pos, book=book, min_price=depth.worst_price,
-                        reason=f"auto_{signal.trigger}: {signal.reason}", actor="guardian", now=ts_now,
+                        pos,
+                        book=book,
+                        min_price=depth.worst_price,
+                        reason=f"auto_{signal.trigger}: {signal.reason}",
+                        actor="guardian",
+                        now=ts_now,
                     )
                 except (ValueError, RuntimeError, PermissionError) as exc:
-                    logger.warning("Exit deferred for position %s (%s)", pos["id"], type(exc).__name__)
+                    logger.warning(
+                        "Exit deferred for position %s (%s)", pos["id"], type(exc).__name__
+                    )
                     continue
                 if closed:
                     summary["exits_executed"] += 1
+
+        # Check UTC flow-adjusted NAV loss/drawdown after marking open positions
+        if self.state == EngineStateName.RUNNING and open_positions:
+            account = await self.db.get_account(self.mode)
+            cash_usd = self._order_budget(account)
+            pos_val = sum(float(p["shares"]) * float(p["current_bid"]) for p in open_positions)
+            await self._check_nav_circuit_breaker(bankroll_usd=max(0.0, cash_usd + pos_val), ts_now=ts_now)
 
         # 3. Optional single-condition binary arbitrage (ONLY in RUNNING state)
         if self.state == EngineStateName.RUNNING and self.settings.enable_live_arb and self._last_markets:
@@ -904,7 +1391,9 @@ class BotEngine:
                         self.adapter.get_orderbook(market.no_token_id),
                     )
                 except Exception as exc:
-                    logger.warning("Pair unavailable for %s (%s)", market.market_id, type(exc).__name__)
+                    logger.warning(
+                        "Pair unavailable for %s (%s)", market.market_id, type(exc).__name__
+                    )
                     continue
                 arb = quote_binary_arbitrage(
                     market,
@@ -938,7 +1427,7 @@ class BotEngine:
         actor: str = "operator",
         now: datetime | None = None,
     ) -> dict[str, Any] | None:
-        ts_now = now or datetime.now(UTC)
+        ts_now = (now or datetime.now(UTC)).astimezone(UTC)
         ob = book or await self.adapter.get_orderbook(str(pos["token_id"]))
         bid = ob.best_bid
         if bid is None:
@@ -954,6 +1443,7 @@ class BotEngine:
             mode=self.mode,
             market_id=str(pos["market_id"]),
             condition_id=str(pos.get("condition_id", "")),
+            risk_factor=str(pos.get("risk_factor") or "uncategorized"),
             token_id=str(pos["token_id"]),
             protocol_version=pos.get("protocol_version", "v1"),
             settlement_route=SettlementRoute(pos.get("settlement_route", "v1_standard")),
@@ -990,13 +1480,17 @@ class BotEngine:
             "positions",
             f"Closed {pos['outcome']} position {pos['id']} ({reason}) PnL ${realized_pnl:+.2f}",
             actor=actor,
-            data={"position_id": pos["id"], "proceeds_usd": proceeds, "realized_pnl_usd": realized_pnl},
+            data={
+                "position_id": pos["id"],
+                "proceeds_usd": proceeds,
+                "realized_pnl_usd": realized_pnl,
+            },
         )
         self._emit("positions", "orders", "account", "exposure", "log")
         return closed
 
     # -----------------------------------------------------------------------
-    # Loop 3: Wallet Sync, Equity Curve, Redemptions & Profit Prompts
+    # Loop 3: Wallet Sync, Resolution Labeling, Equity Curve, Redemptions & Profits
     # -----------------------------------------------------------------------
 
     async def _wallet_loop(self) -> None:
@@ -1008,13 +1502,15 @@ class BotEngine:
             await self._next_tick("wallet_sync")
 
     async def run_wallet_sync_once(self, *, now: datetime | None = None) -> dict[str, Any]:
-        """Sync 4 wallet balances, snapshot equity, check gas, auto-redeem, and prompt profits."""
+        """Sync wallet balances, sync resolution labels, record NAV/equity, redeem, and prompt profits."""
         await self.load_state()
-        ts_now = now or datetime.now(UTC)
+        ts_now = (now or datetime.now(UTC)).astimezone(UTC)
         self.loop_heartbeats["wallet"] = time.time()
 
         balances = await self.adapter.get_wallet_balances()
         self.latest_balances = balances
+
+        resolutions_synced = await self._maybe_sync_resolutions()
 
         open_positions = await self.db.list_positions(self.mode, status="open")
 
@@ -1028,7 +1524,7 @@ class BotEngine:
                 if res.redeemed:
                     redeemed_count += 1
 
-        # Recompute equity snapshot
+        # Recompute equity snapshot (also updates nav_checkpoints atomically inside db.record_equity_snapshot)
         account = await self.db.get_account(self.mode)
         open_positions = await self.db.list_positions(self.mode, status="open")
         positions = await self.db.list_positions(self.mode)
@@ -1041,7 +1537,7 @@ class BotEngine:
             for p in open_positions
         )
         realized = sum(float(p["realized_pnl_usd"]) for p in positions)
-        daily_pnl = await self.db.daily_pnl_usd(self.mode)
+        daily_pnl = await self.db.daily_pnl_usd(self.mode, now=ts_now)
 
         await self.db.record_equity_snapshot(
             self.mode,
@@ -1088,6 +1584,7 @@ class BotEngine:
             "cash_usd": round(cash_usd, 4),
             "positions_usd": round(positions_usd, 4),
             "redeemed_count": redeemed_count,
+            "resolutions_synced": resolutions_synced,
         }
 
     # -----------------------------------------------------------------------
@@ -1102,7 +1599,7 @@ class BotEngine:
         block_reentry: bool = True,
         actor: str = "operator",
     ) -> dict[str, Any]:
-        """Close an open position within the active adapter’s custody rules."""
+        """Close an open position within the active adapter's custody rules."""
         pos = await self.db.get_position(position_id)
         if pos is None or pos["mode"] != self.mode.value or pos["status"] != "open":
             raise KeyError(f"Open position not found in {self.mode.value} mode: {position_id}")
@@ -1157,6 +1654,7 @@ class BotEngine:
         ok, reason = await self.adapter.cancel_order(order_id, target.get("exchange_order_id"))
         if ok:
             self._pending_cancel_retry.pop(order_id, None)
+            self._last_order_mid.pop(order_id, None)
             await self.db.log_event("INFO", "orders", f"Cancelled order {order_id}", actor=actor)
             self._emit("orders", "log")
         else:

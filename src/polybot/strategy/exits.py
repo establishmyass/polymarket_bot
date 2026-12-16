@@ -126,12 +126,28 @@ def evaluate_position_exit(
             estimated_pnl_usd=round(est_pnl, 4),
         )
 
-    # 1. Thesis invalidation from fresh AI re-evaluation
-    if latest_forecast is not None and latest_forecast.recommended_action.upper() == "EXIT":
-        return _trigger(
-            "thesis_invalidation",
-            "AI re-evaluation invalidated thesis (recommended_action=EXIT)",
+    # 1. Thesis invalidation from fresh AI re-evaluation (EXIT or blended prob dropped below net bid - buffer)
+    if latest_forecast is not None:
+        base_prob_yes = (
+            latest_forecast.p_blended
+            if latest_forecast.p_blended is not None
+            else latest_forecast.calibrated_probability_yes
         )
+        latest_side_prob = (
+            base_prob_yes
+            if outcome_str == OutcomeSide.YES.value
+            else (1.0 - base_prob_yes)
+        )
+        if latest_forecast.recommended_action.upper() == "EXIT":
+            return _trigger(
+                "thesis_invalidation",
+                "AI re-evaluation invalidated thesis (recommended_action=EXIT)",
+            )
+        if latest_side_prob < (net_bid - max(0.05, exit_edge_buffer * 5.0)):
+            return _trigger(
+                "thesis_invalidation",
+                f"Blended AI prob {latest_side_prob:.4f} fell well below net bid {net_bid:.4f}",
+            )
 
     # 2. Take-profit (using net bid after sell fee)
     explicit_tp = pos.get("take_profit_price")
@@ -146,12 +162,17 @@ def evaluate_position_exit(
             f"Net bid {net_bid:.4f} reached take-profit target {tp_price:.4f}",
         )
 
-    # 3. Edge-convergence exit: vwap_bid - sell_fee >= latest_cal_prob - exit_edge_buffer
+    # 3. Edge-convergence exit: vwap_bid - sell_fee >= latest_blended_prob - exit_edge_buffer
     if latest_forecast is not None:
+        base_prob_yes = (
+            latest_forecast.p_blended
+            if latest_forecast.p_blended is not None
+            else latest_forecast.calibrated_probability_yes
+        )
         latest_cal_prob = (
-            latest_forecast.calibrated_probability_yes
+            base_prob_yes
             if outcome_str == OutcomeSide.YES.value
-            else (1.0 - latest_forecast.calibrated_probability_yes)
+            else (1.0 - base_prob_yes)
         )
         if net_bid >= (latest_cal_prob - exit_edge_buffer):
             return _trigger(

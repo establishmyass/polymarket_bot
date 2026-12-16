@@ -93,11 +93,104 @@ def clamp_probability(prob: float, *, low: float = PROB_MIN, high: float = PROB_
     return max(low, min(high, float(prob)))
 
 
+def validate_probability(value: Any) -> tuple[bool, float | None]:
+    """Strictly validate a raw model probability in [0.0, 1.0] without silently clamping bad numbers."""
+    if isinstance(value, bool) or value is None:
+        return False, None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return False, None
+    if not math.isfinite(num) or num < 0.0 or num > 1.0:
+        return False, None
+    return True, clamp_probability(num)
+
+
+def validate_confidence(value: Any) -> tuple[bool, float | None]:
+    """Strictly validate a raw model confidence in [0.0, 1.0]."""
+    if isinstance(value, bool) or value is None:
+        return False, None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return False, None
+    if not math.isfinite(num) or num < 0.0 or num > 1.0:
+        return False, None
+    return True, num
+
+
 def clamp_confidence(conf: float) -> float:
     """Clamp model confidence to [0.0, 1.0]."""
     if math.isnan(conf) or math.isinf(conf):
         return 0.0
     return max(0.0, min(1.0, float(conf)))
+
+
+def logit(prob: float) -> float:
+    """Compute numerically stable log-odds for a probability."""
+    p = clamp_probability(prob)
+    return math.log(p / (1.0 - p))
+
+
+def sigmoid(x: float) -> float:
+    """Compute numerically stable logistic sigmoid."""
+    if x >= 0.0:
+        z = math.exp(-min(x, 60.0))
+        return 1.0 / (1.0 + z)
+    z = math.exp(max(x, -60.0))
+    return z / (1.0 + z)
+
+
+def platt_extremize(prob: float, alpha: float = 1.25) -> float:
+    """Apply Platt log-odds extremization: ``sigmoid(alpha * logit(p))``."""
+    safe_alpha = max(0.1, float(alpha))
+    return clamp_probability(sigmoid(safe_alpha * logit(prob)))
+
+
+def effective_market_blend_weight(
+    base_weight_ai: float,
+    *,
+    disagreement_std: float = 0.0,
+    liquidity_usd: float = 25_000.0,
+) -> float:
+    """Scale AI blend weight down automatically with cross-model disagreement and market liquidity."""
+    base = max(0.0, min(1.0, float(base_weight_ai)))
+    dis_factor = 1.0 / (1.0 + 2.0 * max(0.0, float(disagreement_std)))
+    liq = max(0.0, float(liquidity_usd))
+    if liq <= 250_000.0:
+        liq_factor = 1.0
+    else:
+        # Ultra-liquid markets anchor harder to market midpoint
+        excess = math.log10(liq / 250_000.0)
+        liq_factor = max(0.50, 1.0 / (1.0 + 0.35 * excess))
+    return max(0.0, min(base, base * dis_factor * liq_factor))
+
+
+def blend_with_market_prior(
+    p_ai_ext: float,
+    p_market_mid: float,
+    *,
+    weight_ai: float = 0.30,
+    disagreement_std: float = 0.0,
+    liquidity_usd: float = 25_000.0,
+    dispute_hazard: float = 0.01,
+) -> tuple[float, float]:
+    """Blend extremized AI probability with live market midpoint in log-odds space and apply dispute shrink.
+
+    ``logit(p_blend) = (1 - lambda_eff) * logit(p_mkt) + lambda_eff * logit(p_ext)``
+    followed by linear dispute-hazard shrinkage toward 0.50.
+    Returns ``(p_final, lambda_eff)``.
+    """
+    lam = effective_market_blend_weight(
+        weight_ai,
+        disagreement_std=disagreement_std,
+        liquidity_usd=liquidity_usd,
+    )
+    logit_blend = (1.0 - lam) * logit(p_market_mid) + lam * logit(p_ai_ext)
+    p_blend = clamp_probability(sigmoid(logit_blend))
+    hazard = max(0.0, min(0.5, float(dispute_hazard)))
+    p_final = clamp_probability(p_blend * (1.0 - hazard) + 0.50 * hazard)
+    return p_final, lam
 
 
 def apply_log_odds_shrinkage(
@@ -195,6 +288,28 @@ class LLMClient(ABC):
         existing_position: PositionRecord | dict[str, Any] | None = None,
     ) -> ForecastResult:
         """Produce a calibrated ForecastResult for ``market`` given ``research``."""
+
+    async def forecast_custom_messages(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        market: MarketCandidate,
+        research: ResearchBundle,
+        prior_shrinkage: float = 0.35,
+        schema: dict[str, Any] | None = None,
+        blind_mode: bool = False,
+    ) -> ForecastResult:
+        """Execute a custom role prompt (blind forecaster, rule lawyer, supervisor).
+
+        Adapters override this to send exact system/user envelopes; custom mock LLMClient
+        subclasses automatically fall back to ``self.forecast(...)``.
+        """
+        return await self.forecast(
+            market,
+            research,
+            prior_shrinkage=prior_shrinkage,
+        )
 
     async def aclose(self) -> None:
         """Close owned network resources if any."""

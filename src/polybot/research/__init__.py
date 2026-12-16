@@ -1,22 +1,37 @@
-"""Zero-key RSS + optional search research aggregation package."""
+"""Zero-key RSS + optional search research aggregation and settlement rule compiler package."""
 
 from polybot.research.aggregator import (
     DEFAULT_RESEARCH_CACHE_TTL_SECONDS,
     CompositeResearcher,
     ResearchAggregator,
+    classify_bundle_freshness,
     compute_news_hash,
+    is_syndicated_duplicate,
+    normalize_summary_for_hash,
     normalize_title_for_dedup,
     normalize_url_for_dedup,
 )
 from polybot.research.rss import (
+    FRESH_CATALYST_MAX_HOURS,
     MAX_RSS_PAYLOAD_BYTES,
     ResearchSafetyError,
     RssNewsAdapter,
     build_google_news_rss_url,
     build_search_query,
+    classify_snippet_freshness,
     is_safe_research_url,
+    normalize_published_at,
     parse_rss_entries,
+    parse_timestamp_utc,
     safe_http_get,
+)
+from polybot.research.rules import (
+    apply_compiled_rules_to_market,
+    classify_oracle_and_hazard,
+    compile_market_rules,
+    compute_rules_hash,
+    get_latest_rule_hash,
+    persist_rule_snapshot,
 )
 from polybot.research.search import (
     BraveSearchAdapter,
@@ -31,6 +46,7 @@ __all__ = [
     "CompositeResearcher",
     "DEFAULT_RESEARCH_CACHE_TTL_SECONDS",
     "ExaSearchAdapter",
+    "FRESH_CATALYST_MAX_HOURS",
     "MAX_RSS_PAYLOAD_BYTES",
     "ResearchAggregator",
     "ResearchProvider",
@@ -38,12 +54,24 @@ __all__ = [
     "RssNewsAdapter",
     "SearxngSearchAdapter",
     "TavilySearchAdapter",
+    "apply_compiled_rules_to_market",
     "build_google_news_rss_url",
     "build_search_query",
+    "classify_bundle_freshness",
+    "classify_oracle_and_hazard",
+    "classify_snippet_freshness",
+    "compile_market_rules",
     "compute_news_hash",
+    "compute_rules_hash",
+    "get_latest_rule_hash",
     "is_safe_research_url",
+    "is_syndicated_duplicate",
+    "normalize_published_at",
+    "normalize_summary_for_hash",
     "normalize_title_for_dedup",
     "normalize_url_for_dedup",
     "parse_rss_entries",
+    "parse_timestamp_utc",
+    "persist_rule_snapshot",
     "safe_http_get",
 ]

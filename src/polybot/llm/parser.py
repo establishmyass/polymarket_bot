@@ -1,4 +1,4 @@
-"""Resilient parser for structured and free-form LLM forecast responses."""
+"""Resilient parser for structured and free-form LLM forecast responses with strict numeric guards."""
 
 from __future__ import annotations
 
@@ -10,8 +10,9 @@ from typing import Any
 from polybot.llm.base import (
     LLMParseError,
     apply_log_odds_shrinkage,
-    clamp_confidence,
     clamp_probability,
+    validate_confidence,
+    validate_probability,
 )
 from polybot.models import ForecastResult, OutcomeSide, WhyBullet
 
@@ -20,6 +21,7 @@ _UNCLOSED_THINK_RE = re.compile(r"^\s*<think>.*?(?=\{)", flags=re.IGNORECASE | r
 _CODE_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*(.*?)```", flags=re.DOTALL)
 
 _VALID_ACTIONS = frozenset({"BUY_YES", "BUY_NO", "HOLD", "EXIT", "SKIP"})
+_ABSTAIN_ALIASES = frozenset({"SKIP", "ABSTAIN", "NO_BET", "PASS", "NONE"})
 
 
 def strip_thinking_and_fences(raw_text: str) -> str:
@@ -69,16 +71,9 @@ def _extract_first_json_object(text: str) -> str | None:
     return None
 
 
-def _coerce_float(value: Any, *, field_name: str) -> float:
-    if isinstance(value, bool) or value is None:
-        raise LLMParseError(f"Missing or invalid numeric field '{field_name}'")
-    try:
-        return float(value)
-    except (TypeError, ValueError) as exc:
-        raise LLMParseError(f"Non-numeric field '{field_name}': {value!r}") from exc
-
-
 def _normalize_side(raw_side: Any, action: str) -> OutcomeSide | None:
+    if action in ("SKIP", "HOLD", "EXIT"):
+        return None
     if isinstance(raw_side, str):
         upper = raw_side.strip().upper()
         if upper == "YES":
@@ -92,12 +87,28 @@ def _normalize_side(raw_side: Any, action: str) -> OutcomeSide | None:
     return None
 
 
-def _normalize_action(raw_action: Any) -> str:
+def _normalize_action(
+    raw_action: Any,
+    *,
+    raw_prob: float,
+    market_price_yes: float,
+    action_provided: bool,
+) -> tuple[str, str]:
+    """Normalize model action and return ``(action, abstain_code)``."""
+    if not action_provided or raw_action is None:
+        if raw_prob > market_price_yes + 1e-6:
+            return "BUY_YES", ""
+        if raw_prob < market_price_yes - 1e-6:
+            return "BUY_NO", ""
+        return "SKIP", "model_skip"
+
     if isinstance(raw_action, str):
         upper = raw_action.strip().upper()
+        if upper in _ABSTAIN_ALIASES:
+            return "SKIP", "model_skip"
         if upper in _VALID_ACTIONS:
-            return upper
-    return "SKIP"
+            return upper, ""
+    return "SKIP", "invalid_action"
 
 
 def _parse_why_bullets(raw_bullets: Any, valid_ids: set[int]) -> list[WhyBullet]:
@@ -137,6 +148,20 @@ def _parse_str_list(raw_list: Any) -> list[str]:
     return [str(item).strip() for item in raw_list if str(item).strip()]
 
 
+def collect_valid_cited_ids(forecast: ForecastResult) -> list[int]:
+    """Return sorted unique cited snippet IDs present across why_bullets and role_votes."""
+    ids: set[int] = set()
+    for bullet in forecast.why_bullets:
+        for sid in bullet.sources:
+            if sid >= 1:
+                ids.add(int(sid))
+    for vote in forecast.role_votes:
+        for sid in vote.cited_source_ids:
+            if sid >= 1:
+                ids.add(int(sid))
+    return sorted(ids)
+
+
 def parse_forecast_payload(
     raw_payload: str | dict[str, Any],
     *,
@@ -150,8 +175,14 @@ def parse_forecast_payload(
     estimated_cost_usd: float = 0.0,
     latency_ms: int = 0,
     used_fallback: bool = False,
+    rules_hash: str = "",
 ) -> ForecastResult:
-    """Parse raw text or structured JSON dict into a validated, calibrated ``ForecastResult``."""
+    """Parse raw text or structured JSON dict into a validated, calibrated ``ForecastResult``.
+
+    Out-of-range probabilities (e.g. ``61`` or ``1.25``) or ``NaN``/missing probabilities are
+    NEVER silently clamped into actionable forecasts; they produce ``recommended_action='SKIP'``
+    with ``abstain_code='invalid_probability'``.
+    """
     if isinstance(raw_payload, dict):
         data = raw_payload
     elif isinstance(raw_payload, str):
@@ -168,27 +199,87 @@ def parse_forecast_payload(
     else:
         raise LLMParseError(f"Unsupported payload type: {type(raw_payload).__name__}")
 
-    raw_prob_val = data.get("raw_probability_yes", data.get("probability_yes"))
-    raw_prob = clamp_probability(_coerce_float(raw_prob_val, field_name="raw_probability_yes"))
-    calibrated_prob = apply_log_odds_shrinkage(raw_prob, market_price_yes, prior_shrinkage)
-
-    conf_val = data.get("confidence", 0.5)
-    confidence = clamp_confidence(_coerce_float(conf_val, field_name="confidence"))
-
-    action = _normalize_action(data.get("recommended_action", "SKIP"))
-    side = _normalize_side(data.get("recommended_side"), action)
-
+    safe_mkt = clamp_probability(market_price_yes)
     valid_id_set = {int(i) for i in valid_snippet_ids if int(i) >= 1}
     why_bullets = _parse_why_bullets(data.get("why_bullets"), valid_id_set)
     key_risks = _parse_str_list(data.get("key_risks"))
     invalidation_triggers = _parse_str_list(data.get("invalidation_triggers"))
 
+    raw_prob_val = data.get("raw_probability_yes", data.get("probability_yes"))
+    prob_ok, valid_prob = validate_probability(raw_prob_val)
+    if not prob_ok or valid_prob is None:
+        return ForecastResult(
+            raw_probability_yes=safe_mkt,
+            calibrated_probability_yes=safe_mkt,
+            confidence=0.0,
+            recommended_side=None,
+            recommended_action="SKIP",
+            abstain_code="invalid_probability",
+            rules_hash=rules_hash,
+            why_bullets=why_bullets,
+            key_risks=key_risks,
+            invalidation_triggers=invalidation_triggers,
+            provider_name=provider_name,
+            model_name=model_name,
+            prompt_tokens=max(0, int(prompt_tokens)),
+            completion_tokens=max(0, int(completion_tokens)),
+            estimated_cost_usd=max(0.0, float(estimated_cost_usd)),
+            latency_ms=max(0, int(latency_ms)),
+            used_fallback=used_fallback,
+        )
+
+    conf_val = data.get("confidence", 0.5)
+    conf_ok, valid_conf = validate_confidence(conf_val)
+    if not conf_ok or valid_conf is None:
+        return ForecastResult(
+            raw_probability_yes=valid_prob,
+            calibrated_probability_yes=safe_mkt,
+            confidence=0.0,
+            recommended_side=None,
+            recommended_action="SKIP",
+            abstain_code="invalid_confidence",
+            rules_hash=rules_hash,
+            why_bullets=why_bullets,
+            key_risks=key_risks,
+            invalidation_triggers=invalidation_triggers,
+            provider_name=provider_name,
+            model_name=model_name,
+            prompt_tokens=max(0, int(prompt_tokens)),
+            completion_tokens=max(0, int(completion_tokens)),
+            estimated_cost_usd=max(0.0, float(estimated_cost_usd)),
+            latency_ms=max(0, int(latency_ms)),
+            used_fallback=used_fallback,
+        )
+
+    calibrated_prob = apply_log_odds_shrinkage(valid_prob, safe_mkt, prior_shrinkage)
+
+    rule_veto = bool(data.get("rule_veto") is True)
+    action_provided = "recommended_action" in data and data.get("recommended_action") is not None
+    action, abstain_code = _normalize_action(
+        data.get("recommended_action"),
+        raw_prob=valid_prob,
+        market_price_yes=safe_mkt,
+        action_provided=action_provided,
+    )
+    explicit_abstain = str(data.get("abstain_code") or "").strip()
+    if rule_veto:
+        action = "SKIP"
+        abstain_code = "rule_veto"
+    elif explicit_abstain:
+        abstain_code = explicit_abstain
+        if action in ("BUY_YES", "BUY_NO"):
+            action = "SKIP"
+
+    side = _normalize_side(data.get("recommended_side"), action)
+
     return ForecastResult(
-        raw_probability_yes=raw_prob,
+        raw_probability_yes=valid_prob,
         calibrated_probability_yes=calibrated_prob,
-        confidence=confidence,
+        confidence=valid_conf,
         recommended_side=side,
         recommended_action=action,
+        abstain_code=abstain_code,
+        rules_hash=rules_hash,
         why_bullets=why_bullets,
         key_risks=key_risks,
         invalidation_triggers=invalidation_triggers,

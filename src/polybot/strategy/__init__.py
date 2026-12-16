@@ -1,4 +1,4 @@
-"""Quant strategy, arbitrage, exits, diagnostics, and 24/7 BotEngine package."""
+"""Quant strategy, maker quoter, structural scanner, promotion gate, exits, diagnostics, and BotEngine."""
 
 from polybot.strategy.arbitrage import quote_binary_arbitrage
 from polybot.strategy.engine import (
@@ -18,8 +18,18 @@ from polybot.strategy.filters import (
     TriggerGateResult,
     evaluate_market_filters,
     evaluate_pre_llm_trigger_gate,
+    is_delayed_or_inplay_sports,
+    is_high_prob_judgment_bond,
+    is_short_crypto_latency_market,
+    rank_and_diversify_candidates,
+    score_tier1_edge_potential,
 )
 from polybot.strategy.health import HealthDiagnostics
+from polybot.strategy.promotion import (
+    evaluate_promotion_gate,
+    may_increase_risk,
+    persist_promotion_gate_run,
+)
 from polybot.strategy.quant import (
     DirectionalEvaluation,
     apply_log_odds_shrinkage,
@@ -29,6 +39,21 @@ from polybot.strategy.quant import (
     evaluate_directional_trade,
     is_daily_loss_breached,
     next_utc_midnight,
+)
+from polybot.strategy.quotes import (
+    QuotePlan,
+    check_quote_cancel_triggers,
+    compute_maker_vs_taker_plan,
+    quantize_bid_price,
+    select_resting_bid_price,
+    should_replace_resting_quote,
+)
+from polybot.strategy.structure import (
+    parse_barrier_spec,
+    scan_barrier_implications,
+    scan_endgame_data_bonds,
+    scan_negrisk_baskets,
+    scan_structural_opportunities,
 )
 
 __all__ = [
@@ -40,6 +65,7 @@ __all__ = [
     "HealthDiagnostics",
     "MergeResult",
     "OrderExecutionResult",
+    "QuotePlan",
     "RedeemResult",
     "ScanAlreadyRunningError",
     "SliceNotifierProtocol",
@@ -48,14 +74,32 @@ __all__ = [
     "WithdrawalExecutionResult",
     "apply_log_odds_shrinkage",
     "build_decision_trace",
+    "check_quote_cancel_triggers",
     "compute_brier_scores",
     "compute_fractional_kelly_stake",
+    "compute_maker_vs_taker_plan",
     "evaluate_directional_trade",
     "evaluate_market_filters",
     "evaluate_position_exit",
     "evaluate_pre_llm_trigger_gate",
+    "evaluate_promotion_gate",
     "find_stale_resting_orders",
     "is_daily_loss_breached",
+    "is_delayed_or_inplay_sports",
+    "is_high_prob_judgment_bond",
+    "is_short_crypto_latency_market",
+    "may_increase_risk",
     "next_utc_midnight",
+    "parse_barrier_spec",
+    "persist_promotion_gate_run",
+    "quantize_bid_price",
     "quote_binary_arbitrage",
+    "rank_and_diversify_candidates",
+    "scan_barrier_implications",
+    "scan_endgame_data_bonds",
+    "scan_negrisk_baskets",
+    "scan_structural_opportunities",
+    "score_tier1_edge_potential",
+    "select_resting_bid_price",
+    "should_replace_resting_quote",
 ]
