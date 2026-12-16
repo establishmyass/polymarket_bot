@@ -8,11 +8,11 @@ import logging
 import math
 import time
 from collections.abc import Callable, Sequence
-from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import httpx
+from eth_account import Account
 from polymarket import AsyncPublicClient, AsyncSecureClient
 from pydantic import SecretStr
 
@@ -28,7 +28,6 @@ from polybot.models import (
     ConnectionMode,
     EngineStateName,
     FeeScheduleModel,
-    GeoblockMode,
     MarketCandidate,
     OrderBookSnapshot,
     OrderRecord,
@@ -42,17 +41,16 @@ from polybot.models import (
 from polybot.notify.telegram import TelegramBotClient
 from polybot.notify.webhook import WebhookNotifier
 from polybot.polymarket.account import (
-    API_OPEN,
     _derived_type,
     authorize_clob_session_key,
     builder_code,
+    check_geoblock,
     checked_address,
-    classify_geoblock,
     load_session_grant,
     provision_builder_deposit_wallet,
     registry_grant,
     save_session_grant,
-    session_account,
+    sponsorship_key,
 )
 from polybot.polymarket.book import decimal, fee_usd, is_fresh, quantize_price
 from polybot.polymarket.bridge import PolymarketBridgeClient
@@ -87,10 +85,9 @@ from polybot.strategy.promotion import (
     may_increase_risk,
 )
 from polybot.web.account import (
-    grant_problem,
+    fallback_readiness,
     has,
     new_session_key,
-    region,
     signer_address,
     stored_grant,
     wallet_type,
@@ -716,164 +713,13 @@ class BotTrader:
 
     # --- V2 Account, Session Signer, Universal Bridge & Promotion Gate ---
 
-    def _probe_geoblock(self) -> tuple[GeoblockMode, str]:
-        geo_probe = self.rt.probes.get("geoblock")
-        if isinstance(geo_probe, dict) and type(geo_probe.get("blocked")) is bool:
-            classified = classify_geoblock(geo_probe)
-            if classified != GeoblockMode.UNKNOWN:
-                return classified, str(geo_probe.get("country") or "").upper()
-            return region(geo_probe)
-        return GeoblockMode.UNKNOWN, ""
-
     async def inspect_account_readiness(self) -> AccountReadiness:
-        """Verified per-operation readiness across all 6 ConnectionMode types.
-
-        Never unlocks private keys or instantiates ``AsyncSecureClient`` in Paper/Shadow mode.
-        """
         raw = self.adapter.raw
         if isinstance(raw, LivePolymarketAdapter):
             return raw.readiness
-
-        s = self.rt.settings
-        mode = s.connection_mode
-        geo_mode, country = self._probe_geoblock()
-        signer = signer_address(s)
-        holder = (s.holder_address or s.polymarket_funder_address).strip()
-        owner = s.owner_address.strip()
-        kind = wallet_type(s)
-        blocking: list[str] = []
-        warnings: list[str] = []
-        grant: SessionGrantEvidence | None = None
-
-        if mode == ConnectionMode.OBSERVE:
-            blocking.append("observe_only")
-            return AccountReadiness(
-                connection_mode=mode,
-                wallet_type=None,
-                holder_address=holder,
-                signer_address=signer,
-                geoblock_mode=geo_mode,
-                country_code=country,
-                blocking_reasons=blocking,
-                warnings=warnings,
-            )
-
-        if mode == ConnectionMode.SESSION_KEY:
-            kind = WalletType.DEPOSIT_WALLET
-            if holder and signer and owner:
-                try:
-                    grant = await load_session_grant(
-                        self.rt.db,
-                        holder=checked_address(holder),
-                        signer=checked_address(signer),
-                        owner=checked_address(owner),
-                    )
-                except (PermissionError, ValueError):
-                    grant = await stored_grant(self.rt.db, holder, signer)
-            elif holder and signer:
-                grant = await stored_grant(self.rt.db, holder, signer)
-
-            if not holder:
-                blocking.append("missing_holder_address")
-            if not owner:
-                blocking.append("missing_owner_address")
-            if not signer:
-                blocking.append("missing_session_signer")
-            if holder and owner:
-                try:
-                    if _derived_type(checked_address(owner), checked_address(holder)) != "DEPOSIT_WALLET":
-                        blocking.append("owner_holder_mismatch")
-                except ValueError:
-                    blocking.append("invalid_address")
-            if holder and signer:
-                try:
-                    if _derived_type(checked_address(signer), checked_address(holder)) is not None:
-                        blocking.append("signer_must_be_separate")
-                except ValueError:
-                    blocking.append("invalid_address")
-                prob = grant_problem(grant, holder, signer, utc_now())
-                if prob:
-                    blocking.append(prob)
-            if geo_mode not in API_OPEN:
-                blocking.append(geo_mode.value)
-            if country == "MT":
-                warnings.append("Malta has a sports-only frontend restriction.")
-            warnings.append(
-                "Merges and redemptions need the owner or a relayer key. A CLOB session cannot run them."
-            )
-            trade_ok = not blocking
-            sell_ok = not (set(blocking) - {GeoblockMode.CLOSE_ONLY.value}) and geo_mode != GeoblockMode.FULLY_BLOCKED
-            return AccountReadiness(
-                connection_mode=mode,
-                wallet_type=kind,
-                holder_address=holder,
-                signer_address=signer,
-                geoblock_mode=geo_mode,
-                country_code=country,
-                can_buy=trade_ok,
-                can_sell=sell_ok,
-                can_merge=False,
-                can_redeem=False,
-                can_withdraw=False,
-                gas_sponsored=True,
-                session_grant=grant,
-                blocking_reasons=blocking,
-                warnings=warnings,
-            )
-
-        if mode in (ConnectionMode.RELAYER_ACCOUNT, ConnectionMode.BUILDER_BOT):
-            kind = WalletType.DEPOSIT_WALLET
-            issues = live_configuration_issues(s)
-            blocking.extend(issues)
-            if geo_mode not in API_OPEN:
-                blocking.append(geo_mode.value)
-            ready = not blocking
-            sell_ok = not issues and geo_mode != GeoblockMode.FULLY_BLOCKED
-            effective_signer = owner or s.relayer_api_key_address or signer
-            return AccountReadiness(
-                connection_mode=mode,
-                wallet_type=kind,
-                holder_address=holder,
-                signer_address=effective_signer,
-                geoblock_mode=geo_mode,
-                country_code=country,
-                can_buy=ready,
-                can_sell=sell_ok,
-                can_merge=sell_ok,
-                can_redeem=sell_ok,
-                can_withdraw=sell_ok,
-                gas_sponsored=True,
-                blocking_reasons=blocking,
-                warnings=warnings,
-            )
-
-        # Legacy Smart Wallet or Allowlisted EOA
-        issues = live_configuration_issues(s)
-        blocking.extend(issues)
-        if geo_mode not in API_OPEN:
-            blocking.append(geo_mode.value)
-        has_sponsor = mode == ConnectionMode.LEGACY_SMART_WALLET and (
-            (has(s.relayer_api_key) and bool(s.relayer_api_key_address))
-            or all(has(getattr(s, f"builder_api_{k}")) for k in ("key", "secret", "passphrase"))
-        )
-        ready = not blocking
-        sell_ok = not issues and geo_mode != GeoblockMode.FULLY_BLOCKED
-        return AccountReadiness(
-            connection_mode=mode,
-            wallet_type=kind,
-            holder_address=holder,
-            signer_address=owner or holder,
-            geoblock_mode=geo_mode,
-            country_code=country,
-            can_buy=ready,
-            can_sell=sell_ok,
-            can_merge=sell_ok if (mode == ConnectionMode.ALLOWLISTED_EOA or has_sponsor) else False,
-            can_redeem=sell_ok if (mode == ConnectionMode.ALLOWLISTED_EOA or has_sponsor) else False,
-            can_withdraw=sell_ok if (mode == ConnectionMode.ALLOWLISTED_EOA or has_sponsor) else False,
-            gas_sponsored=has_sponsor or mode == ConnectionMode.LEGACY_SMART_WALLET,
-            blocking_reasons=blocking,
-            warnings=warnings,
-        )
+        settings = self.rt.settings
+        grant = await stored_grant(self.rt.db, settings.holder_address, signer_address(settings))
+        return fallback_readiness(settings, grant=grant, probe=self.rt.probes.get("geoblock"))
 
     async def generate_session_signer(self) -> dict[str, Any]:
         """Generate or return the CLOB-only session signer (encrypted in runtime_secrets)."""
@@ -925,6 +771,27 @@ class BotTrader:
                 ),
             )
 
+    async def verify_deposit_holder(self, holder: str, owner: str) -> bool:
+        """Prove the saved owner/holder pair via public derivation and Polygon code only."""
+        s = self.rt.settings
+        if s.connection_mode not in (ConnectionMode.RELAYER_ACCOUNT, ConnectionMode.BUILDER_BOT):
+            return False
+        try:
+            holder, owner = checked_address(holder), checked_address(owner)
+            if (
+                holder != s.holder_address
+                or owner != (s.owner_address or s.relayer_api_key_address)
+                or _derived_type(owner, holder) != "DEPOSIT_WALLET"
+            ):
+                return False
+            await verify_deployment(s, holder, WalletType.DEPOSIT_WALLET, providers=self._rpc_providers)
+        except (ValueError, PermissionError, RuntimeError):
+            return False
+        await self._persist_verified_profile(
+            connection_mode=s.connection_mode, holder=holder, owner=owner, signer=owner,
+        )
+        return True
+
     async def verify_session_grant(
         self, holder: str, signer: str, owner: str
     ) -> SessionGrantEvidence | None:
@@ -960,61 +827,7 @@ class BotTrader:
             except PermissionError as exc:
                 raise TradeRefused(str(exc)) from None
 
-        # 3. On-chain deployment + CLOB session probe (only when explicitly verifying)
-        if self.rt.settings.connection_mode == ConnectionMode.SESSION_KEY and has(
-            self.rt.settings.session_private_key
-        ):
-            try:
-                await verify_deployment(
-                    self.rt.settings,
-                    holder_addr,
-                    WalletType.DEPOSIT_WALLET,
-                    providers=self._rpc_providers,
-                )
-            except Exception as exc:
-                logger.warning("Deposit wallet deployment verification incomplete: %s", type(exc).__name__)
-                return None
-
-            client = None
-            try:
-                acct = session_account(self.rt.settings)
-                if acct.address.lower() != signer_addr.lower():
-                    raise TradeRefused("Configured session key does not match the signer address.")
-                factory = self._owner_client_factory or AsyncSecureClient.create
-                client = await factory(private_key="0x" + bytes(acct.key).hex(), wallet=holder_addr)
-                pages = client.list_wallet_open_orders(signer_addresses=[signer_addr])
-                page = await anext(aiter(pages))
-                if getattr(page, "limit_reached", False):
-                    return None
-                for o in page.items:
-                    if (
-                        o.maker_address.lower() != holder_addr.lower()
-                        or o.signer_address.lower() != signer_addr.lower()
-                    ):
-                        return None
-                now = utc_now()
-                grant = SessionGrantEvidence(
-                    holder_address=holder_addr,
-                    signer_address=signer_addr,
-                    owner_address=owner_addr,
-                    scopes=("CLOB",),
-                    valid_until=now + timedelta(days=30),
-                    verified_at=now,
-                    registry_active=True,
-                    withdraw_capable=False,
-                )
-                await save_session_grant(self.rt.db, grant)
-                return grant
-            except TradeRefused:
-                raise
-            except Exception as exc:
-                logger.warning("Session grant CLOB probe incomplete: %s", type(exc).__name__)
-                return None
-            finally:
-                if client is not None:
-                    with contextlib.suppress(Exception):
-                        await client.close()
-
+        # Only the owner registry attests scope and expiry. An order read cannot prove either.
         return None
 
     async def authorize_session(
@@ -1023,28 +836,43 @@ class BotTrader:
         owner_credential: SecretStr,
         holder: str,
         signer: str,
-        valid_until: datetime,
+        verify_only: bool,
     ) -> SessionGrantEvidence:
         """One-step owner CLOB-only session authorization; discards owner credential immediately."""
         holder_addr = checked_address(holder)
         signer_addr = checked_address(signer)
+        s = self.rt.settings
         raw_secret = owner_credential.get_secret_value().strip()
-        if not raw_secret:
-            raise TradeRefused("Owner credential is required to authorize the session signer.")
         factory = self._owner_client_factory or AsyncSecureClient.create
         owner_client = None
         try:
-            owner_client = await factory(private_key=raw_secret, wallet=holder_addr)
-            grant = await authorize_clob_session_key(
-                owner_client,
-                signer_addr,
-                db=self.rt.db,
-            )
-            return grant
-        except (PermissionError, ValueError, RuntimeError) as exc:
-            raise TradeRefused(str(exc)) from None
-        except Exception as exc:
-            raise TradeRefused(f"Could not authorize session key ({type(exc).__name__}).") from None
+            owner = Account.from_key(raw_secret).address
+            if (
+                s.connection_mode != ConnectionMode.SESSION_KEY
+                or owner != checked_address(s.owner_address)
+                or holder_addr != checked_address(s.holder_address)
+                or signer_addr != signer_address(s)
+                or _derived_type(owner, holder_addr) != "DEPOSIT_WALLET"
+                or _derived_type(signer_addr, holder_addr) is not None
+            ):
+                raise TradeRefused("The owner, session signer and Deposit Wallet must match the saved profile.")
+            await verify_deployment(s, holder_addr, WalletType.DEPOSIT_WALLET, providers=self._rpc_providers)
+            args = {}
+            if not verify_only:
+                await check_geoblock()
+                mode = ConnectionMode.RELAYER_ACCOUNT if has(s.relayer_api_key) else ConnectionMode.BUILDER_BOT
+                args["api_key"] = sponsorship_key(s.model_copy(update={"connection_mode": mode}), owner)
+            owner_client = await factory(private_key=raw_secret, wallet=holder_addr, **args)
+            if verify_only:
+                return await registry_grant(owner_client, signer_addr)
+            return await authorize_clob_session_key(owner_client, signer_addr, db=self.rt.db)
+        except TradeRefused:
+            raise
+        except Exception:
+            raise TradeRefused(
+                "Could not verify the owner registry. Check the owner key, holder and CLOB-only grant. "
+                "A new grant also needs matching relayer or builder credentials."
+            ) from None
         finally:
             raw_secret = ""
             if owner_client is not None:
@@ -1056,8 +884,8 @@ class BotTrader:
         try:
             holder = await provision_builder_deposit_wallet(self.rt.settings, confirmed=True)
             account = await asyncio.to_thread(load_wallet, self.rt.settings)
-        except (PermissionError, ValueError, RuntimeError, OSError) as exc:
-            raise TradeRefused(str(exc)) from None
+        except Exception:
+            raise TradeRefused("Provisioning could not be verified. Check the owner wallet before retrying.") from None
         holder_addr = checked_address(holder)
         owner_addr = checked_address(account.address)
         await self._persist_verified_profile(

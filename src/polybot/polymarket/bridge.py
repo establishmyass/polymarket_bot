@@ -270,7 +270,7 @@ class PolymarketBridgeClient:
         }:
             raise ValueError("Unexpected bridge destination")
         return BridgeDepositInstructions(
-            holder_address=holder, addresses=addresses, note=result.get("note") or ""
+            holder_address=holder, addresses={family: addresses[family]}, note=result.get("note") or ""
         )
 
     async def deposit(

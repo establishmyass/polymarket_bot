@@ -66,8 +66,8 @@ export function account(root) {
 
   function signerStep() {
     const make = h("button.primary", { type: "button", onclick: () => act(make, api.sessionSigner, "Session signer ready. Only its public address leaves the server.") }, "Generate session signer");
-    return [h("h3", {}, "Session signer"), view.signer_address
-      ? [h("p", {}, h("span.badge", {}, BADGE)), address(view.signer_address), h("p.flag", {}, SIGNER_WARNING)]
+    return [h("h3", {}, "Session signer"), view.session_signer_address
+      ? [h("p", {}, h("span.badge", {}, BADGE)), address(view.session_signer_address), h("p.flag", {}, SIGNER_WARNING)]
       : [h("p.dim", {}, "A new key is created and kept encrypted on this server. Only its public address is shown."), h("div.actions", {}, make)]];
   }
   function grant() {
@@ -81,17 +81,19 @@ export function account(root) {
   }
   function authorize() {
     const cred = input("acct-owner-key", "", { type: "password", maxlength: 16384, required: true });
-    const days = input("acct-days", "30", { type: "number", min: 1, max: 365, required: true, inputmode: "numeric" });
     const pw = h("input", { id: "acct-pw", type: "password", autocomplete: "current-password", required: true });
-    const go = h("button.primary", { type: "submit" }, "Grant CLOB trading");
-    return h("details", {}, h("summary", {}, "Or grant it here in one step"),
+    const verify = h("button.primary", { type: "submit" }, "Verify existing grant");
+    const go = h("button.quiet", { type: "submit" }, "Grant CLOB trading for 4,315 hours");
+    return h("details", {}, h("summary", {}, "Verify or grant access with a temporary owner key"),
       h("form", { onsubmit: (e) => {
         e.preventDefault();
-        const body = [cred.value, Number(days.value), pw.value];
+        const body = [cred.value, e.submitter !== go, pw.value];
         cred.value = pw.value = ""; // the owner credential is used once and never kept, here or on the server
-        act(go, () => api.authorizeSession(...body), "Session signer authorized for CLOB trading.");
-      } }, h("p.dim.hint", {}, "The owner credential signs one CLOB-only grant for the session signer. It is not saved."),
-      field("Owner key or signed grant", cred), field("Days the grant lasts", days), field("Dashboard password", pw), h("div.actions", {}, go)));
+        go.disabled = verify.disabled = true;
+        act(e.submitter ?? verify, () => api.authorizeSession(...body), "Session signer verified for CLOB trading.")
+          .finally(() => { go.disabled = verify.disabled = false; });
+      } }, h("p.dim.hint", {}, "Save the holder and owner first. The server uses this key once and never saves it. Verification only reads the owner registry. A new grant needs saved relayer or builder credentials and lasts just under 180 days."),
+      field("Temporary owner private key", cred), field("Dashboard password", pw), h("div.actions", {}, verify, go)));
   }
 
   const PANELS = {
@@ -105,17 +107,20 @@ export function account(root) {
             if (view.connection_mode !== "session_key") await api.saveSettings({ connection_mode: "session_key" });
             return api.verifyAccount({ holder_address: holder.value.trim(), owner_address: owner.value.trim() });
           }, "Grant recorded.");
-        } }, field("Deposit Wallet holder address", holder), field("Owner address (optional)", owner),
+        } }, field("Deposit Wallet holder address", holder), field("Owner address", owner),
         h("p.dim.hint", {}, "Grant the session signer CLOB trading for your Deposit Wallet on polymarket.com, then record it here."),
         h("div.actions", {}, record)), grant(), authorize()];
     },
     relayer_account() {
       const holder = input("acct-r-holder", view.holder_address), owner = input("acct-r-owner", view.relayer_api_key_address);
       const key = keyInput("acct-r-key", view.configured.relayer_api_key), go = h("button.primary", { type: "submit" }, "Save relayer account");
+      const verify = h("button.quiet", { type: "button", disabled: view.connection_mode !== "relayer_account",
+        onclick: () => act(verify, () => api.verifyAccount({ holder_address: holder.value.trim(), owner_address: owner.value.trim() }), "Deposit Wallet verified.") }, "Verify holder");
       return h("form", { onsubmit: (e) => {
         e.preventDefault();
-        save(go, { connection_mode: "relayer_account", holder_address: holder.value.trim(), relayer_api_key: key.value.trim() || undefined, relayer_api_key_address: owner.value.trim() }, "Relayer account saved.");
-      } }, field("Deposit Wallet holder address", holder), field("Relayer API key", key), field("Address that owns the key", owner), h("div.actions", {}, go));
+        save(go, { connection_mode: "relayer_account", holder_address: holder.value.trim(), owner_address: owner.value.trim(), relayer_api_key: key.value.trim() || undefined, relayer_api_key_address: owner.value.trim() }, "Relayer account saved.");
+        key.value = "";
+      } }, field("Deposit Wallet holder address", holder), field("Relayer API key", key), field("Address that owns the key", owner), h("div.actions", {}, go, verify));
     },
     builder_bot() {
       const c = view.configured, code = input("acct-b-code", view.builder_code, { maxlength: 200 });
@@ -127,8 +132,9 @@ export function account(root) {
         e.preventDefault();
         save(go, { connection_mode: "builder_bot", builder_api_key: key.value.trim() || undefined, builder_api_secret: secret.value.trim() || undefined,
           builder_api_passphrase: pass.value.trim() || undefined, builder_code: code.value.trim() }, "Builder credentials saved.");
+        key.value = secret.value = pass.value = "";
       } }, field("Builder API key", key), field("Builder API secret", secret), field("Builder API passphrase", pass), field("Builder code (optional)", code), h("div.actions", {}, go)),
-      signerStep(), h("h3", {}, "Deposit Wallet"), view.holder_address ? address(view.holder_address) : h("p.dim", {}, "Not provisioned yet."), h("div.actions", {}, make)];
+      h("h3", {}, "Deposit Wallet"), view.holder_address ? address(view.holder_address) : h("p.dim", {}, "Not provisioned yet."), h("div.actions", {}, make)];
     },
   };
   const choose = (hint) => () => {
@@ -157,6 +163,7 @@ export function bridge() {
   const pick = () => token.replaceChildren(...assets.filter((a) => a.chain_id === chain.value)
     .map((a) => h("option", { value: a.token_address }, a.min_checkout_usd ? `${a.token_symbol} (at least $${a.min_checkout_usd})` : a.token_symbol)));
   chain.addEventListener("change", () => { pick(); out.replaceChildren(); });
+  token.addEventListener("change", () => out.replaceChildren());
   api.bridgeAssets().then((r) => {
     assets = r.assets;
     chain.replaceChildren(...[...new Map(assets.map((a) => [a.chain_id, a.chain_name]))].map(([id, name]) => h("option", { value: id }, name)));
@@ -165,14 +172,15 @@ export function bridge() {
   return [h("h3", {}, "Deposit from another chain"),
     h("form.bridge", { onsubmit: async (e) => {
       e.preventDefault();
-      go.disabled = true;
+      chain.disabled = token.disabled = go.disabled = true;
       error.textContent = "";
+      out.replaceChildren();
       try {
         const d = await api.bridgeDeposit(chain.value, token.value);
         out.replaceChildren(h("p", {}, `Send ${token.selectedOptions[0]?.textContent ?? "it"} from ${chain.selectedOptions[0]?.textContent ?? "that chain"} to:`),
           ...Object.values(d.addresses).map((a) => (/^0x[0-9a-fA-F]{40}$/.test(a) ? address(a) : h("p.mono.tx", {}, a))), d.note ? h("p.dim", {}, d.note) : "");
       } catch (err) { error.textContent = err.message; out.replaceChildren(); }
-      go.disabled = false;
+      chain.disabled = token.disabled = go.disabled = false;
     } }, field("From chain", chain), field("Token", token), h("div.actions", {}, go)),
     out, error];
 }

@@ -127,15 +127,15 @@ class FakeRpcProvider:
 
 
 class FakeSessionClient:
-    """Minimal AsyncSecureClient stand-in for CLOB session verification."""
+    """Minimal owner registry with an explicit CLOB grant."""
 
     def __init__(self, *, holder: str, signer: str) -> None:
         self.wallet = holder
         self.signer = signer
         self.wallet_type = "DEPOSIT_WALLET"
 
-    async def list_wallet_open_orders(self, *, signer_addresses: list[str]):
-        yield SimpleNamespace(items=[], limit_reached=False)
+    async def fetch_session_keys(self):
+        return [SimpleNamespace(address=self.session, scopes=("CLOB",), valid_until=self.expiry)]
 
     async def close(self) -> None:
         return None
@@ -357,15 +357,19 @@ async def test_e2e_v2_session_signer_verify_bridge_and_withdrawal_block(tmp_path
             return httpx.Response(
                 200,
                 json={
-                    "address": {"evm": BRIDGE_DEPOSIT_EVM},
+                    "address": {"evm": BRIDGE_DEPOSIT_EVM, "svm": "1" * 32},
                     "note": "Send Base USDC here; settles as Polygon pUSD in your Deposit Wallet.",
                 },
             )
         raise AssertionError(f"Unexpected bridge request: {request.url}")
 
+    expiry = utc_now() + timedelta(days=6)
     async def fake_session_client_factory(*, private_key: str, wallet: str) -> FakeSessionClient:
         acct = Account.from_key(private_key)
-        return FakeSessionClient(holder=wallet, signer=acct.address)
+        assert acct.address == OWNER_ADDR
+        owner = FakeSessionClient(holder=wallet, signer=acct.address)
+        owner.session, owner.expiry = signer, expiry
+        return owner
 
     settings = make_settings(tmp_path)
     async with running_app(
@@ -416,6 +420,15 @@ async def test_e2e_v2_session_signer_verify_bridge_and_withdrawal_block(tmp_path
         )
         assert ver.status_code == 200, ver.text
         view = ver.json()
+        assert not view["verified"] and not view["readiness"]["can_buy"]
+        assert view["deposit_address"] is None
+        assert not await rt.db.conn.execute_fetchall("SELECT 1 FROM session_grants WHERE registry_active")
+        ver = await client.post(
+            "/api/account/authorize-session", headers=csrf,
+            json={"owner_credential": OWNER_KEY, "password": PASSWORD, "verify_only": True},
+        )
+        assert ver.status_code == 200 and OWNER_KEY not in ver.text
+        view = ver.json()
         assert view["verified"] is True
         assert view["deposit_address"] == DEPOSIT_HOLDER
         assert view["withdraw_blocked"] == SESSION_ONLY
@@ -424,6 +437,7 @@ async def test_e2e_v2_session_signer_verify_bridge_and_withdrawal_block(tmp_path
         assert r["can_merge"] is False and r["can_redeem"] is False and r["can_withdraw"] is False
         assert r["gas_sponsored"] is True and r["wallet_type"] == "deposit_wallet"
         assert r["session_grant"]["scopes"] == ["CLOB"]
+        assert datetime.fromisoformat(r["session_grant"]["valid_until"]) == expiry
         assert r["session_grant"]["registry_active"] is True
 
         # Step 3: Pre-Live deposit QR and Universal Bridge instructions unlock in paper mode
@@ -451,6 +465,31 @@ async def test_e2e_v2_session_signer_verify_bridge_and_withdrawal_block(tmp_path
             wd = await client.post(path, headers=csrf, json={"to": FRIEND_WALLET, "amount": "5"})
             assert wd.status_code in (400, 403)
             assert wd.json()["detail"] == SESSION_ONLY
+
+        async with rt.db.write_tx() as conn:
+            await conn.execute("UPDATE session_grants SET registry_active=0 WHERE verified_at IS NOT NULL")
+        view = (await client.get("/api/account")).json()
+        assert not view["verified"] and not view["readiness"]["can_buy"] and not view["deposit_address"]
+        assert (await client.get(f"/api/wallet/qr.svg?for={DEPOSIT_HOLDER}")).status_code != 200
+
+
+async def test_relayer_funding_requires_the_derived_and_deployed_holder(tmp_path: Path) -> None:
+    settings = make_settings(
+        tmp_path, connection_mode="relayer_account", holder_address=DEPOSIT_HOLDER,
+        owner_address=OWNER_ADDR, relayer_api_key_address=OWNER_ADDR, relayer_api_key="mock-key",
+    )
+    async with running_app(
+        settings, public_client=FakePublicClient([], {}), rpc_providers=[FakeRpcProvider()],
+    ) as (_app, _rt, client):
+        csrf = await sign_in(client)
+        assert not (await client.get("/api/account")).json()["deposit_address"]
+        payload = {"owner_address": OWNER_ADDR, "holder_address": DEPOSIT_HOLDER}
+        failed = await client.post("/api/account/verify", headers=csrf, json=payload | {"owner_address": FRIEND_WALLET})
+        assert failed.status_code == 409
+        result = await client.post("/api/account/verify", headers=csrf, json=payload)
+        assert result.status_code == 200 and result.json()["deposit_address"] == DEPOSIT_HOLDER
+        await client.put("/api/settings", headers=csrf, json={"changes": {"owner_address": FRIEND_WALLET}})
+        assert not (await client.get("/api/account")).json()["deposit_address"]
 
 
 # ---------------------------------------------------------------------------

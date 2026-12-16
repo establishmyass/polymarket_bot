@@ -228,7 +228,7 @@ def cmd_init_session_signer(settings: Settings) -> int:
     print("Grant it CLOB trading for your Deposit Wallet:")
     print("  1. On polymarket.com, authorize this address as a CLOB session key for the Deposit Wallet (orders only).")
     print("  2. In the web console, Wallet > Trading account > Deposit Wallet + Session Key: enter the Deposit Wallet")
-    print("     holder address and record the grant. The engine verifies it before trading.")
+    print("     holder and owner addresses, then verify the existing grant through the owner registry.")
     print(SESSION_ONLY)
     print("Fund the Deposit Wallet holder address only — NEVER send funds to the Session Signer address.")
     return 0
@@ -251,7 +251,7 @@ async def _account_status(settings: Settings, *, offline: bool) -> AccountReadin
             try:
                 inspected = await inspect_account(
                     settings,
-                    signer_address=signer_address(settings) or settings.owner_address,
+                    signer_address=readiness.signer_address,
                     db=db,
                 )
                 readiness.geoblock_mode = inspected.geoblock_mode
@@ -267,7 +267,11 @@ async def _account_status(settings: Settings, *, offline: bool) -> AccountReadin
                         readiness.warnings.append(warning)
                 if inspected.geoblock_mode not in API_OPEN:
                     readiness.can_buy = False
+                if inspected.geoblock_mode in {GeoblockMode.UNKNOWN, GeoblockMode.FULLY_BLOCKED}:
+                    readiness.can_sell = readiness.can_merge = readiness.can_redeem = readiness.can_withdraw = False
             except Exception as exc:
+                readiness.can_buy = readiness.can_sell = False
+                readiness.can_merge = readiness.can_redeem = readiness.can_withdraw = False
                 readiness.warnings.append(f"On-chain inspection incomplete ({type(exc).__name__})")
         elif geo_probe is not None and type(geo_probe.get("blocked")) is bool:
             geo_mode = classify_geoblock(geo_probe)

@@ -55,7 +55,7 @@ export const initWallet = () => call("POST", "/wallet/init");
 export const account = () => call("GET", "/account");
 export const sessionSigner = () => call("POST", "/account/session-signer");
 export const verifyAccount = (body) => call("POST", "/account/verify", body);
-export const authorizeSession = (owner_credential, valid_days, password) => call("POST", "/account/authorize-session", { owner_credential, valid_days, password }, 120_000);
+export const authorizeSession = (owner_credential, verify_only, password) => call("POST", "/account/authorize-session", { owner_credential, verify_only, password }, 120_000);
 export const provisionAccount = () => call("POST", "/account/provision", undefined, 120_000);
 export const bridgeAssets = () => call("GET", "/account/bridge/assets");
 export const bridgeDeposit = (chain_id, token_address) => call("POST", "/account/bridge/deposit", { chain_id, token_address });

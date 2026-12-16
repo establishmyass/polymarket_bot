@@ -152,7 +152,7 @@ def account_wallet_type(settings: Settings, holder: str, signer: str) -> WalletT
         raise PermissionError("Signer does not control the configured holder")
     if (
         (mode == ConnectionMode.ALLOWLISTED_EOA) != (derived == "EOA")
-        or mode == ConnectionMode.BUILDER_BOT
+        or mode in (ConnectionMode.BUILDER_BOT, ConnectionMode.RELAYER_ACCOUNT)
         and derived != "DEPOSIT_WALLET"
         or mode == ConnectionMode.LEGACY_SMART_WALLET
         and derived not in ("POLY_PROXY", "GNOSIS_SAFE")
@@ -238,7 +238,8 @@ def validate_session_grant(
 
 
 def _grant_hash(grant: SessionGrantEvidence) -> str:
-    return hashlib.sha256(grant.model_dump_json().encode()).hexdigest()
+    # Older builds minted indistinguishable "verified" grants from empty order lists.
+    return hashlib.sha256(b"owner-registry-v1\0" + grant.model_dump_json().encode()).hexdigest()
 
 
 async def save_session_grant(db: Database, grant: SessionGrantEvidence) -> None:

@@ -18,13 +18,12 @@ from polybot.models import (
     ComponentHealth,
     ConnectionMode,
     DoctorReport,
-    GeoblockMode,
     PromotionGateReport,
     TradingMode,
     WalletBalances,
     WalletType,
 )
-from polybot.polymarket.account import classify_geoblock
+from polybot.polymarket.account import API_OPEN, classify_geoblock
 from polybot.research.aggregator import ResearchAggregator
 from polybot.strategy.promotion import evaluate_promotion_gate
 from polybot.strategy.quant import compute_brier_scores
@@ -316,7 +315,7 @@ class HealthDiagnostics:
                 country = str(data.get("country", "") or "")
                 region = str(data.get("region", "") or "")
                 geo_mode = classify_geoblock(data)
-                api_open = (not blocked) or (geo_mode == GeoblockMode.FRONTEND_CLOSE_ONLY_API_OPEN)
+                api_open = geo_mode in API_OPEN
                 comp = ComponentHealth(
                     name="geoblock",
                     ok=api_open,

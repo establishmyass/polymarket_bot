@@ -37,7 +37,7 @@ Open **Wallet → Trading account** to connect a Polymarket V2 account without e
 
 | Mode | Custody & Capabilities | Gas |
 | --- | --- | --- |
-| **Deposit Wallet + Session Key** (`session_key`, recommended) | Server generates an encrypted, **CLOB-only Session Signer** (`BUY`/`SELL` orders only — **zero withdrawal, merge, or redemption risk**). Owner authorizes the signer on polymarket.com or via one-step temporary owner signing (never persisted). | Gas-sponsored (no POL needed) |
+| **Deposit Wallet + Session Key** (`session_key`, recommended) | Server generates an encrypted, **CLOB-only Session Signer**. It can trade and cancel orders. It cannot withdraw, merge or redeem. The owner must verify scope and expiry through the owner registry. | No POL needed |
 | **Relayer Account** (`relayer_account`) | Deposit Wallet with owner key + `RelayerApiKey` for gas-sponsored orders, merges, redemptions, and withdrawals. | Gas-sponsored (no POL needed) |
 | **Builder Bot** (`builder_bot`) | Dedicated bot Deposit Wallet provisioned with `BuilderApiKey` (`key`, `secret`, `passphrase`) and optional `builder_code`. | Gas-sponsored (no POL needed) |
 | **Legacy Smart Wallet** (`legacy_smart_wallet`) | Existing Polymarket `POLY_PROXY` or `GNOSIS_SAFE` smart wallet (gas-sponsored when paired with relayer or builder credentials). | Gas-sponsored when configured |
@@ -45,6 +45,8 @@ Open **Wallet → Trading account** to connect a Polymarket V2 account without e
 | **Observe Only** (`observe`) | Read-only discovery, shadow forecasting, and replay without signing or trading credentials. | None |
 
 > **Never send funds to the Session Signer address.** Always fund only the verified **Deposit Wallet holder address**. Pre-live deposit QR codes and Universal Bridge instructions unlock only after the engine verifies the holder identity on-chain/via the session registry.
+
+Save the holder and owner addresses, then choose **Verify existing grant**. Use only a trusted server and a secure connection. The server uses the temporary owner key in memory to query the owner registry. Creating a new grant requires matching Relayer or Builder credentials. SDK 0.24 sets a fixed 4,315-hour term. Reverify any grant recorded by a prerelease build. For a Relayer account, save the account and choose **Verify holder** to check the deployment without signing.
 
 ### Universal Bridge funding & Geoblock jurisdiction rules
 
@@ -103,7 +105,7 @@ By default (`ENFORCE_SHADOW_PROMOTION_GATE=true`), real-money trading is blocked
 3. Cost-adjusted Shadow net PnL after fees and LLM inference costs is strictly positive (`> $0`).
 4. Verified green `AccountReadiness` (valid region, non-closed-only account, verified active session grant or owner sponsorship).
 
-A restart never escalates risk above `TRADING_MODE` in `.env`, and Pause/Stop states persist across restarts.
+Only the deployment environment can disable the statistical gate. Account readiness and hard Canary caps still apply. A restart never escalates risk above `TRADING_MODE` in `.env`, and Pause/Stop states persist across restarts. Switch back to simulation in the console so the bot cancels working orders first. If an interrupted shutdown leaves an order outstanding, restart in its original real-money mode with Stop persisted to reconcile it before downgrading.
 
 ## Storage, Backups, and Upgrades
 

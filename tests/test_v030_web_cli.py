@@ -19,6 +19,8 @@ import httpx
 import pytest
 from eth_account import Account
 from eth_utils import to_checksum_address
+from polymarket._internal.environment import PRODUCTION_CONFIG
+from polymarket._internal.wallet import derive_beacon_deposit_wallet_address
 
 from polybot.config import Settings
 from polybot.db import Database
@@ -53,8 +55,8 @@ from tests.test_web_cli_deploy import (
     sign_in,
 )
 
-HOLDER = to_checksum_address("0x" + "7d" * 20)
 OWNER = to_checksum_address("0x" + "4e" * 20)
+HOLDER = derive_beacon_deposit_wallet_address(OWNER, PRODUCTION_CONFIG.wallet_derivation)
 BRIDGED = to_checksum_address("0x" + "b1" * 20)
 SIGNER_KEY = "0x" + "11" * 32
 SIGNER = Account.from_key(SIGNER_KEY).address
@@ -72,7 +74,7 @@ async def serve(settings: Settings, trader: type | None = None) -> AsyncIterator
 def evidence(holder: str, signer: str, *, days: int = 30, verified: bool = True) -> dict[str, Any]:
     now = utc_now()
     return SessionGrantEvidence(
-        holder_address=holder, signer_address=signer, owner_address=OWNER, scopes=("clob",),
+        holder_address=holder, signer_address=signer, owner_address=OWNER, scopes=("CLOB",),
         valid_until=now + timedelta(days=days), verified_at=now if verified else None, registry_active=verified,
     ).model_dump(mode="json")
 
@@ -86,9 +88,9 @@ class V2Trader(FakeTrader):
     async def verify_session_grant(self, holder: str, signer: str, owner: str) -> dict[str, Any]:
         return evidence(holder, signer)
 
-    async def authorize_session(self, *, owner_credential: Any, holder: str, signer: str, valid_until: datetime) -> dict[str, Any]:
+    async def authorize_session(self, *, owner_credential: Any, holder: str, signer: str, verify_only: bool) -> dict[str, Any]:
         self.credential = owner_credential.get_secret_value()
-        return evidence(holder, signer) | {"valid_until": valid_until.isoformat()}
+        return evidence(holder, signer, days=7)
 
     async def get_bridge_deposit_instructions(self, holder: str, chain_id: str, token_address: str) -> dict[str, Any]:
         return {"holder_address": holder, "addresses": {"evm": BRIDGED}, "note": "Arrives as pUSD."}
@@ -195,6 +197,7 @@ async def test_session_key_wizard_records_then_the_engine_verifies_the_holder(tm
 
     async with serve(make_settings(tmp_path), V2Trader) as (app, client):
         csrf = await sign_in(client)
+        app.state.rt.probes["geoblock"] = {"blocked": False, "country": "CH"}
         view = (await client.post("/api/account/verify", headers=csrf, json={"holder_address": HOLDER, "owner_address": OWNER})).json()
         r = view["readiness"]
         assert view["deposit_address"] == HOLDER and r["session_grant"]["registry_active"]
@@ -221,7 +224,7 @@ async def test_bridge_never_shows_the_signer_as_a_destination(tmp_path: Path) ->
         csrf = await sign_in(client)
         signer = (await client.post("/api/account/session-signer", headers=csrf)).json()["address"]
         await client.put("/api/settings", headers=csrf, json={"changes": {"connection_mode": "session_key"}})
-        await client.post("/api/account/verify", headers=csrf, json={"holder_address": HOLDER})
+        await client.post("/api/account/verify", headers=csrf, json={"holder_address": HOLDER, "owner_address": OWNER})
         r = await client.post("/api/account/bridge/deposit", headers=csrf, json={"chain_id": "8453", "token_address": FRIEND})
         assert r.status_code == 502 and signer not in r.text
 
@@ -231,9 +234,10 @@ async def test_one_step_grant_uses_the_owner_credential_once(tmp_path: Path) -> 
     async with serve(make_settings(tmp_path), V2Trader) as (app, client):
         csrf = await sign_in(client)
         await client.post("/api/account/session-signer", headers=csrf)
-        body = {"owner_credential": credential, "valid_days": 7, "password": PASSWORD}
+        body = {"owner_credential": credential, "password": PASSWORD}
         assert (await client.post("/api/account/authorize-session", headers=csrf, json=body)).status_code == 409  # no holder yet
-        await client.put("/api/settings", headers=csrf, json={"changes": {"connection_mode": "session_key", "holder_address": HOLDER}})
+        await client.put("/api/settings", headers=csrf, json={"changes": {"connection_mode": "session_key", "holder_address": HOLDER, "owner_address": OWNER}})
+        assert (await client.post("/api/account/authorize-session", headers=csrf, json=body | {"valid_days": 7})).status_code == 422
         assert (await client.post("/api/account/authorize-session", headers=csrf, json=body | {"password": "wrong"})).status_code == 403
         r = await client.post("/api/account/authorize-session", headers=csrf, json=body)
         assert r.status_code == 200 and credential not in r.text
@@ -367,7 +371,7 @@ async def test_gate_counts_event_clusters_and_needs_profit(tmp_path: Path) -> No
 
 def test_region_words_and_classification() -> None:
     assert region(None) == (GeoblockMode.UNKNOWN, "") and region({"blocked": "yes"}) == (GeoblockMode.UNKNOWN, "")
-    assert region({"blocked": False, "country": "de"}) == (GeoblockMode.UNRESTRICTED, "DE")
+    assert region({"blocked": False, "country": "de"}) == (GeoblockMode.CLOSE_ONLY, "DE")
     assert region({"blocked": True, "country": "NL"})[0] == GeoblockMode.FRONTEND_CLOSE_ONLY_API_OPEN
     assert region({"blocked": True, "country": "US"})[0] == GeoblockMode.CLOSE_ONLY
     assert region({"blocked": True, "country": "IR"})[0] == GeoblockMode.FULLY_BLOCKED
@@ -378,8 +382,8 @@ def test_region_words_and_classification() -> None:
 
 
 def test_readiness_matrix(tmp_path: Path) -> None:
-    session = make_settings(tmp_path, connection_mode="session_key", holder_address=HOLDER, session_private_key=SIGNER_KEY)
-    open_region = {"blocked": False, "country": "DE"}
+    session = make_settings(tmp_path, connection_mode="session_key", holder_address=HOLDER, owner_address=OWNER, session_private_key=SIGNER_KEY)
+    open_region = {"blocked": False, "country": "CH"}
     grant = SessionGrantEvidence.model_validate(evidence(HOLDER, SIGNER))
 
     def caps(settings: Settings, grant: SessionGrantEvidence | None = grant, probe: dict[str, Any] | None = open_region) -> tuple[bool, ...]:
@@ -397,6 +401,9 @@ def test_readiness_matrix(tmp_path: Path) -> None:
     unverified = SessionGrantEvidence.model_validate(evidence(HOLDER, SIGNER, verified=False))
     assert caps(session, grant=unverified)[:2] == (False, False)
     assert caps(session, probe={"blocked": True, "country": "US"})[:2] == (False, True)  # close-only: exits still work
+    for country in ("US", "DE", "GB", "FR"):
+        assert caps(session, probe={"blocked": False, "country": country})[:2] == (False, True)
+    assert caps(session, probe=None)[:2] == (False, False)
     assert caps(session, probe={"blocked": True, "country": "IR"})[:2] == (False, False)
     assert caps(session, probe={"blocked": True, "country": "JP"})[:2] == (True, True)
     observe = fallback_readiness(make_settings(tmp_path), grant=None, probe=open_region)
@@ -404,10 +411,12 @@ def test_readiness_matrix(tmp_path: Path) -> None:
     assert observe.connection_mode == ConnectionMode.OBSERVE
     builder = {"builder_api_key": "bk-" + "1" * 16, "builder_api_secret": "bs-" + "2" * 16, "builder_api_passphrase": "bp-" + "3" * 16}
     assert not any(caps(make_settings(tmp_path, connection_mode="builder_bot", session_private_key=SIGNER_KEY, holder_address=HOLDER)))
-    assert all(caps(make_settings(tmp_path, connection_mode="builder_bot", session_private_key=SIGNER_KEY, holder_address=HOLDER, **builder)))
+    assert not any(caps(make_settings(tmp_path, connection_mode="builder_bot", session_private_key=SIGNER_KEY, holder_address=HOLDER, **builder)))
+    assert all(caps(make_settings(tmp_path, connection_mode="builder_bot", owner_address=OWNER, polymarket_private_key=SIGNER_KEY, holder_address=HOLDER, **builder)))
     relayer = make_settings(tmp_path, connection_mode="relayer_account", session_private_key=SIGNER_KEY, holder_address=HOLDER,
                             relayer_api_key="relayer-" + "k" * 24, relayer_api_key_address=OWNER)
-    assert caps(relayer) == (True, True, True, True, False)
+    assert not any(caps(relayer))
+    assert all(caps(relayer.model_copy(update={"polymarket_private_key": session.session_private_key})))
 
 
 # --- Decision inspector ------------------------------------------------------------------

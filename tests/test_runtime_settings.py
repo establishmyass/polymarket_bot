@@ -173,6 +173,15 @@ async def test_init_wallet_and_no_replacement(tmp_path: Path) -> None:
         assert load_wallet(app.state.rt.settings).address == address
 
 
+async def test_builder_wallet_creation_leaves_holder_for_provisioning(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path, polymarket_funder_address="", connection_mode="builder_bot")
+    async with running(settings) as (_, client):
+        csrf = await sign_in(client)
+        created = await client.post("/api/wallet/init", headers=csrf)
+        assert settings.owner_address == created.json()["address"]
+        assert not (settings.holder_address or settings.polymarket_funder_address)
+
+
 async def test_hot_reload_routes_real_test_and_quota(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     async def offline_poll(self):
         await asyncio.Event().wait()

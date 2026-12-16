@@ -17,7 +17,6 @@ import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Literal, Protocol
 from urllib.parse import urlsplit
@@ -220,7 +219,7 @@ class Trader(Protocol):
         """Read the owner's grant for ``signer`` on ``holder`` from the session registry."""
 
     async def authorize_session(
-        self, *, owner_credential: SecretStr, holder: str, signer: str, valid_until: datetime,
+        self, *, owner_credential: SecretStr, holder: str, signer: str, verify_only: bool,
     ) -> SessionGrantEvidence | dict[str, Any] | None:
         """Sign the CLOB-only grant with temporary owner credentials, and keep nothing of them."""
 
@@ -355,7 +354,7 @@ class Runtime:
         holder = s.holder_address
         if not holder or holder.lower() == signer_address(s).lower():  # never the signer
             return None
-        return holder if await verified_holder(self.db, holder) else None
+        return holder if await verified_holder(self.db, s) else None
 
     async def ask(self, name: str, *args: Any, **kwargs: Any) -> Any:
         """Call an optional ``Trader`` method; None without an engine or when it predates it."""
@@ -1044,7 +1043,10 @@ async def init_wallet(rt: RT, request: Request, user: User, body: PasswordBody |
     except (OSError, ValueError):
         raise HTTPException(409, "Could not create the wallet. Check private file paths and permissions.") from None
     updates = {"wallet_password_file": settings.wallet_password_file or str(settings.keystore_path.with_name("wallet.password"))}
-    if not settings.polymarket_funder_address and settings.polymarket_wallet_type == "eoa":
+    if settings.connection_mode in (ConnectionMode.BUILDER_BOT, ConnectionMode.RELAYER_ACCOUNT, ConnectionMode.LEGACY_SMART_WALLET):
+        if not settings.owner_address:
+            updates["owner_address"] = address
+    elif settings.connection_mode != ConnectionMode.SESSION_KEY and not settings.polymarket_funder_address and settings.polymarket_wallet_type == "eoa":
         updates["polymarket_funder_address"] = address
     await rt.store.save(updates)
     await rt.log("Created an encrypted wallet", actor=user.username)
@@ -1285,11 +1287,12 @@ async def account_view(rt: Runtime) -> dict[str, Any]:
         "holder_address": s.holder_address,
         "owner_address": s.owner_address,
         "signer_address": readiness.signer_address or signer_address(s),
+        "session_signer_address": signer_address(s),
         "relayer_api_key_address": s.relayer_api_key_address,
         "builder_code": s.builder_code,
         "configured": {name: has(getattr(s, name)) for name in sorted(ACCOUNT_SECRETS)},
         "readiness": readiness.model_dump(mode="json"),
-        "verified": verified,
+        "verified": verified and (s.connection_mode not in V2 or await verified_holder(rt.db, s)),
         "deposit_address": await rt.deposit_address(await rt.trader.wallet() if rt.trader else None),
         "withdraw_blocked": await rt.withdraw_refusal(),
         "region": {
@@ -1343,6 +1346,12 @@ class VerifyBody(BaseModel, extra="forbid"):
 async def verify_account(body: VerifyBody, user: User, rt: RT) -> dict[str, Any]:
     """Save the Deposit Wallet and record its owner's grant. Only the engine can verify it on-chain."""
     s = rt.settings
+    if s.connection_mode in {ConnectionMode.RELAYER_ACCOUNT, ConnectionMode.BUILDER_BOT}:
+        if not await rt.ask("verify_deposit_holder", body.holder_address, body.owner_address):
+            raise HTTPException(409, "Save the matching owner and Deposit Wallet before verifying.")
+        await rt.log("Verified Deposit Wallet deployment", actor=user.username, holder=s.holder_address)
+        rt.changed("wallet", "health")
+        return await account_view(rt)
     signer = signer_address(s)
     if not signer:
         raise HTTPException(409, "Generate the session signer first.")
@@ -1374,7 +1383,7 @@ async def verify_account(body: VerifyBody, user: User, rt: RT) -> dict[str, Any]
 
 class AuthorizeBody(PasswordBody, extra="forbid"):
     owner_credential: SecretStr = Field(min_length=1, max_length=16384)
-    valid_days: int = Field(30, ge=1, le=365)
+    verify_only: bool = False
 
 
 @private.post("/account/authorize-session")
@@ -1382,16 +1391,18 @@ async def authorize_session(body: AuthorizeBody, request: Request, user: User, r
     """One-step owner grant: the engine signs with the temporary owner credentials and keeps nothing."""
     await rt.require_password(request, user.username, body.password, wrong="That password is not right. Nothing was signed.")
     s, signer = rt.settings, signer_address(rt.settings)
-    if not (s.holder_address and signer):
-        raise HTTPException(409, "Enter the Deposit Wallet holder and generate the session signer first.")
+    if s.connection_mode != ConnectionMode.SESSION_KEY or not (s.holder_address and s.owner_address and signer):
+        raise HTTPException(409, "Save the Deposit Wallet holder, owner and session signer first.")
     if getattr(rt.trader, "authorize_session", None) is None:
         raise HTTPException(503, NO_ENGINE)
-    until = utc_now() + timedelta(days=body.valid_days)
-    found = await rt.ask("authorize_session", owner_credential=body.owner_credential, holder=s.holder_address, signer=signer, valid_until=until)
+    found = await rt.ask("authorize_session", owner_credential=body.owner_credential, holder=s.holder_address, signer=signer, verify_only=body.verify_only)
     if not found:
         raise HTTPException(502, "The engine did not return a grant. Nothing was recorded.")
-    await record_grant(rt.db, s, same(SessionGrantEvidence.model_validate(found), s.holder_address, signer))
-    await rt.log("Authorized the session signer for CLOB trading", actor=user.username, holder=s.holder_address, days=body.valid_days)
+    evidence = same(SessionGrantEvidence.model_validate(found), s.holder_address, signer)
+    if evidence.owner_address.lower() != s.owner_address.lower():
+        raise HTTPException(502, "The grant is for another owner.")
+    await record_grant(rt.db, s, evidence)
+    await rt.log("Verified the session signer for CLOB trading", actor=user.username, holder=s.holder_address, valid_until=str(evidence.valid_until))
     rt.changed("wallet", "health")
     return await account_view(rt)
 
@@ -1413,7 +1424,7 @@ async def provision_account(user: User, rt: RT) -> dict[str, Any]:
     if not is_address(holder) or holder.lower() == signer_address(s).lower():
         raise HTTPException(502, "The engine returned no usable Deposit Wallet address.")
     try:
-        updates = changes_for(s, {"holder_address": holder})
+        updates = changes_for(s, {"holder_address": holder, "owner_address": found.get("owner_address", s.owner_address)})
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
     if updates:

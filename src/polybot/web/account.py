@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 from eth_account import Account
@@ -28,15 +28,22 @@ from polybot.models import (
     WalletType,
     utc_now,
 )
+from polybot.polymarket.account import (
+    API_OPEN,
+    account_wallet_type,
+    checked_address,
+    classify_geoblock,
+    load_session_grant,
+    save_session_grant,
+    sponsorship_key,
+)
 from polybot.polymarket.wallet_chain import CHAIN_ID, PUSD, USDCE
+from polybot.strategy.health import live_configuration_issues
 
 CM, GM = ConnectionMode, GeoblockMode
 V2 = frozenset({CM.SESSION_KEY, CM.RELAYER_ACCOUNT, CM.BUILDER_BOT})
 LEGACY = frozenset({CM.LEGACY_SMART_WALLET, CM.ALLOWLISTED_EOA})
 SPONSORED = frozenset({WalletType.DEPOSIT_WALLET, WalletType.POLY_PROXY, WalletType.GNOSIS_SAFE})
-# polymarket.com is close-only in these countries, but the CLOB API still takes orders.
-FRONTEND_ONLY = frozenset({"NL", "IE", "JP", "KR"})
-FULLY_BLOCKED = frozenset({"CU", "IR", "KP", "SY"})  # sanctioned: no closing either
 REGION_WORDS = {
     GM.UNRESTRICTED: "API Unrestricted",
     GM.FRONTEND_CLOSE_ONLY_API_OPEN: "Frontend Close-Only / API Open (e.g. NL, IE, JP, KR)",
@@ -75,14 +82,8 @@ def new_session_key() -> tuple[str, str]:
 
 def region(probe: dict[str, Any] | None) -> tuple[GeoblockMode, str]:
     """Classify the last region check. Only a well-formed answer moves it off unknown."""
-    if not probe or type(probe.get("blocked")) is not bool:
-        return GM.UNKNOWN, ""
-    country = str(probe.get("country") or "").upper()
-    if not probe["blocked"]:
-        return GM.UNRESTRICTED, country
-    if country in FULLY_BLOCKED:
-        return GM.FULLY_BLOCKED, country
-    return (GM.FRONTEND_CLOSE_ONLY_API_OPEN if country in FRONTEND_ONLY else GM.CLOSE_ONLY), country
+    classification = classify_geoblock(probe or {})
+    return classification, (probe["country"].upper() if classification != GM.UNKNOWN else "")
 
 
 def direct_deposit(chain_id: str, token_address: str) -> bool:
@@ -100,6 +101,9 @@ def wallet_type(settings: Settings) -> WalletType | None:
 
 async def record_grant(db: Database, settings: Settings, evidence: SessionGrantEvidence) -> None:
     """Keep the latest evidence per holder and signer. Public addresses and flags only."""
+    if evidence.verified_at or evidence.registry_active:
+        await save_session_grant(db, evidence)
+        return
     now = utc_now().isoformat()
     holder = evidence.holder_address
     kind = (wallet_type(settings) or WalletType.DEPOSIT_WALLET).value
@@ -135,36 +139,44 @@ async def stored_grant(db: Database, holder: str, signer: str) -> SessionGrantEv
     if not (holder and signer):
         return None
     rows = await db.conn.execute_fetchall(
-        """SELECT p.holder_address, p.owner_address, g.* FROM session_grants g
+        """SELECT p.holder_address, p.owner_address, p.environment, g.* FROM session_grants g
            JOIN account_profiles p USING (account_id)
            WHERE p.holder_address = ? AND g.signer_address = ? COLLATE NOCASE
-           ORDER BY g.verified_at IS NULL, g.verified_at DESC""",
+           ORDER BY p.environment='production' DESC, g.verified_at DESC""",
         (holder, signer),
     )
     if not rows:
         return None
     r = rows[0]
+    if r["environment"] == "production":
+        try:
+            return await load_session_grant(db, holder=holder, signer=signer, owner=r["owner_address"])
+        except (PermissionError, ValueError):
+            return None
+    # Legacy dashboard-only records are declarations, never proof of authority.
     return SessionGrantEvidence(
         holder_address=r["holder_address"], signer_address=r["signer_address"], owner_address=r["owner_address"],
-        scopes=tuple(json.loads(r["scopes_json"])), valid_until=r["valid_until"], verified_at=r["verified_at"],
-        registry_active=bool(r["registry_active"]), withdraw_capable=bool(r["withdraw_capable"]),
+        scopes=tuple(json.loads(r["scopes_json"])), valid_until=r["valid_until"],
     )
 
 
-async def verified_holder(db: Database, holder: str) -> bool:
-    """True once the engine verified any grant or provisioning for this holder."""
+async def verified_holder(db: Database, settings: Settings) -> bool:
+    holder = settings.holder_address
     if not holder:
         return False
+    if settings.connection_mode == CM.SESSION_KEY:
+        signer = signer_address(settings)
+        grant = await stored_grant(db, holder, signer)
+        return bool(
+            grant and grant.owner_address.lower() == settings.owner_address.lower()
+            and not grant_problem(grant, holder, signer, utc_now())
+        )
     rows = await db.conn.execute_fetchall(
-        """SELECT 1 FROM session_grants g JOIN account_profiles p USING (account_id)
-           WHERE p.holder_address = ? AND g.verified_at IS NOT NULL AND g.registry_active = 1
-           UNION ALL
-           SELECT 1 FROM account_profiles p
-           WHERE p.environment = 'production'
-             AND p.connection_mode IN ('builder_bot', 'relayer_account')
-             AND p.holder_address = ?
-           LIMIT 1""",
-        (holder, holder),
+        """SELECT 1 FROM account_profiles
+           WHERE environment='production' AND chain_id=137 AND connection_mode=?
+             AND wallet_type='deposit_wallet' AND holder_address=? AND signer_address=owner_address
+             AND owner_address=?""",
+        (settings.connection_mode, holder, settings.owner_address or settings.relayer_api_key_address),
     )
     return bool(rows)
 
@@ -172,12 +184,12 @@ async def verified_holder(db: Database, holder: str) -> bool:
 def grant_problem(grant: SessionGrantEvidence | None, holder: str, signer: str, now: datetime) -> str | None:
     if grant is None:
         return "Authorize the session signer for CLOB trading on the Deposit Wallet, then verify it."
-    if not (grant.verified_at and grant.registry_active):
+    if not (grant.verified_at and grant.verified_at.tzinfo and grant.verified_at <= now and grant.registry_active):
         return "The session grant is recorded but not verified on-chain yet."
     until = grant.valid_until
-    if until and (until if until.tzinfo else until.replace(tzinfo=UTC)) <= now:
+    if not until or not until.tzinfo or until <= now:
         return "The session grant has expired. Ask the owner to renew it."
-    if "clob" not in {scope.lower() for scope in grant.scopes}:
+    if tuple(scope.upper() for scope in grant.scopes) != ("CLOB",) or grant.withdraw_capable:
         return "The session grant does not include the CLOB trading scope."
     if grant.signer_address.lower() != signer.lower() or grant.holder_address.lower() != holder.lower():
         return "The session grant is for a different signer or holder."
@@ -194,45 +206,37 @@ def fallback_readiness(
     """What the configuration alone allows. Unverified evidence never enables trading."""
     s, mode = settings, settings.connection_mode
     geo, country = region(probe)
+    holder = (s.holder_address or s.polymarket_funder_address).strip()
     signer = signer_address(s)
-    holder = s.holder_address or (s.polymarket_funder_address if mode in LEGACY else "")
-    blocking: list[str] = []
+    kind = wallet_type(s)
+    sponsored = mode == CM.SESSION_KEY
     warnings: list[str] = []
-    trade = settle = withdraw = False
-    if mode == CM.OBSERVE:
-        blocking.append("Observe mode only records decisions. Choose how the bot connects to trade.")
-    elif mode in V2:
-        if not holder:
-            blocking.append("Provision the dedicated bot Deposit Wallet." if mode == CM.BUILDER_BOT
-                            else "Enter the Deposit Wallet holder address.")
+    blocking = live_configuration_issues(s)
+    if mode == CM.SESSION_KEY:
         if not signer:
             blocking.append("Generate the session signer on this server.")
-        if mode == CM.BUILDER_BOT:
-            if not all(has(getattr(s, f"builder_api_{k}")) for k in ("key", "secret", "passphrase")):
-                blocking.append("Enter the Builder API key, secret and passphrase.")
-            trade = settle = withdraw = not blocking
-        else:
-            problem = grant_problem(grant, holder, signer, now or utc_now())
-            if problem and holder and signer:
-                blocking.append(problem)
-            trade = not problem and bool(holder and signer)
-            if mode == CM.RELAYER_ACCOUNT:
-                relayer = has(s.relayer_api_key) and bool(s.relayer_api_key_address)
-                if not relayer:
-                    blocking.append("Enter the Relayer API key and the address that owns it.")
-                settle = relayer and bool(holder)
-            else:
-                warnings.append("Merges and redemptions need the owner or a relayer key. A CLOB session cannot run them.")
-            if grant and grant.withdraw_capable:
-                warnings.append("This session grant can also withdraw. Ask the owner for a CLOB-only grant.")
-    else:
-        if not holder:
-            blocking.append("Set the funding holder address.")
-        if not (has(s.polymarket_private_key) or s.keystore_path.exists()):
-            blocking.append("Create or configure the wallet key.")
-        if mode == CM.ALLOWLISTED_EOA and s.polymarket_verified_eoa.lower() != holder.lower():
-            blocking.append("Enter the independently verified EOA. It must match the holder.")
-        trade = settle = withdraw = not blocking
+        elif problem := grant_problem(grant, holder, signer, now or utc_now()):
+            blocking.append(problem)
+        elif grant.owner_address.lower() != s.owner_address.lower():
+            blocking.append("The grant is for a different owner.")
+        warnings.append("A CLOB session cannot merge, redeem or withdraw.")
+    elif mode != CM.OBSERVE:
+        grant = None
+        signer = s.owner_address or (
+            s.relayer_api_key_address if mode == CM.RELAYER_ACCOUNT else
+            holder if mode == CM.ALLOWLISTED_EOA else ""
+        )
+        if not signer:
+            blocking.append("Set the wallet owner address to verify the holder.")
+    if mode != CM.OBSERVE and holder and signer:
+        try:
+            kind = account_wallet_type(s, checked_address(holder), checked_address(signer))
+            if mode != CM.SESSION_KEY:
+                sponsored = sponsorship_key(s, signer) is not None
+        except (PermissionError, ValueError):
+            blocking.append("The holder, signer or sponsorship does not match this connection.")
+    can_sell = not blocking and geo in API_OPEN | {GM.CLOSE_ONLY}
+    owner = can_sell and mode != CM.SESSION_KEY and (sponsored or kind == WalletType.EOA)
     if geo == GM.CLOSE_ONLY:
         blocking.append(f"Region {country or 'unknown'} is close-only: new orders are blocked.")
     elif geo == GM.FULLY_BLOCKED:
@@ -240,13 +244,11 @@ def fallback_readiness(
     elif geo == GM.FRONTEND_CLOSE_ONLY_API_OPEN:
         warnings.append(f"polymarket.com is close-only in {country}; the API still takes orders.")
     elif geo == GM.UNKNOWN:
-        warnings.append("Run the region check before trading.")
-    kind = wallet_type(s)
+        blocking.append("Run the region check before trading.")
     return AccountReadiness(
         connection_mode=mode, wallet_type=kind, holder_address=holder, signer_address=signer,
         geoblock_mode=geo, country_code=country,
-        can_buy=trade and geo in (GM.UNRESTRICTED, GM.FRONTEND_CLOSE_ONLY_API_OPEN, GM.UNKNOWN),
-        can_sell=trade and geo != GM.FULLY_BLOCKED, can_merge=settle, can_redeem=settle,
-        can_withdraw=withdraw,
-        gas_sponsored=kind in SPONSORED, session_grant=grant, blocking_reasons=blocking, warnings=warnings,
+        can_buy=can_sell and geo in API_OPEN, can_sell=can_sell, can_merge=owner,
+        can_redeem=owner, can_withdraw=owner, gas_sponsored=sponsored,
+        session_grant=grant if mode == CM.SESSION_KEY else None, blocking_reasons=blocking, warnings=warnings,
     )

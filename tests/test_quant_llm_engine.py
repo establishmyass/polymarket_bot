@@ -1747,7 +1747,7 @@ async def test_health_go_live_checklist_wallet_sync_and_manual_close_while_stopp
             assert "secret_token_999" not in rpc.metadata["url"]
 
             geo = await diag.test_connection("geoblock")
-            assert geo.ok is True
+            assert not geo.ok and geo.metadata["geoblock_mode"] == "close_only"
 
             # Go-live fails if approvals are incomplete
             not_ready = await diag.evaluate_go_live_checklist(

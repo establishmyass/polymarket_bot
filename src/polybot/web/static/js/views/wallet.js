@@ -58,7 +58,7 @@ export function wallet(root) {
     // Session keys cannot withdraw at all, and shadow moves no money: no Send button to press.
     send.hidden = !!w.withdraw_blocked;
     blocked.textContent = w.withdraw_blocked ?? "";
-    create.hidden = w.has_wallet || ["canary", "live"].includes(w.mode);
+    create.hidden = w.has_wallet || w.connection_mode === "session_key" || ["canary", "live"].includes(w.mode);
     if (w.has_wallet && !created.textContent) created.textContent = "A wallet is configured.";
     const b = w.balances;
     noBalances.hidden = !!b;
@@ -72,8 +72,8 @@ export function wallet(root) {
     }) : []));
     synced.textContent = ["paper", "shadow"].includes(w.mode) ? `${w.mode === "paper" ? "Paper" : "Shadow"} balances: simulated money.` : w.updated_at ? `Synced ${when(w.updated_at)}.` : "";
 
-    if (shown !== `${w.mode} ${w.address}`) { // redraw only when it changes, so a copied address stays selected
-      shown = `${w.mode} ${w.address}`;
+    if (shown !== `${w.mode} ${w.connection_mode} ${w.address}`) { // redraw only when it changes, so a copied address stays selected
+      shown = `${w.mode} ${w.connection_mode} ${w.address}`;
       deposit.replaceChildren(...addMoney(w).flat(Infinity).filter(Boolean));
     }
     sync(sends, w.withdrawals, (x) => x.id, withdrawal);
