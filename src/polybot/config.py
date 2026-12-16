@@ -458,16 +458,18 @@ class Settings(BaseSettings):
 
     def to_public_dict(self) -> dict[str, Any]:
         """Export masked settings safe for GET /api/settings responses."""
+        providers = {
+            slot: self.ai_provider(slot).public() | {
+                "configured": self.ai_configured(slot), "saved": getattr(self, slot) is not None,
+            }
+            for slot in SLOTS
+        }
+        providers["tertiary"]["api_key"].pop("masked")
         return {
-            "providers": {
-                slot: self.ai_provider(slot).public() | {
-                    "configured": self.ai_configured(slot), "saved": getattr(self, slot) is not None,
-                }
-                for slot in SLOTS
-            },
+            "providers": providers,
             "models": MODELS,
             "secrets": {
-                key: {"configured": bool(getattr(self, key))} if key in ACCOUNT_SECRETS
+                key: {"configured": bool(getattr(self, key))} if key in ACCOUNT_SECRETS or key == "tertiary_llm_api_key"
                 else credential_status(getattr(self, key))
                 for key in SECRET_FIELDS
             },

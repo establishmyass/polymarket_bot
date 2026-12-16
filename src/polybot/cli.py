@@ -303,7 +303,8 @@ def cmd_account_status(settings: Settings, *, offline: bool, as_json: bool) -> i
     can = " · ".join(f"{label} {'yes' if getattr(r, name) else 'no'}" for name, label in CAPABILITIES)
     print(f"Mode:       {settings.trading_mode.value}, connection {r.connection_mode.value} ({r.wallet_type.value if r.wallet_type else 'no wallet'})")
     print(f"Holder:     {r.holder_address or '—'}")
-    print(f"Signer:     {r.signer_address or '—'}{' (never fund this address)' if r.signer_address else ''}")
+    separate = r.signer_address and (r.connection_mode != ConnectionMode.ALLOWLISTED_EOA or r.signer_address.lower() != r.holder_address.lower())
+    print(f"Signer:     {r.signer_address or '—'}{' (never fund this address)' if separate else ''}")
     print(f"Region:     {REGION_WORDS[r.geoblock_mode]}{f' ({r.country_code})' if r.country_code else ''}")
     print(f"Can:        {can}")
     if g := r.session_grant:

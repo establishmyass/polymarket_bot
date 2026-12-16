@@ -113,7 +113,7 @@ export function providers(root, data, confirm) {
       base.value = match ? saved.base_url : "https://api.openai.com/v1";
       local.checked = match && saved.allow_local;
       key.value = "";
-      key.placeholder = match ? saved.api_key.masked || "Enter API key" : "Enter API key";
+      key.placeholder = match && saved.api_key.configured ? saved.api_key.masked ?? "Saved. Leave empty to keep it." : "Enter API key";
       clearField.hidden = !(match && saved.api_key.configured);
       clear.checked = key.disabled = false;
       previousState = "";

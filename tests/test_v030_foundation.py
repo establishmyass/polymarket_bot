@@ -283,6 +283,8 @@ async def test_v2_and_third_model_secrets_stay_encrypted_and_redacted(tmp_path: 
         await db.log_event("warning", "test", text)
         shown = await client.get("/api/settings")
         assert shown.json()["providers"]["tertiary"]["configured"]
+        assert shown.json()["providers"]["tertiary"]["api_key"] == {"configured": True}
+        assert shown.json()["secrets"]["tertiary_llm_api_key"] == {"configured": True}
         assert shown.json()["secrets"]["session_private_key"] == {"configured": True}
         events = await client.get("/api/log")
         public = saved.text + third.text + shown.text + events.text + record.getMessage()

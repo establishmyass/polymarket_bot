@@ -570,6 +570,10 @@ async def test_cli_account_status_and_evaluate(tmp_path: Path) -> None:
     assert not (tmp_path / "data").exists()  # read-only commands create nothing
     human = run_cli("account-status", "--offline", cwd=tmp_path, env=env | {"CONNECTION_MODE": "session_key", "HOLDER_ADDRESS": HOLDER})
     assert human.returncode == 0 and "BUY no" in human.stdout and "[block] Generate the session signer" in human.stdout
+    eoa = run_cli("account-status", "--offline", cwd=tmp_path, env=env | {
+        "CONNECTION_MODE": "allowlisted_eoa", "POLYMARKET_FUNDER_ADDRESS": OWNER, "POLYMARKET_VERIFIED_EOA": OWNER,
+    })
+    assert eoa.returncode == 0 and OWNER in eoa.stdout and "never fund this address" not in eoa.stdout
 
     report = PromotionGateReport.model_validate_json(run_cli("evaluate", "--json", cwd=tmp_path, env=env).stdout)
     assert not report.eligible_for_canary and report.resolved_clusters == 0
