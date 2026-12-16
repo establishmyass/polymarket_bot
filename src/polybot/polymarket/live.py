@@ -68,6 +68,7 @@ from polybot.polymarket.execution import (
     order_market,
     pair_inventory,
     pending_cash,
+    real_entry_issue,
     reserve_orders,
     save_order,
 )
@@ -280,7 +281,9 @@ class LivePolymarketAdapter(PolymarketAdapter):
         if (
             not balance
             or balance.pusd <= 0
+            or (self.mode == TradingMode.CANARY and balance.pusd > self.settings.canary_max_bankroll_usd)
             or balance.wallet_address.lower() != self.wallet.holder.lower()
+            or balance.wallet_type != self.wallet.wallet_type
             or balance.wallet_type == WalletType.EOA
             and balance.pol < self.settings.min_pol_gas
             or not self.eligibility_verified
@@ -291,8 +294,10 @@ class LivePolymarketAdapter(PolymarketAdapter):
         holder = self.wallet.holder
         async with self.db.write_tx() as conn:
             if await self.db.get_runtime_setting("trading_mode", self.mode) != self.mode:
-                return
+                raise PermissionError("Live mode switch is not committed")
             await self._session_evidence()
+            if issue := await real_entry_issue(self.db, self.settings, self.readiness, check_state=False):
+                raise PermissionError(issue)
             stamp = utc_now().isoformat()
             binding = await conn.execute(
                 "INSERT OR IGNORE INTO runtime_settings VALUES ('live_holder',json_quote(?),?)",
@@ -307,8 +312,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
                        updated_at=? WHERE mode=?""",
                     (cash, cash, cash, stamp, self.mode),
                 )
-                if self.mode == TradingMode.CANARY:
-                    await self.db.record_nav_checkpoint(self.mode, cash)
+                await self.db.record_nav_checkpoint(self.mode, cash)
             await conn.execute(
                 """INSERT INTO account_profiles
                    (account_id,environment,connection_mode,wallet_type,holder_address,signer_address,
@@ -329,6 +333,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
                 ),
             )
         self._bound = True
+        self.risk_enabled = not self.issues and not self._closing
 
     async def start_streams(self, markets: Sequence[MarketCandidate]) -> None:
         self._verify_holder()
@@ -368,13 +373,6 @@ class LivePolymarketAdapter(PolymarketAdapter):
         self._verify_holder()
         balances = await self.wallet.get_balances()
         balances.eligibility_verified = self.eligibility_verified
-        if (
-            not self._bound
-            and self.risk_enabled
-            and await self.db.get_runtime_setting("trading_mode") == self.mode
-        ):
-            self._preflight_balance = balances
-            await self.bind_after_preflight()
         return balances
 
     async def maker_scoring(self) -> dict[str, bool]:
@@ -483,8 +481,6 @@ class LivePolymarketAdapter(PolymarketAdapter):
         if not self.buy_authorized:
             self.issues.add("approvals_incomplete")
         self._preflight_balance = result.balances
-        if not self._bound and not self.issues - {"engine_not_running"}:
-            await self.bind_after_preflight()
         ready = self.readiness
         ready.can_merge = ready.can_redeem = ready.can_withdraw = owner and not (
             self.issues & {"insufficient_pol", "fully_blocked", "eligibility_unverified"}
@@ -498,10 +494,19 @@ class LivePolymarketAdapter(PolymarketAdapter):
                 "insufficient_pusd",
                 "canary_max_bankroll_usd",
             }
-            and state["state"] != "stopped"
         )
-        ready.blocking_reasons = sorted(self.issues)
-        ready.can_buy = self.risk_enabled = handle_pairs and not self.issues and not self._closing
+        # Readiness is an account property. The persisted Stop is checked separately, even on resume.
+        ready.blocking_reasons = sorted(self.issues - {"engine_not_running"})
+        ready.can_buy = handle_pairs and not ready.blocking_reasons and not self._closing
+        if (
+            not self._bound and ready.can_buy and state["state"] == "running"
+            and await self.db.get_runtime_setting("trading_mode", self.mode) == self.mode
+        ):
+            try:
+                await self.bind_after_preflight()
+            except PermissionError:
+                self.issues.add("promotion_or_binding_failed")
+        self.risk_enabled = self._bound and ready.can_buy and not self.issues
         await self._arm_heartbeat()
 
     async def _arm_heartbeat(self) -> None:
@@ -816,10 +821,6 @@ class LivePolymarketAdapter(PolymarketAdapter):
         ):
             raise PermissionError("New risk disabled until account reconciliation succeeds")
         wrappable = Decimal(0)
-        if not self._bound and self.risk_enabled:
-            await self.bind_after_preflight()
-            if not self._bound:
-                raise PermissionError("Live mode switch is not committed")
         builder_fees = {}
         if self._builder:
             rates = await self._client.get_builder_fee_rates(builder_code=self._builder)
@@ -840,7 +841,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
             wrappable = Decimal(await self.wallet.balance(USDCE)) / SCALE
         async with self.db.write_tx():
             if not await reserve_orders(
-                self.db, orders, market, self.settings, wrappable=wrappable
+                self.db, orders, market, self.settings, wrappable=wrappable, readiness=self.readiness
             ):
                 return
         self.risk_enabled = False
@@ -855,6 +856,10 @@ class LivePolymarketAdapter(PolymarketAdapter):
                     issue = await canary_entry_issue(self.db, self.settings, orders)
                     if issue:
                         raise PermissionError(issue)
+                if orders[0].side == OrderSide.BUY and (
+                    issue := await real_entry_issue(self.db, self.settings, self.readiness)
+                ):
+                    raise PermissionError(issue)
                 for order, envelope in zip(orders, signed, strict=True):
                     order.exchange_order_id = order_hash(envelope, order)
                     context = await self.db.get_runtime_setting(context_key(order))

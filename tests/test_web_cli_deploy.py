@@ -82,6 +82,12 @@ class FakeTrader:
     async def go_live_checks(self) -> list[dict[str, Any]]:
         return [{"id": "wallet", "label": "Wallet loaded", "ok": self.ready, "detail": ""}]
 
+    async def inspect_account_readiness(self) -> dict[str, Any] | None:
+        if self.rt.settings.connection_mode == "allowlisted_eoa":
+            return {"connection_mode": "allowlisted_eoa", "geoblock_mode": "unrestricted",
+                    "can_buy": True, "can_sell": True, "can_withdraw": True}
+        return None
+
     async def wallet(self) -> dict[str, Any]:
         return {"address": FUNDER, "signer": FUNDER, "wallet_type": "eoa", "pusd": 100.0, "usdce": 5.0, "usdc": 0.0, "pol": 2.0, "updated_at": time.time(), "eligibility_verified": True}
 
@@ -368,6 +374,9 @@ async def test_live_stop_goes_through_the_trader_and_resume_needs_the_password(t
         assert (await client.post("/api/control/pause", headers=csrf)).status_code == 409
         assert (await app.state.rt.db.get_engine_state())["state"] == "stopped"
         assert (await client.post("/api/control/resume", headers=csrf, json={"password": "nope"})).status_code == 403
+        assert (await client.post("/api/control/resume", headers=csrf, json={"password": PASSWORD})).status_code == 409
+        assert (await app.state.rt.db.get_engine_state())["state"] == "stopped"
+        app.state.rt.settings.enforce_shadow_promotion_gate = False
         assert (await client.post("/api/control/resume", headers=csrf, json={"password": PASSWORD})).json()["state"] == "running"
         assert (await client.post("/api/control/scan", headers=csrf)).json() == {"ok": True}
 
@@ -379,6 +388,13 @@ async def test_live_stop_without_an_engine_reports_what_is_still_open(tmp_path: 
         r = (await client.post("/api/control/halt", headers=csrf)).json()
         assert r["state"] == "stopped" and r["cancelled"] == 0 and r["not_cancelled"][0]["id"] == "o1"
         assert (await client.post("/api/control/scan", headers=csrf)).status_code == 503
+
+    with pytest.raises(RuntimeError, match="Open live orders remain"):
+        async with running(make_settings(tmp_path)):
+            pass
+    async with running(make_settings(tmp_path, trading_mode="live")) as (app, _client):
+        assert (await app.state.rt.db.get_engine_state())["state"] == "stopped"
+        assert (await app.state.rt.open_orders())[0]["id"] == "o1"
 
 
 # --- Withdrawals -------------------------------------------------------------------------
@@ -569,7 +585,7 @@ async def test_going_live_needs_password_checklist_and_closes_paper_requests(tmp
         csrf = await sign_in(client)
         assert (await client.post("/api/mode", headers=csrf, json={"mode": "live", "password": PASSWORD})).status_code == 409  # no engine
     # The shadow promotion gate has its own tests in test_v030_web_cli.py; this one covers the v0.2 checklist.
-    async with running(make_settings(tmp_path, enforce_shadow_promotion_gate=False), trader=True) as (app, client):
+    async with running(make_settings(tmp_path, enforce_shadow_promotion_gate=False, connection_mode="allowlisted_eoa"), trader=True) as (app, client):
         csrf = await sign_in(client)
         await app.state.rt.db.create_action_request({"id": "a1", "mode": "paper", "kind": "ADD_GAS", "title": "Add POL"})
         assert (await client.post("/api/mode", headers=csrf, json={"mode": "live", "password": "nope"})).status_code == 403

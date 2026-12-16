@@ -1162,6 +1162,7 @@ async def test_replay_paired_brier_bootstrap_and_shadow_to_canary_promotion_gate
     try:
         settings = Settings(
             trading_mode=TradingMode.CANARY,
+            connection_mode=ConnectionMode.SESSION_KEY,
             enforce_shadow_promotion_gate=True,
             promotion_min_resolved_clusters=10,
             promotion_min_shadow_days=5,
@@ -1215,6 +1216,7 @@ async def test_replay_paired_brier_bootstrap_and_shadow_to_canary_promotion_gate
             )
 
         # Check ReplayEngine & paired Brier bootstrap metrics
+        await db.update_account_balances("shadow", cash_usd=1002)
         replay = ReplayEngine(bootstrap_samples=500, seed=42)
         rep, details = await replay.evaluate_database(db, mode=TradingMode.SHADOW, now=NOW)
         assert details["binary_resolved_count"] == 12
@@ -1266,6 +1268,8 @@ async def test_replay_paired_brier_bootstrap_and_shadow_to_canary_promotion_gate
         # 4. Green AccountReadiness + passing Shadow cohort UNLOCKS Canary & persists promotion_gate_runs!
         green_readiness = AccountReadiness(
             connection_mode=ConnectionMode.SESSION_KEY,
+            holder_address=to_checksum_address("0x" + "11" * 20),
+            signer_address=to_checksum_address("0x" + "22" * 20),
             wallet_type=WalletType.DEPOSIT_WALLET,
             geoblock_mode=GeoblockMode.UNRESTRICTED,
             country_code="NL",
@@ -1277,6 +1281,7 @@ async def test_replay_paired_brier_bootstrap_and_shadow_to_canary_promotion_gate
                 owner_address=to_checksum_address("0x" + "33" * 20),
                 scopes=("CLOB",),
                 valid_until=NOW + timedelta(days=90),
+                verified_at=NOW,
                 registry_active=True,
             ),
         )

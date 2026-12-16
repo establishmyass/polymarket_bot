@@ -479,7 +479,6 @@ class Settings(BaseSettings):
                 "enable_structural_scanner": self.enable_structural_scanner,
                 "max_factor_exposure_pct": self.max_factor_exposure_pct,
                 "quote_jump_cancel_cents": self.quote_jump_cancel_cents,
-                "enforce_shadow_promotion_gate": self.enforce_shadow_promotion_gate,
                 "canary_max_bankroll_usd": self.canary_max_bankroll_usd,
                 "canary_max_order_risk_usd": self.canary_max_order_risk_usd,
                 "canary_daily_loss_limit_usd": self.canary_daily_loss_limit_usd,

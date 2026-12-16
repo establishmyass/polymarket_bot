@@ -161,7 +161,9 @@ def compute_paired_brier_metrics(
         if p_model is None or p_mkt is None:
             continue
 
-        cluster_key = str(row.get("event_id") or "").strip() or str(row.get("market_id") or "")
+        cluster_key = str(row.get("event_id") or "").strip() or str(
+            row.get("condition_id") or row.get("market_id") or ""
+        )
         binary_rows.append((p_model, p_mkt, y, cluster_key, day_key))
 
     labeled_ratio = round(labeled_total / total_decisions, 4) if total_decisions > 0 else 0.0

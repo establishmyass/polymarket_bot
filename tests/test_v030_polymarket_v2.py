@@ -444,7 +444,10 @@ async def reserve_canary(db, settings, shares=5, *, price=0.4, intent="test"):
         post_only=True,
     )
     async with db.write_tx():
-        await reserve_orders(db, [order], market, settings)
+        readiness = AccountReadiness(
+            connection_mode="allowlisted_eoa", geoblock_mode="unrestricted", can_buy=True, can_sell=True,
+        )
+        await reserve_orders(db, [order], market, settings, readiness=readiness)
     return order
 
 
@@ -460,7 +463,7 @@ async def reserve_canary(db, settings, shares=5, *, price=0.4, intent="test"):
     ],
 )
 async def test_canary_bankroll_order_and_remaining_daily_risk(db, start, cash, shares, reason):
-    settings = Settings(trading_mode="canary")
+    settings = Settings(trading_mode="canary", connection_mode="allowlisted_eoa", enforce_shadow_promotion_gate=False)
     await db.update_account_balances("canary", cash_usd=cash)
     await db.record_nav_checkpoint("canary", start)
     await db.record_nav_checkpoint("canary", cash)
@@ -471,7 +474,7 @@ async def test_canary_bankroll_order_and_remaining_daily_risk(db, start, cash, s
 
 
 async def test_canary_flows_peak_and_factor_limits(db):
-    settings = Settings(trading_mode="canary")
+    settings = Settings(trading_mode="canary", connection_mode="allowlisted_eoa", enforce_shadow_promotion_gate=False)
     await db.update_account_balances("canary", cash_usd=90)
     assert (await reserve_canary(db, settings)).reason == "canary_nav_unverified"
     await db.record_nav_checkpoint("canary", 100, now=utc_now() - timedelta(days=2))
@@ -485,7 +488,7 @@ async def test_canary_flows_peak_and_factor_limits(db):
 
 
 async def test_canary_reservation_race_and_pending_fills(db):
-    settings = Settings(trading_mode="canary")
+    settings = Settings(trading_mode="canary", connection_mode="allowlisted_eoa", enforce_shadow_promotion_gate=False)
     await db.update_account_balances("canary", cash_usd=100)
     await db.record_nav_checkpoint("canary", 100)
     orders = await asyncio.gather(*(reserve_canary(db, settings, intent=str(i)) for i in range(4)))
@@ -494,6 +497,15 @@ async def test_canary_reservation_race_and_pending_fills(db):
     assert winner.risk_factor == "sports" and winner.reserved_usd == 2
     await db.update_order_status(winner.id, "matched")
     assert (await reserve_canary(db, settings, intent="late")).reason == "canary_max_open_positions"
+
+
+async def test_canary_direct_reservation_also_needs_promotion(db):
+    settings = Settings(trading_mode="canary", connection_mode="allowlisted_eoa")
+    await db.update_account_balances("canary", cash_usd=100)
+    await db.record_nav_checkpoint("canary", 100)
+    result = await reserve_canary(db, settings)
+    assert result.reason.startswith("insufficient_resolved_clusters")
+    assert result.status == "rejected" and result.reserved_usd == 0
 
 
 _DERIVATION = PRODUCTION_CONFIG.wallet_derivation
@@ -670,6 +682,7 @@ def smart_profile(
 ):
     settings = Settings(
         trading_mode="live",
+        enforce_shadow_promotion_gate=False,
         connection_mode=mode,
         holder_address=holder,
         owner_address=HOLDER,
@@ -1088,6 +1101,7 @@ async def test_heartbeat_recovers_once_from_server_cursor(db, monkeypatch, regio
 async def test_canary_live_stack_isolates_cash_orders_and_cancellations(db, monkeypatch, region):
     settings = Settings(
         trading_mode="canary",
+        enforce_shadow_promotion_gate=False,
         connection_mode="allowlisted_eoa",
         holder_address=HOLDER,
         polymarket_verified_eoa=HOLDER,
@@ -1293,6 +1307,7 @@ async def test_bridge_rejects_redirect_without_leaking_holder():
 async def test_no_ledger_binding_or_opening_balance_until_fully_funded(db, monkeypatch, region):
     settings = Settings(
         trading_mode="live",
+        enforce_shadow_promotion_gate=False,
         connection_mode="allowlisted_eoa",
         holder_address=HOLDER,
         polymarket_verified_eoa=HOLDER,

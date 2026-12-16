@@ -10,6 +10,7 @@ import aiosqlite
 from polybot.config import Settings
 from polybot.db import Database
 from polybot.models import (
+    AccountReadiness,
     MarketCandidate,
     OrderBookSnapshot,
     OrderRecord,
@@ -305,6 +306,18 @@ async def _buy_limit(
     return ""
 
 
+async def real_entry_issue(
+    db: Database, settings: Settings, readiness: AccountReadiness | None, *, check_state: bool = True,
+) -> str:
+    # Imported here because the strategy package also uses execution for order accounting.
+    from polybot.strategy.promotion import may_increase_risk
+
+    allowed, reasons, _ = await may_increase_risk(
+        db, settings, account_readiness=readiness, check_engine_state=check_state,
+    )
+    return "" if allowed else reasons[0]
+
+
 async def reserve_orders(
     db: Database,
     orders: list[OrderRecord],
@@ -312,6 +325,7 @@ async def reserve_orders(
     settings: Settings,
     *,
     wrappable: Decimal = Decimal(0),
+    readiness: AccountReadiness | None = None,
 ) -> bool:
     """Caller owns db.write_tx(). Both FOK legs reserve together, before signing or POST."""
     if not db.conn.in_transaction:
@@ -352,6 +366,8 @@ async def reserve_orders(
         reason = "engine_not_running"
     elif orders[0].side == OrderSide.BUY:
         reason = await _buy_limit(db, settings, market, orders, wrappable)
+        if not reason and mode.uses_real_funds:
+            reason = await real_entry_issue(db, settings, readiness)
     for order in orders:
         if order.side == "SELL":
             row = await db.get_position(order.position_id)

@@ -367,8 +367,8 @@ class BotEngine:
         self.resumes_at = _parse_dt(raw.get("resumes_at"))
         return self.status
 
-    async def start(self) -> None:
-        """Load persisted state, enforce boot promotion gate for real-funds modes, then start loops."""
+    async def enforce_running_gate(self, trigger: str) -> None:
+        """Revoke working entries as well as new orders when the permission changes."""
         await self.load_state()
         if self.mode.uses_real_funds and self.state == EngineStateName.RUNNING:
             readiness = await self._resolve_account_readiness()
@@ -380,10 +380,14 @@ class BotEngine:
                 persist_gate=True,
             )
             if not allowed:
-                await self.pause(
-                    reason=f"Promotion/readiness gate blocked boot: {', '.join(reasons[:3])}",
-                    actor="system",
-                )
+                reason = f"Promotion/readiness gate blocked {trigger}: {', '.join(reasons[:3])}"
+                if any(r.startswith("canary_drawdown_breached") for r in reasons):
+                    await self.halt(reason=reason, actor="system")
+                else:
+                    await self.pause(reason=reason, actor="system")
+
+    async def start(self) -> None:
+        await self.enforce_running_gate("boot")
         if self._tasks:
             return
         self._stop_event.clear()
@@ -442,7 +446,7 @@ class BotEngine:
         """Resume autonomous trading after verifying unified promotion/readiness gate."""
         current = await self.db.get_engine_state()
         if (
-            self.mode == TradingMode.LIVE and current["state"] == "stopped"
+            self.mode.uses_real_funds and current["state"] == "stopped"
             or actor == "system" and (
                 current["state"] != "paused" or not self.resumes_at
                 or _parse_dt(current["resumes_at"]) != self.resumes_at
@@ -672,14 +676,17 @@ class BotEngine:
                 if dd_breached
                 else f"Daily loss limit reached (${daily_pnl:.2f} <= -${loss_limit:.2f})"
             )
-            await self.pause(reason=reason, resumes_at=resumes, actor="system")
+            if dd_breached:
+                await self.halt(reason=reason, actor="system")
+            else:
+                await self.pause(reason=reason, resumes_at=resumes, actor="system")
             await self._raise_action_request(
                 kind=ActionRequestKind.CIRCUIT_BREAKER,
-                title="Risk circuit breaker tripped — trading paused until UTC midnight",
+                title="Canary drawdown reached. Trading stopped." if dd_breached else "Risk circuit breaker tripped — trading paused until UTC midnight",
                 payload={
                     "daily_pnl_usd": round(daily_pnl, 2),
                     "peak_drawdown_usd": round(peak_dd, 2),
-                    "resumes_at": resumes.isoformat(),
+                    "resumes_at": None if dd_breached else resumes.isoformat(),
                 },
             )
             return True, daily_pnl, peak_dd
@@ -730,13 +737,13 @@ class BotEngine:
                 ts_now=ts_now,
             )
             if cb_tripped:
-                resumes = next_utc_midnight(ts_now)
+                code = "canary_drawdown_breached" if self.state == EngineStateName.STOPPED else "daily_loss_limit_reached"
                 return {
                     "skipped": True,
-                    "reason": "daily_loss_limit_reached",
-                    "resumes_at": resumes.isoformat(),
+                    "reason": code,
+                    "resumes_at": self.resumes_at.isoformat() if self.resumes_at else None,
                     "steps": {},
-                    "skips": {"daily_loss_limit_reached": 1},
+                    "skips": {code: 1},
                 }
 
             # Unified promotion & readiness gate for real-funds modes (CANARY / LIVE)
@@ -751,6 +758,7 @@ class BotEngine:
                     now=ts_now,
                 )
                 if not allowed:
+                    await self._cancel_resting_entry_orders(reason="promotion_gate_blocked")
                     return {
                         "skipped": True,
                         "reason": "promotion_gate_blocked",
@@ -1136,6 +1144,11 @@ class BotEngine:
                         updated_at=ts_now,
                     )
                     try:
+                        if self.mode.uses_real_funds:
+                            await self.enforce_running_gate("order")
+                            if self.state != EngineStateName.RUNNING:
+                                _bump_skip("promotion_gate_blocked")
+                                break
                         exec_res = await self.adapter.place_order(order, orderbook=chosen_book)
                     except ValueError as exc:
                         logger.warning(
@@ -1373,13 +1386,15 @@ class BotEngine:
                     summary["exits_executed"] += 1
 
         # Check UTC flow-adjusted NAV loss/drawdown after marking open positions
-        if self.state == EngineStateName.RUNNING and open_positions:
+        if self.state == EngineStateName.RUNNING:
             account = await self.db.get_account(self.mode)
             cash_usd = self._order_budget(account)
             pos_val = sum(float(p["shares"]) * float(p["current_bid"]) for p in open_positions)
             await self._check_nav_circuit_breaker(bankroll_usd=max(0.0, cash_usd + pos_val), ts_now=ts_now)
 
         # 3. Optional single-condition binary arbitrage (ONLY in RUNNING state)
+        if self.mode.uses_real_funds and (open_orders or self.settings.enable_live_arb):
+            await self.enforce_running_gate("guardian")
         if self.state == EngineStateName.RUNNING and self.settings.enable_live_arb and self._last_markets:
             account = await self.db.get_account(self.mode)
             cash_usd = self._order_budget(account)

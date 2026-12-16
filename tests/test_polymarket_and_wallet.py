@@ -526,6 +526,8 @@ def verifier():
 
 @pytest.fixture
 def live_settings(settings, verifier):
+    # These fixtures isolate the exchange and wallet with no shadow history.
+    settings.enforce_shadow_promotion_gate = False
     settings.trading_mode = TradingMode.LIVE
     settings.connection_mode = ConnectionMode.ALLOWLISTED_EOA
     settings.polymarket_funder_address = HOLDER
@@ -1229,6 +1231,78 @@ def new_live(settings, db, chain, venue, public=None, **kwargs):
         allow_approvals=True,
         **kwargs,
     )
+
+
+@pytest.mark.parametrize(("env", "saved"), [("live", None), ("canary", None), ("live", "canary")])
+async def test_live_boot_cannot_claim_ledger_or_buy_before_promotion(live_settings, db, chain, venue, env, saved):
+    live_settings.enforce_shadow_promotion_gate = True
+    live_settings.trading_mode = TradingMode(env)
+    if saved:
+        await db.set_runtime_setting("trading_mode", saved)
+    rt = await Runtime.open(live_settings, db, build="offline")
+    if rt.mode == "canary":
+        venue.mode = "canary"
+        chain = WalletChain(live_settings, db, InertAccount(), providers=[chain[1]]), chain[1]
+    raw = new_live(live_settings, db, chain, venue)
+    trader = rt.trader = BotTrader(
+        rt, public_client=raw.public, auto_start_loops=False, live_adapter_factory=lambda _: raw
+    )
+    try:
+        await trader.start()
+        await trader.wallet()
+        await raw.reconcile()
+        assert rt.mode == (saved or env)
+        assert await db.get_runtime_setting("live_holder") is None
+        assert (await db.get_engine_state())["state"] == "paused"
+        assert not raw.risk_enabled and raw._poll and not raw._poll.done()
+        assert (await trader.engine.resume(actor="telegram:1")).state == "paused"
+        assert not venue.submissions
+    finally:
+        await trader.stop()
+
+
+async def test_live_gate_rechecked_after_signing(live_settings, db, chain, venue):
+    raw = new_live(live_settings, db, chain, venue)
+    await raw.connect()
+    sign = venue.create_limit_order
+
+    async def lose_eligibility(**kwargs):
+        signed = await sign(**kwargs)
+        live_settings.enforce_shadow_promotion_gate = True
+        return signed
+
+    venue.create_limit_order = lose_eligibility
+    try:
+        with pytest.raises(PermissionError, match="insufficient_resolved_clusters"):
+            await raw.place_order(map_market(sdk_market()), "YES", "BUY", 5, 0.40, post_only=True)
+        assert not venue.submissions
+        (order,) = await db.list_orders("live")
+        assert order["status"] == "rejected" and not order["reserved_usd"]
+    finally:
+        await raw.close()
+
+
+@pytest.mark.parametrize("target", ["paper", "shadow"])
+async def test_disarming_waits_for_owned_quote_cancellation(live_settings, db, chain, venue, target):
+    live_settings.cancel_open_orders_on_shutdown = False
+    rt = await Runtime.open(live_settings, db, build="offline")
+    raw = new_live(live_settings, db, chain, venue)
+    trader = rt.trader = BotTrader(
+        rt, public_client=raw.public, auto_start_loops=False, live_adapter_factory=lambda _: raw
+    )
+    try:
+        await trader.start()
+        order = await raw.place_order(map_market(sdk_market()), "YES", "BUY", 5, 0.40, post_only=True)
+        venue.fail_cancel.add(order.exchange_order_id)
+        with pytest.raises(TradeRefused, match="outstanding"):
+            await trader.switch_mode(target, actor="admin")
+        assert rt.mode == "live" and not venue.closed and order.exchange_order_id in venue.orders
+        venue.fail_cancel.clear()
+        await trader.switch_mode(target, actor="admin")
+        assert rt.mode == target and venue.closed and not venue.orders
+        assert (await db.list_orders("live"))[0]["status"] == "cancelled"
+    finally:
+        await trader.stop()
 
 
 async def test_runtime_uses_journal_and_quarantines_an_ambiguous_post(

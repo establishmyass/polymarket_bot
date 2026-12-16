@@ -247,11 +247,6 @@ class Board:
         acc, open_rows, equity = await self._value()
         closed = [p for p in await rt.db.list_positions(rt.mode) if p["status"] != "open"]
         invested = acc["initial_balance_usd"] + acc["net_flows_usd"]
-        today = await self.rt.rows(
-            "SELECT daily_pnl_usd FROM equity_snapshots WHERE mode = ? AND created_at >= ? "
-            "ORDER BY id DESC LIMIT 1",
-            rt.mode, datetime.now(UTC).strftime("%Y-%m-%dT00:00:00"),
-        )
         return {
             "mode": rt.mode,
             "equity": equity,
@@ -259,7 +254,7 @@ class Board:
             "positions": equity - acc["cash_usd"],
             "invested": invested,
             "profit": equity - invested,
-            "today": today[0]["daily_pnl_usd"] if today else 0.0,
+            "today": await rt.db.daily_pnl_usd(rt.mode),
             "daily_limit": rt.settings.daily_loss_limit(equity),
             "wins": sum(1 for p in closed if p["realized_pnl_usd"] > 0),
             "closed": len(closed),

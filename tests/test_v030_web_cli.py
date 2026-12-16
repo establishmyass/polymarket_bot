@@ -303,7 +303,7 @@ def test_a_restart_never_raises_the_risk(env: str, saved: str | None, expected: 
 
 
 async def test_canary_and_live_need_the_shadow_promotion_gate(tmp_path: Path) -> None:
-    async with serve(make_settings(tmp_path), FakeTrader) as (app, client):
+    async with serve(make_settings(tmp_path, connection_mode="allowlisted_eoa"), FakeTrader) as (app, client):
         csrf = await sign_in(client)
         status = (await client.get("/api/promotion/status")).json()
         assert status["enforced"] and not status["report"]["eligible_for_canary"] and not status["can_arm"]
@@ -330,12 +330,12 @@ async def test_canary_and_live_need_the_shadow_promotion_gate(tmp_path: Path) ->
 
 
 async def test_switching_the_gate_off_still_arms_through_the_engine(tmp_path: Path) -> None:
-    async with serve(make_settings(tmp_path, enforce_shadow_promotion_gate=False), ArmingTrader) as (app, client):
+    async with serve(make_settings(tmp_path, enforce_shadow_promotion_gate=False, connection_mode="allowlisted_eoa"), ArmingTrader) as (app, client):
         csrf = await sign_in(client)
         assert (await client.get("/api/promotion/status")).json()["can_arm"]
         assert (await client.post("/api/promotion/arm-canary", headers=csrf, json={"password": PASSWORD})).json()["mode"] == "canary"
         report, actor = app.state.rt.trader.armed
-        assert actor == "admin" and not report.eligible_for_canary
+        assert actor == "admin" and report.eligible_for_canary
 
 
 async def test_real_money_modes_need_a_dashboard_password(tmp_path: Path) -> None:
@@ -353,7 +353,7 @@ async def test_gate_counts_event_clusters_and_needs_profit(tmp_path: Path) -> No
         report = await evaluate_gate(db, settings)
         assert report.resolved_clusters == 40 and report.cohort_days == 10
         assert report.paired_brier_upper_95 < 0 < report.brier_skill_score
-        assert not report.eligible_for_canary and report.blocking_reasons == ["Shadow trading has not made money after fees."]
+        assert not report.eligible_for_canary and report.blocking_reasons == ["shadow_net_pnl_non_positive:0.0"]
         for i in range(3):  # more markets in one event are one more cluster, not three
             await db.insert_ai_decision({"mode": "shadow", "market_id": f"x{i}", "event_id": "same", "question": "?",
                                          "market_price_yes": 0.5, "calibrated_ai_prob_yes": 0.9, "resolved_yes": 1})

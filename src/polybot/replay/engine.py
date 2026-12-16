@@ -18,7 +18,7 @@ from polybot.replay.metrics import (
 
 def _compute_cost_adjusted_pnl(
     decisions: Sequence[Mapping[str, Any]],
-    positions: Sequence[Mapping[str, Any]],
+    positions: Sequence[Mapping[str, Any]] | None,
 ) -> tuple[float, int]:
     """Compute deterministic cost-adjusted Shadow/Replay net PnL and simulated cycle count.
 
@@ -28,7 +28,7 @@ def _compute_cost_adjusted_pnl(
     """
     llm_cost_usd = sum(float(d.get("estimated_cost_usd") or 0.0) for d in decisions)
 
-    if positions:
+    if positions is not None:
         realized = sum(float(p.get("realized_pnl_usd") or 0.0) for p in positions)
         unrealized = sum(
             float(p.get("shares") or 0.0) * float(p.get("current_bid") or 0.0)
@@ -94,7 +94,7 @@ class ReplayEngine:
         self,
         decisions: Sequence[Mapping[str, Any]],
         *,
-        positions: Sequence[Mapping[str, Any]] = (),
+        positions: Sequence[Mapping[str, Any]] | None = None,
         markouts: Sequence[Mapping[str, Any]] = (),
         now: datetime | None = None,
     ) -> tuple[PromotionGateReport, dict[str, Any]]:
@@ -165,7 +165,8 @@ class ReplayEngine:
             markouts=markouts,
             now=now,
         )
-        if not positions and report.simulated_cycles == 0:
+        if not positions:
+            # A recommendation that never filled contributes inference cost, never a payout.
             account = await db.get_account(mode_val)
             llm_cost_usd = sum(float(d.get("estimated_cost_usd") or 0.0) for d in decisions)
             acct_pnl = (
@@ -174,9 +175,8 @@ class ReplayEngine:
                 - float(account.get("net_flows_usd") or 0.0)
                 - llm_cost_usd
             )
-            if abs(acct_pnl) > 1e-9:
-                report.shadow_net_pnl_usd = round(acct_pnl, 4)
-                details["shadow_net_pnl_usd"] = report.shadow_net_pnl_usd
+            report.shadow_net_pnl_usd = round(acct_pnl, 4)
+            details["shadow_net_pnl_usd"] = report.shadow_net_pnl_usd
             async with db.conn.execute(
                 "SELECT COUNT(*) FROM scan_runs WHERE mode = ? AND finished_at IS NOT NULL AND error IS NULL",
                 (mode_val,),

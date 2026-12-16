@@ -578,6 +578,8 @@ class BotTrader:
         await self.adapter.connect()
         if self._auto_start_loops:
             await self.engine.start()
+        else:
+            await self.engine.enforce_running_gate("boot")
         if self.telegram.is_configured:
             await self.telegram.start_polling()
         self.rt.changed("engine", "health", "wallet")
@@ -1116,34 +1118,17 @@ class BotTrader:
     async def evaluate_promotion_gate(
         self, *, target_mode: TradingMode | str = TradingMode.CANARY
     ) -> PromotionGateReport:
-        """Evaluate the unified Stage 2B Shadow -> $100 Canary (or Live) promotion gate."""
-        readiness = await self.inspect_account_readiness()
-        return await eval_promotion_gate(
-            self.rt.db,
-            self.rt.settings,
-            target_mode=target_mode,
-            account_readiness=readiness,
-            source_mode=TradingMode.SHADOW,
-            persist=False,
+        """Evaluate the same authorization as the dashboard and final reservation."""
+        _, _, report = await may_increase_risk(
+            self.rt.db, self.rt.settings, mode=target_mode,
+            account_readiness=await self.inspect_account_readiness(), check_engine_state=False,
         )
+        return report
 
     async def arm_canary(
         self, report: PromotionGateReport | None = None, *, actor: str
     ) -> int:
         """Enforce promotion gate + account readiness + Canary ceilings, then switch to canary."""
-        if self.rt.settings.enforce_shadow_promotion_gate:
-            gate = await eval_promotion_gate(
-                self.rt.db,
-                self.rt.settings,
-                target_mode=TradingMode.CANARY,
-                source_mode=TradingMode.SHADOW,
-                require_account_readiness=False,
-                persist=False,
-            )
-            if not gate.eligible_for_canary:
-                raise TradeRefused(
-                    "Cannot arm $100 Canary: " + "; ".join(gate.blocking_reasons)
-                )
         return await self.switch_mode(TradingMode.CANARY.value, actor=actor)
 
     async def go_live_checks(self) -> list[dict[str, Any]]:
@@ -1315,9 +1300,15 @@ class BotTrader:
             self.engine.state = EngineStateName.STOPPED
         self.engine.reason = str(state.get("reason", "") or "")
         self.engine.resumes_at = _parse_dt(state.get("resumes_at"))
+        if self.engine.state == EngineStateName.PAUSED:
+            await self.engine._cancel_resting_entry_orders(reason="pause")
+        if isinstance(self.adapter.raw, LivePolymarketAdapter):
+            self.adapter.raw._dirty.set()
 
     async def settings_changed(self, changes: dict[str, Any]) -> None:
         settings = self.rt.settings
+        if settings.trading_mode.uses_real_funds:
+            await self.engine.enforce_running_gate("settings change")
         retiring = []
         was_configured = self.llm_router.configured
         if changes.keys() & LLM_RELOAD_FIELDS:
@@ -1472,9 +1463,10 @@ class BotTrader:
             return closed
         finally:
             self.engine = self.telegram.engine = self._new_engine()
-            await self.engine.load_state()
             if self._auto_start_loops:
                 await self.engine.start()
+            else:
+                await self.engine.enforce_running_gate("mode change")
             if self.telegram.is_configured:
                 await self.telegram.start_polling()
 

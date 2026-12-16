@@ -896,6 +896,11 @@ async def test_e2e_shadow_to_canary_promotion_gate_and_5usd_cap(tmp_path: Path) 
                 }
             )
 
+        # Unfilled recommendations cannot manufacture shadow profit.
+        unfunded = (await client.get("/api/promotion/status")).json()
+        assert unfunded["report"]["shadow_net_pnl_usd"] == pytest.approx(-0.32)
+        assert not unfunded["can_arm"]
+        await rt.db.update_account_balances("shadow", cash_usd=1002)
         status = (await client.get("/api/promotion/status")).json()
         assert status["report"]["eligible_for_canary"] is True
         assert status["report"]["paired_brier_upper_95"] < 0.0
@@ -947,6 +952,33 @@ async def test_e2e_shadow_to_canary_promotion_gate_and_5usd_cap(tmp_path: Path) 
         )
         assert await canary_entry_issue(rt.db, rt.settings, [sized_ok]) == ""
 
+        # A changed requirement must revoke the current permission and every resume path.
+        res = await client.put("/api/settings", headers=csrf, json={
+            "changes": {"promotion_min_resolved_clusters": 40}, "password": PASSWORD,
+        })
+        assert res.status_code == 200
+        assert (await rt.db.get_engine_state())["state"] == "paused"
+        for path in ("/api/control/resume", "/api/engine/resume"):
+            res = await client.post(path, headers=csrf, json={"password": PASSWORD})
+            assert res.status_code == 409 and "promotion" in res.json()["detail"].lower()
+        assert (await trader.engine.resume(actor="telegram:1")).state == "paused"
+        res = await client.put("/api/settings", headers=csrf, json={
+            "changes": {"enforce_shadow_promotion_gate": False}, "password": PASSWORD,
+        })
+        assert res.status_code == 422 and rt.settings.enforce_shadow_promotion_gate
+
+        res = await client.put("/api/settings", headers=csrf, json={
+            "changes": {"promotion_min_resolved_clusters": 30}, "password": PASSWORD,
+        })
+        assert res.status_code == 200
+        assert (await client.post("/api/engine/resume", headers=csrf)).status_code == 200
+        await rt.db.update_account_balances("canary", cash_usd=75.0)
+        result = await trader.engine.run_scan_once()
+        assert result["reason"] == "canary_drawdown_breached"
+        assert (await rt.db.get_engine_state())["state"] == "stopped" and not result["resumes_at"]
+        assert (await trader.engine.resume(actor="telegram:1")).state == "stopped"
+        assert (await client.post("/api/control/resume", headers=csrf, json={"password": PASSWORD})).status_code == 409
+
 
 # ---------------------------------------------------------------------------
 # 4. Cross-Midnight Carried-Position Loss -> UTC NAV Stop + Resting Entry Cancel
@@ -956,8 +988,8 @@ async def test_e2e_shadow_to_canary_promotion_gate_and_5usd_cap(tmp_path: Path) 
 async def test_e2e_cross_midnight_carried_loss_trips_nav_stop_and_cancels_resting_entries(
     tmp_path: Path,
 ) -> None:
-    day1 = datetime(2026, 12, 14, 22, 0, 0, tzinfo=UTC)
-    day2 = datetime(2026, 12, 15, 1, 30, 0, tzinfo=UTC)
+    day2 = utc_now()
+    day1 = day2 - timedelta(days=1)
 
     carried_market = make_sdk_market(
         market_id="mkt-carried",
@@ -977,11 +1009,11 @@ async def test_e2e_cross_midnight_carried_loss_trips_nav_stop_and_cancels_restin
         event_id="evt-other",
         days_out=20.0,
     )
-    # Day 2 mark-to-market bid drops from 0.60 down to 0.30 (-$60 loss on 200 shares!)
+    # The carried lot is still $18 above cost, despite losing $62 since yesterday.
     dropped_yes_book = make_sdk_book(
         COND_TRADE,
         YES_TRADE,
-        bids=(("0.30", "300"),),
+        bids=(("0.29", "300"),),
         asks=(("0.32", "300"),),
     )
     other_yes_book = make_sdk_book(
@@ -1004,12 +1036,11 @@ async def test_e2e_cross_midnight_carried_loss_trips_nav_stop_and_cancels_restin
         stop_loss_pct=0.95,  # keep position open on stop-loss so NAV circuit breaker trips directly
     )
 
-    async with running_app(settings, public_client=public) as (_app, rt, _client):
+    async with running_app(settings, public_client=public) as (_app, rt, client):
         trader = rt.trader
         assert isinstance(trader, BotTrader)
 
-        # Day 1: Position opened at 0.60 (200 shares = $120 cost, cash = $880, total NAV = $1000)
-        await rt.db.update_account_balances("paper", cash_usd=880.0)
+        await rt.db.update_account_balances("paper", cash_usd=960.0)
         await rt.db.upsert_position(
             PositionRecord(
                 id="pos-carried-1",
@@ -1023,8 +1054,8 @@ async def test_e2e_cross_midnight_carried_loss_trips_nav_stop_and_cancels_restin
                 outcome=OutcomeSide.YES,
                 strategy=StrategyKind.AI,
                 shares=200.0,
-                avg_entry_price=0.60,
-                cost_basis_usd=120.0,
+                avg_entry_price=0.20,
+                cost_basis_usd=40.0,
                 current_bid=0.60,
                 stop_loss_price=0.05,
                 take_profit_price=0.95,
@@ -1033,10 +1064,7 @@ async def test_e2e_cross_midnight_carried_loss_trips_nav_stop_and_cancels_restin
                 settlement_route=SettlementRoute.V1_STANDARD,
             )
         )
-        # Seed Day 2 UTC midnight starting NAV checkpoint at $1,000.00
-        await rt.db.record_nav_checkpoint(
-            "paper", 1000.0, now=datetime(2026, 12, 15, 0, 0, 5, tzinfo=UTC)
-        )
+        await rt.db.record_nav_checkpoint("paper", 1080.0, now=day1)
 
         # Place a real resting post_only GTC BUY entry order on mkt-other via the engine adapter
         resting_entry = OrderRecord(
@@ -1059,11 +1087,14 @@ async def test_e2e_cross_midnight_carried_loss_trips_nav_stop_and_cancels_restin
         placed = await trader.adapter.place_order(resting_entry)
         assert placed.accepted and placed.status == "open"
 
-        # Run Guardian on Day 2: marks carried position to 0.30 -> NAV drops from $1000 to $940 (-$60 <= -$40)
         result = await trader.engine.run_guardian_once(now=day2)
         assert result["marked_positions"] == 1
         assert trader.engine.state == EngineStateName.PAUSED
         assert "daily" in trader.engine.reason.lower()
+        assert await rt.db.daily_pnl_usd("paper") == -62
+        await sign_in(client)
+        account = (await client.get("/api/overview")).json()["account"]
+        assert (account["today"], account["profit"]) == (-62, 18)
 
         # Resting BUY entry order was cancelled immediately!
         orders = await rt.db.list_orders("paper", limit=10)

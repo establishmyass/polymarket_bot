@@ -929,7 +929,7 @@ class WithdrawalRecord(BasePolyModel):
     completed_at: datetime | None = None
 
 
-class WalletBalances(BasePolyModel):
+class WalletBalances(BasePolyModel, allow_inf_nan=False):
     """Polygon wallet balance snapshot tracking all 4 assets separately."""
 
     wallet_address: str

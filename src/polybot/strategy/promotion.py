@@ -37,6 +37,8 @@ def _check_account_readiness(
         return ["account_readiness_unverified"]
 
     reasons: list[str] = []
+    if readiness.connection_mode == ConnectionMode.OBSERVE:
+        reasons.append("observe_only")
     if not readiness.can_buy:
         reasons.append("account_cannot_buy")
     if not readiness.can_sell:
@@ -53,17 +55,17 @@ def _check_account_readiness(
         else:
             if not grant.registry_active:
                 reasons.append("session_grant_inactive")
-            scopes_upper = {s.upper() for s in grant.scopes}
-            if "CLOB" not in scopes_upper:
+            if tuple(s.upper() for s in grant.scopes) != ("CLOB",):
                 reasons.append("session_grant_missing_clob_scope")
-            if grant.valid_until is not None:
-                exp = (
-                    grant.valid_until.astimezone(UTC)
-                    if grant.valid_until.tzinfo is not None
-                    else grant.valid_until.replace(tzinfo=UTC)
-                )
-                if exp <= now:
-                    reasons.append("session_grant_expired")
+            if (
+                grant.withdraw_capable or readiness.can_withdraw
+                or grant.holder_address.lower() != readiness.holder_address.lower()
+                or grant.signer_address.lower() != readiness.signer_address.lower()
+                or not grant.verified_at or not grant.verified_at.tzinfo or grant.verified_at > now
+            ):
+                reasons.append("session_grant_unverified")
+            if not grant.valid_until or not grant.valid_until.tzinfo or grant.valid_until <= now:
+                reasons.append("session_grant_expired")
 
     for r in readiness.blocking_reasons:
         if r and r not in reasons:
@@ -73,7 +75,10 @@ def _check_account_readiness(
 
 async def _check_canary_track_record(db: Database) -> tuple[bool, list[str], dict[str, Any]]:
     """Verify completed positive live Canary cycles before unlocking full Live mode."""
-    closed_canary = await db.list_positions(TradingMode.CANARY, status="closed")
+    closed_canary = [
+        p for p in await db.list_positions(TradingMode.CANARY)
+        if p["status"] in {"closed", "redeemed", "merged"}
+    ]
     completed_cycles = len(closed_canary)
     net_realized = round(sum(float(p.get("realized_pnl_usd") or 0.0) for p in closed_canary), 4)
     reasons: list[str] = []
@@ -151,6 +156,8 @@ async def evaluate_promotion_gate(
     # (a) Green AccountReadiness required for real-funds modes
     if require_account_readiness:
         blocking.extend(_check_account_readiness(account_readiness, now=ts_now))
+        if account_readiness and settings.connection_mode != account_readiness.connection_mode:
+            blocking.append("account_mode_mismatch")
 
     # (b) Statistical Shadow -> Canary promotion gate
     if settings.enforce_shadow_promotion_gate:
@@ -170,6 +177,8 @@ async def evaluate_promotion_gate(
             blocking.append(
                 f"shadow_net_pnl_non_positive:{report.shadow_net_pnl_usd}"
             )
+        if report.avg_markout_60s_bps is not None and report.avg_markout_60s_bps < -25:
+            blocking.append(f"adverse_60s_markout:{report.avg_markout_60s_bps}")
 
         # (c) Full Live beyond Canary requires completed positive live Canary cycles
         if target == TradingMode.LIVE:
@@ -223,6 +232,9 @@ async def may_increase_risk(
         settings,
         bankroll_usd=current_nav,
     )
+    if target == TradingMode.CANARY:
+        loss_limit = min(loss_limit, settings.canary_daily_loss_limit_usd)
+        breached = breached or daily_pnl <= -loss_limit
     if breached:
         reasons.append(f"daily_loss_limit_reached:{daily_pnl:.2f}<=-{loss_limit:.2f}")
 
@@ -242,7 +254,7 @@ async def may_increase_risk(
         target_mode=target,
         account_readiness=account_readiness,
         source_mode=source_mode,
-        persist=persist_gate,
+        persist=False,
         now=ts_now,
     )
 
@@ -251,4 +263,9 @@ async def may_increase_risk(
             if reason not in reasons:
                 reasons.append(reason)
 
+    if target.uses_real_funds and reasons:
+        gate_report.eligible_for_canary = False
+        gate_report.blocking_reasons = list(reasons)
+    if persist_gate:
+        await persist_promotion_gate_run(db, target, gate_report)
     return len(reasons) == 0, reasons, gate_report

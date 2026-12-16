@@ -65,6 +65,7 @@ from polybot.security import (
 )
 from polybot.strategy.engine import WithdrawalExecutionResult
 from polybot.strategy.health import HealthDiagnostics
+from polybot.strategy.promotion import may_increase_risk, persist_promotion_gate_run
 from polybot.web.account import (
     DIRECT,
     REGION_WORDS,
@@ -79,7 +80,6 @@ from polybot.web.account import (
     stored_grant,
     verified_holder,
 )
-from polybot.web.promotion import evaluate_gate, record_run
 from polybot.web.stream import (
     DECISION_SQL,
     OPEN_ORDER_STATUSES,
@@ -235,9 +235,6 @@ class Trader(Protocol):
     ) -> BridgeDepositInstructions | dict[str, Any] | None:
         """Bridge deposit addresses that deliver to ``holder``, and only to it."""
 
-    async def evaluate_promotion_gate(self) -> PromotionGateReport | dict[str, Any] | None:
-        """The engine's own shadow evaluation, replacing ``web.promotion.evaluate_gate``."""
-
     async def arm_canary(self, report: PromotionGateReport, *, actor: str) -> int | None:
         """Enter canary with its hard ceilings. Like ``switch_mode`` it persists the mode and returns closed requests."""
 
@@ -297,6 +294,13 @@ class Runtime:
         saved = await db.get_runtime_setting("trading_mode")
         mode = startup_mode(env_mode, saved)  # a restart never turns paper into real money
         if saved and saved != mode:
+            if saved in REAL and await db.list_orders(saved, statuses=OPEN_ORDER_STATUSES, limit=1):
+                # A paper boot may not unlock the trading key to cancel a real quote.
+                await db.set_engine_state("stopped", reason="Live orders need reconciliation")
+                raise RuntimeError(
+                    f"Open {saved} orders remain. Restart stopped with TRADING_MODE={saved} "
+                    "to cancel and reconcile them before returning to simulation."
+                )
             await db.close_open_requests_for_mode_switch(saved, actor="restart", new_mode=mode)
         elif saved != mode:
             await db.set_runtime_setting("trading_mode", mode)
@@ -368,17 +372,12 @@ class Runtime:
         return fallback_readiness(s, grant=grant, probe=self.probes.get("geoblock")), False
 
     async def promotion_report(self, *, target_mode: str | None = None) -> PromotionGateReport:
-        fn = getattr(self.trader, "evaluate_promotion_gate", None)
-        found = None
-        if fn is not None:
-            if target_mode is not None:
-                try:
-                    found = await fn(target_mode=target_mode)
-                except TypeError:
-                    found = await fn()
-            else:
-                found = await fn()
-        return PromotionGateReport.model_validate(found) if found else await evaluate_gate(self.db, self.settings)
+        readiness, verified = await self.readiness()
+        _, _, report = await may_increase_risk(
+            self.db, self.settings, mode=target_mode or TradingMode.CANARY,
+            account_readiness=readiness if verified else None, check_engine_state=False,
+        )
+        return report
 
     async def withdraw_refusal(self) -> str | None:
         if block := self.settings.withdrawal_block:
@@ -662,10 +661,19 @@ class PasswordBody(BaseModel):
 
 
 @private.post("/control/resume")
+@private.post("/engine/resume")
 async def resume(request: Request, user: User, rt: RT, body: PasswordBody | None = None) -> dict[str, Any]:
     current = await rt.db.get_engine_state()
     if rt.mode in REAL and current["state"] == "stopped":
         await rt.require_password(request, user.username, body.password if body else "", wrong="That password is not right. Trading is still stopped.")
+    if rt.mode in REAL:
+        readiness, verified = await rt.readiness()
+        allowed, reasons, _ = await may_increase_risk(
+            rt.db, rt.settings, account_readiness=readiness if verified else None,
+            check_engine_state=False, persist_gate=True,
+        )
+        if not allowed:
+            raise HTTPException(409, "Resume blocked by promotion gate. " + ", ".join(reasons))
     return await set_state(rt, "running", "", user.username, expected=current)
 
 
@@ -1215,8 +1223,8 @@ class ModeBody(BaseModel):
 async def gate_real_money(rt: Runtime, new: str) -> PromotionGateReport:
     """Canary and live need the shadow evidence, unless you turned the gate off, and every go-live check."""
     report = await rt.promotion_report(target_mode=new)
-    await record_run(rt.db, rt.mode, report)
-    if rt.settings.enforce_shadow_promotion_gate and not report.eligible_for_canary:
+    await persist_promotion_gate_run(rt.db, new, report)
+    if not report.eligible_for_canary:
         raise HTTPException(409, "The shadow promotion gate is not met. " + " ".join(report.blocking_reasons))
     failed = [c["label"] for c in await rt.golive() if not c.get("ok")]
     if failed:
@@ -1480,7 +1488,7 @@ async def promotion_status(rt: RT) -> dict[str, Any]:
         },
         "canary": {"bankroll": s.canary_max_bankroll_usd, "order_risk": s.canary_max_order_risk_usd},
         "golive": golive,
-        "can_arm": (report.eligible_for_canary or not s.enforce_shadow_promotion_gate) and all(c.get("ok") for c in golive),
+        "can_arm": report.eligible_for_canary and all(c.get("ok") for c in golive),
     }
 
 
