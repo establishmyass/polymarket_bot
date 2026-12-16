@@ -320,8 +320,9 @@ class TelegramBotClient:
 
         account = await self.db.get_account(self.engine.mode)
         available = float(account["cash_usd"])
-        if self.engine.mode == "live" and self.engine.latest_balances:
-            available += self.engine.latest_balances.usdce
+        if self.engine.mode.uses_real_funds and self.engine.latest_balances:
+            balances = self.engine.latest_balances
+            available = balances.usdce + (balances.pusd if balances.wallet_type == "eoa" else 0)
         try:
             record = await self.inbox.draft_withdrawal(
                 mode=self.engine.mode,

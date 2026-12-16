@@ -52,6 +52,8 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         "forwarded_allow_ips": "10.0.0.2",
         "polymarket_funder_address": FUNDER,
     } | overrides
+    if values.get("trading_mode") in {"live", "canary"}:
+        values.setdefault("connection_mode", "allowlisted_eoa")
     return Settings(_env_file=None, **values)
 
 

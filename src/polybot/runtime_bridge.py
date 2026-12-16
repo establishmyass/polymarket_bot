@@ -437,8 +437,8 @@ class PolymarketEngineAdapter:
     ) -> WithdrawalExecutionResult:
         if withdrawal["mode"] != self.mode or withdrawal["status"] != "sending":
             raise NotSent("Withdrawal mode or status changed.")
-        if self.mode == TradingMode.SHADOW:
-            raise NotSent("Shadow mode does not execute withdrawals.")
+        if block := self.settings.withdrawal_block:
+            raise NotSent(block)
         if self.mode == TradingMode.PAPER:
             return WithdrawalExecutionResult(status="confirmed")
         if not isinstance(self.raw, LivePolymarketAdapter):

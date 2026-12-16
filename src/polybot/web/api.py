@@ -68,7 +68,6 @@ from polybot.strategy.health import HealthDiagnostics
 from polybot.web.account import (
     DIRECT,
     REGION_WORDS,
-    SESSION_ONLY,
     SPONSORED,
     V2,
     direct_deposit,
@@ -381,16 +380,8 @@ class Runtime:
                 found = await fn()
         return PromotionGateReport.model_validate(found) if found else await evaluate_gate(self.db, self.settings)
 
-    def withdraw_block(self) -> str | None:
-        """Refusals the configuration alone decides; the page hides Send for these."""
-        if self.mode == "shadow":
-            return "Shadow mode records decisions without moving money. Switch to paper to practise a withdrawal."
-        if self.settings.connection_mode == ConnectionMode.SESSION_KEY:
-            return SESSION_ONLY
-        return None
-
     async def withdraw_refusal(self) -> str | None:
-        if block := self.withdraw_block():
+        if block := self.settings.withdrawal_block:
             return block
         if self.mode in REAL:
             found = await self.ask("inspect_account_readiness")
@@ -928,7 +919,9 @@ async def draft_withdrawal(body: DraftBody, user: User, rt: RT) -> dict[str, Any
     if not real:
         available = Decimal(str((await rt.db.get_account(rt.mode))["cash_usd"]))
     else:
-        available = Decimal(str(live.get("pusd") or 0)) + Decimal(str(live.get("usdce") or 0))
+        available = Decimal(str(live.get("usdce") or 0))
+        if live.get("wallet_type") == "eoa":  # Only EOAs can unwrap pUSD for a USDC.e transfer.
+            available += Decimal(str(live.get("pusd") or 0))
     if body.amount > available:
         raise HTTPException(422, f"That is more than the {available:.2f} available.")
     if body.action_id:
@@ -989,8 +982,6 @@ async def confirm_withdrawal(wid: str, request: Request, user: User, rt: RT, bod
 
     if refusal := await rt.withdraw_refusal():  # the connection may have changed since the draft
         raise HTTPException(403, refusal)
-    if rt.mode == "canary":  # the inbox asks for the password itself only in live
-        await reauthenticate()
 
     async def execute(claimed: dict[str, Any]) -> WithdrawalExecutionResult:
         if not live:

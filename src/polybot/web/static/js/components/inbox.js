@@ -17,6 +17,7 @@ export function inbox(root) {
     root.hidden = setup.hidden && !state.inbox?.length;
   };
   on("inbox", (items) => { sync(list, items, (i) => i.id, card); show(); });
+  on("wallet", (w) => list.querySelectorAll("button.primary").forEach((b) => { b.hidden = !!w.withdraw_blocked; }));
   on("engine", show);
   addEventListener("hashchange", show);
 }
@@ -31,7 +32,7 @@ function card(item) {
     try { await resolveAction(item.id, action); } catch (err) { error.textContent = err.message; b.disabled = false; }
   } }, label);
   const actions = item.kind === "PROFIT_AVAILABLE"
-    ? [h("button.primary", { type: "button", onclick: () => openWithdraw({ amount: item.amount, action_id: item.id }) }, "Send to a wallet…"),
+    ? [h("button.primary", { type: "button", hidden: !state.wallet || !!state.wallet.withdraw_blocked, onclick: () => openWithdraw({ amount: item.amount, action_id: item.id }) }, "Send to a wallet…"),
       resolve("compound", "Keep compounding"), resolve("snooze", "Ask me tomorrow")]
     : item.kind === "ADD_GAS"
       ? [h("a.button", { href: "#/wallet" }, "Show deposit address"), resolve("snooze", "Ask me tomorrow"), resolve("dismiss", "Dismiss")]

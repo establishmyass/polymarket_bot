@@ -4,7 +4,7 @@ import { account, bridge, SIGNER_WARNING } from "../components/account.js";
 import { openWithdraw, review } from "../components/withdraw.js";
 import { address, closeSheet, h, sheet, stamp, sync } from "../dom.js";
 import { qty, when, words } from "../format.js";
-import { on } from "../state.js";
+import { on, state } from "../state.js";
 
 const TOKENS = [
   ["pusd", "pUSD", "ready to trade"],
@@ -125,11 +125,13 @@ function withdrawal(x) {
     tx.hidden = !v.tx;
     error.textContent = v.error ?? "";
     const open = v.status === "pending" && v.expires_at > now();
+    const blocked = !!state.wallet?.withdraw_blocked;
     // Rebuilt only when the choice changes, so a click is never lost to a redraw.
-    if (actions.open === open) return;
+    if (actions.open === open && actions.blocked === blocked) return;
     actions.open = open;
+    actions.blocked = blocked;
     actions.replaceChildren(...(open ? [
-      h("button.primary", { type: "button", onclick: () => review(v) }, "Review…"),
+      h("button.primary", { type: "button", hidden: blocked, onclick: () => review(v) }, "Review…"),
       h("button.quiet", { type: "button", onclick: async (e) => {
         const b = e.currentTarget;
         b.disabled = true;

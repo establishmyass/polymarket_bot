@@ -33,6 +33,7 @@ from polybot.polymarket.wallet_chain import (
     settle_paper_withdrawal,
 )
 from polybot.strategy.engine import SliceNotifierProtocol, WithdrawalExecutionResult
+from polybot.strategy.health import requires_direct_pol_gas
 
 _ETH_ADDR_RE = re.compile(r"^0x[a-fA-F0-9]{40}$")
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
@@ -305,7 +306,9 @@ class InboxService:
 
         if self.settings.trading_mode != mode_enum:
             raise WithdrawalValidationError("Trading mode changed")
-        token_symbol = token_symbol or ("USDC.e" if mode_enum == TradingMode.LIVE else "pUSD")
+        if block := self.settings.withdrawal_block:
+            raise WithdrawalValidationError(block)
+        token_symbol = token_symbol or ("USDC.e" if mode_enum.uses_real_funds else "pUSD")
         if token_symbol not in TOKENS or token_address and token_address != TOKENS[token_symbol]:
             raise WithdrawalValidationError("Unrecognized withdrawal token")
         try:
@@ -318,7 +321,7 @@ class InboxService:
             )
 
         effective_bot_addr = bot_address or (
-            balances.wallet_address if balances else self.settings.polymarket_funder_address
+            balances.wallet_address if balances else self.settings.holder_address or self.settings.polymarket_funder_address
         )
         addr_checks = validate_withdrawal_destination(
             destination_address,
@@ -339,7 +342,7 @@ class InboxService:
 
         gas_ok = True
         pol_left = balances.pol if balances is not None else None
-        if mode_enum == TradingMode.LIVE and pol_left is not None:
+        if mode_enum.uses_real_funds and pol_left is not None and requires_direct_pol_gas(self.settings, balances):
             gas_ok = pol_left >= self.settings.min_pol_gas
 
         checks = {
@@ -356,7 +359,7 @@ class InboxService:
             record = await request_withdrawal(
                 self.db,
                 mode_enum,
-                effective_bot_addr if mode_enum == TradingMode.LIVE else "paper",
+                effective_bot_addr if mode_enum.uses_real_funds else "paper",
                 amount_usd,
                 checksummed,
                 actor=actor,
@@ -389,6 +392,8 @@ class InboxService:
     ) -> dict[str, Any]:
         """Atomically claim ``pending -> sending`` and execute the outbound payout once."""
         mode_enum = mode if isinstance(mode, TradingMode) else TradingMode(str(mode))
+        if block := self.settings.withdrawal_block:
+            raise WithdrawalValidationError(block)
         existing = await self.db.get_withdrawal(withdrawal_id)
         if (
             existing is None
@@ -413,12 +418,14 @@ class InboxService:
                     "Telegram withdrawal confirmation refused for untrusted destination address"
                 )
 
-        elif mode_enum == TradingMode.LIVE:
+        elif mode_enum.uses_real_funds:
             if reauthenticate is None:
                 raise WithdrawalValidationError("Dashboard password re-entry required")
             await reauthenticate()
         if self.settings.trading_mode != mode_enum:
             raise WithdrawalClaimError("Trading mode changed")
+        if block := self.settings.withdrawal_block:
+            raise WithdrawalValidationError(block)
         if not await claim_withdrawal(self.db, withdrawal_id, mode_enum):
             raise WithdrawalClaimError("Withdrawal already processed, expired, or unavailable")
 

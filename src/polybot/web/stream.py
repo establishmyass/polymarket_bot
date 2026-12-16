@@ -390,7 +390,7 @@ class Board:
             "gas_sponsored": kind in SPONSORED,
             "connection_mode": s.connection_mode.value,
             "signer": signer_address(s) or None,  # public address only, shown so it is never funded
-            "withdraw_blocked": rt.withdraw_block(),
+            "withdraw_blocked": await rt.withdraw_refusal(),
             "connected": live is not None,
             "balances": balances,
             "updated_at": (live or {}).get("updated_at"),

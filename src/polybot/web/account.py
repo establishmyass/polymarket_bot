@@ -16,6 +16,7 @@ from typing import Any
 from eth_account import Account
 from pydantic import SecretStr
 
+from polybot.config import SESSION_ONLY as SESSION_ONLY
 from polybot.config import Settings
 from polybot.db import Database
 from polybot.models import (
@@ -43,10 +44,6 @@ REGION_WORDS = {
     GM.FULLY_BLOCKED: "Fully Blocked",
     GM.UNKNOWN: "Region not checked",
 }
-SESSION_ONLY = (
-    "This bot holds a CLOB-only session key, which cannot withdraw. "
-    "Move funds with the owner wallet on polymarket.com."
-)
 # Polygon pUSD and USDC.e need no bridge: they go straight to the holder.
 DIRECT = tuple(
     BridgeAssetInfo(

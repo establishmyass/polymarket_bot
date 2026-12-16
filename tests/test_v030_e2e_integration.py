@@ -51,6 +51,7 @@ from polybot.polymarket.live import LivePolymarketAdapter
 from polybot.runtime_bridge import BotTrader, build_trader_factory
 from polybot.security import hash_password
 from polybot.web.account import SESSION_ONLY
+from polybot.web.api import NotSent
 from polybot.web.app import create_app
 
 PASSWORD = "V030-E2E-Password!"
@@ -285,6 +286,34 @@ async def sign_in(client: httpx.AsyncClient) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 # 1. V2 Session Signer -> Verification -> Pre-Live Bridge & Withdrawal Block
 # ---------------------------------------------------------------------------
+
+
+async def test_session_key_blocks_telegram_paper_and_adapter_withdrawals(tmp_path: Path) -> None:
+    settings = make_settings(
+        tmp_path, default_withdraw_address=FRIEND_WALLET, enable_telegram_withdrawals=True,
+        telegram_user_id="456", telegram_chat_id="123",
+    )
+    async with running_app(settings, public_client=FakePublicClient([], {})) as (_, rt, _client):
+        trader = rt.trader
+        message = {"chat": {"type": "private", "id": 123}, "from": {"id": 456},
+                   "date": int(time()), "text": "/withdraw 1"}
+        draft = await trader.telegram.handle_update({"update_id": 1, "message": message})
+        wid = draft["withdrawal_id"]
+        settings.connection_mode = ConnectionMode.SESSION_KEY
+        rejected = await trader.telegram.handle_update({"update_id": 2, "message": message})
+        assert rejected["reason"] == "validation_rejected"
+        callback = {"from": message["from"], "message": message, "data": f"wd_confirm:{wid}"}
+        denied = await trader.telegram.handle_update({"update_id": 3, "callback_query": callback})
+        assert denied["reason"] == "confirm_refused"
+        raw = trader.adapter.raw
+        with pytest.raises(PermissionError):
+            await raw.request_withdrawal(1, FRIEND_WALLET, actor="operator")
+        with pytest.raises(PermissionError):
+            await raw.confirm_withdrawal(wid)
+        with pytest.raises(NotSent):
+            await trader.adapter.execute_withdrawal({"mode": "paper", "status": "sending"})
+        (row,) = await rt.db.list_withdrawals("paper")
+        assert row["status"] == "pending"
 
 
 async def test_e2e_v2_session_signer_verify_bridge_and_withdrawal_block(tmp_path: Path) -> None:

@@ -69,8 +69,8 @@ class PaperPolymarketAdapter(PolymarketAdapter):
         action_request_id: str | None = None,
     ) -> WithdrawalRecord:
         self._assert_mode()
-        if self.mode == TradingMode.SHADOW:
-            raise PermissionError("Shadow trading does not move funds")
+        if block := self.settings.withdrawal_block:
+            raise PermissionError(block)
         return await request_withdrawal(
             self.db,
             self.mode,
@@ -84,8 +84,8 @@ class PaperPolymarketAdapter(PolymarketAdapter):
 
     async def confirm_withdrawal(self, withdrawal_id: str) -> bool:
         self._assert_mode()
-        if self.mode == TradingMode.SHADOW:
-            raise PermissionError("Shadow trading does not move funds")
+        if block := self.settings.withdrawal_block:
+            raise PermissionError(block)
         return await confirm_paper_withdrawal(self.db, withdrawal_id)
 
     async def get_balances(self) -> WalletBalances:

@@ -81,6 +81,10 @@ SECRET_FIELDS = ACCOUNT_SECRETS | {
     "tertiary_llm_api_key",
 }
 SLOTS = ("primary", "fallback", "tertiary")
+SESSION_ONLY = (
+    "This bot holds a CLOB-only session key, which cannot withdraw. "
+    "Move funds with the owner wallet on polymarket.com."
+)
 MODELS = {
     "openai_compat": ["gpt-4o-mini", "gpt-5.4", "gpt-5-mini"],
     "anthropic": ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
@@ -293,6 +297,16 @@ class Settings(BaseSettings):
     webhook_url: SecretStr | None = None
 
     # --- Path & Derived Helpers ----------------------------------------------
+    @property
+    def withdrawal_block(self) -> str | None:
+        if self.connection_mode == ConnectionMode.SESSION_KEY:
+            return SESSION_ONLY
+        if self.trading_mode == TradingMode.SHADOW:
+            return "Shadow mode records decisions without moving money. Switch to paper to practise a withdrawal."
+        if self.trading_mode.uses_real_funds and self.connection_mode == ConnectionMode.OBSERVE:
+            return "Observe mode cannot move funds."
+        return None
+
     @property
     def can_auto_wrap(self) -> bool:
         return (

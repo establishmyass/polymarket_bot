@@ -2,10 +2,11 @@ import { confirmWithdrawal, prepareWithdrawal, rejectWithdrawal } from "../api.j
 import { now } from "../clock.js";
 import { address, h } from "../dom.js";
 import { mmss } from "../format.js";
-import { state } from "../state.js";
+import { on, state } from "../state.js";
 import { modeBand, real } from "./header.js";
 
 const dialog = document.querySelector("#withdraw");
+on("wallet", (w) => { if (w.withdraw_blocked) dialog.close(); });
 const show = (...kids) => { dialog.replaceChildren(...kids.filter(Boolean)); if (!dialog.open) dialog.showModal(); };
 const cancel = (label = "Cancel") => h("button.quiet", { type: "button", onclick: () => dialog.close() }, label);
 
