@@ -160,6 +160,7 @@ def quote_complementary_pair(
             or market
             and (
                 market.is_augmented_placeholder
+                or market.is_other_or_placeholder
                 or yes_book.token_id != market.yes_token_id
                 or no_book.token_id != market.no_token_id
             )

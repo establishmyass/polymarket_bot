@@ -48,7 +48,7 @@ CANCELLABLE = tuple(status for status in ACTIVE if status != "matched")
 
 def can_submit(state: str, mode: TradingMode, side: OrderSide) -> bool:
     return state == "running" or (
-        side == OrderSide.SELL and (state == "paused" or mode == TradingMode.PAPER)
+        side == OrderSide.SELL and (state == "paused" or not TradingMode(mode).uses_real_funds)
     )
 
 
@@ -95,6 +95,7 @@ def order_intent(
         mode=settings.trading_mode,
         market_id=market.market_id,
         condition_id=market.condition_id,
+        risk_factor=market.risk_factor or "general",
         token_id=book.token_id,
         protocol_version=market.protocol_version,
         settlement_route=market.settlement_route,
@@ -168,7 +169,7 @@ async def spendable_profit(
         db, mode, exclude_withdrawal=exclude_withdrawal
     )
     surplus = cash - baseline
-    if mode == TradingMode.LIVE:
+    if TradingMode(mode).uses_real_funds:
         # Deposits and collateral conversions cannot create trading income.
         positions = await db.list_positions(mode)
         realized = sum(decimal(p["realized_pnl_usd"]) for p in positions)
@@ -188,8 +189,55 @@ async def available_shares(db: Database, position: PositionRecord) -> Decimal:
     )
 
 
+async def canary_entry_issue(
+    db: Database,
+    settings: Settings,
+    orders: list[OrderRecord],
+) -> str:
+    """Check the same loss budget at reservation and after asynchronous signing."""
+    mode = TradingMode.CANARY
+    if len(orders) != settings.canary_max_open_positions:
+        return "canary_max_open_positions"
+    order = orders[0]
+    metrics = await db.get_daily_nav_risk_metrics(mode)
+    if not metrics["has_checkpoint"]:
+        return "canary_nav_unverified"
+    nav = metrics["current_nav_usd"]
+    cash = (await db.get_account(mode))["cash_usd"]
+    if not 0 < nav <= settings.canary_max_bankroll_usd or cash > settings.canary_max_bankroll_usd:
+        return "canary_max_bankroll_usd"
+    positions = await db.list_positions(mode, status="open")
+    working = sum(
+        row["side"] == "BUY" and row["id"] != order.id
+        for row in await db.list_orders(mode, statuses=ACTIVE, limit=-1)
+    )
+    if positions or working:
+        return "canary_max_open_positions"
+    if metrics["daily_pnl_usd"] <= -settings.daily_loss_limit(nav):
+        return "daily_loss_limit_reached"
+    if metrics["peak_drawdown_usd"] >= settings.canary_max_drawdown_usd:
+        return "canary_max_drawdown_usd"
+    limit = settings.canary_order_risk_limit(
+        current_nav_usd=nav,
+        daily_pnl_usd=metrics["daily_pnl_usd"],
+        peak_drawdown_usd=metrics["peak_drawdown_usd"],
+        open_positions=len(positions),
+        working_orders=working,
+    )
+    spend = decimal(order.reserved_usd)
+    if not 0 < decimal(order.requested_size) * decimal(order.price) <= spend <= decimal(limit):
+        return "canary_max_order_risk_usd"
+    if spend > decimal(min(nav, cash)) * decimal(settings.max_factor_exposure_pct):
+        return "max_factor_exposure_pct"
+    return ""
+
+
 async def _buy_limit(
-    db: Database, settings: Settings, market: MarketCandidate, orders: list[OrderRecord], wrappable: Decimal
+    db: Database,
+    settings: Settings,
+    market: MarketCandidate,
+    orders: list[OrderRecord],
+    wrappable: Decimal,
 ) -> str:
     """Recheck aggregate commitments while the transaction owns the ledger."""
     mode = settings.trading_mode
@@ -201,12 +249,16 @@ async def _buy_limit(
         cash += max(Decimal(0), wrappable - await pending_cash(db, mode, "USDC.e"))
     if spend > cash - await pending_cash(db, mode):
         return "insufficient_cash"
-    equity = cash + sum(
-        decimal(p["shares"]) * decimal(p["current_bid"])
-        for p in await db.list_positions(mode, status="open")
-    )
-    if await db.daily_pnl_usd(mode) <= -settings.daily_loss_limit(float(equity)):
+    positions = await db.list_positions(mode, status="open")
+    equity = cash + sum(decimal(p["shares"]) * decimal(p["current_bid"]) for p in positions)
+    if mode != TradingMode.CANARY and await db.daily_pnl_usd(mode) <= -settings.daily_loss_limit(
+        float(equity)
+    ):
         return "daily_loss_limit_reached"
+    if mode == TradingMode.CANARY:
+        issue = await canary_entry_issue(db, settings, orders)
+        if issue:
+            return issue
     if spend > decimal(settings.max_trade_usd):
         return "max_trade_usd"
     rows = await db.exposure_rows(mode)
@@ -235,6 +287,12 @@ async def _buy_limit(
             market.category,
             equity * decimal(settings.max_category_exposure_pct),
         ),
+        (
+            "max_factor_exposure_pct",
+            "risk_factor",
+            market.risk_factor or "general",
+            equity * decimal(settings.max_factor_exposure_pct),
+        ),
         ("max_total_exposure_pct", None, None, equity * decimal(settings.max_total_exposure_pct)),
     ):
         if key and not value:
@@ -256,8 +314,10 @@ async def reserve_orders(
     wrappable: Decimal = Decimal(0),
 ) -> bool:
     """Caller owns db.write_tx(). Both FOK legs reserve together, before signing or POST."""
+    if not db.conn.in_transaction:
+        raise RuntimeError("Order reservation requires a write transaction")
     mode = settings.trading_mode
-    if not orders or any(order.mode != mode for order in orders):
+    if not orders or any(order.mode != mode or order.side != orders[0].side for order in orders):
         raise ValueError("mode_mismatch")
     previous = [await find_order(db, mode, intent=o.client_intent_id) for o in orders]
     if any(previous):
@@ -291,9 +351,7 @@ async def reserve_orders(
     if not can_submit((await db.get_engine_state())["state"], mode, orders[0].side):
         reason = "engine_not_running"
     elif orders[0].side == OrderSide.BUY:
-        reason = await _buy_limit(
-            db, settings, market, orders, wrappable
-        )
+        reason = await _buy_limit(db, settings, market, orders, wrappable)
     for order in orders:
         if order.side == "SELL":
             row = await db.get_position(order.position_id)
@@ -342,7 +400,7 @@ async def save_order(
     order.status, order.reason, order.updated_at = status, reason, utc_now()
     if status not in ACTIVE:
         order.reserved_usd = 0
-        if order.mode == TradingMode.PAPER:
+        if not order.mode.uses_real_funds:
             await conn.execute("DELETE FROM runtime_settings WHERE key=?", (context_key(order),))
     cur = await conn.execute(
         """UPDATE orders SET status=?, reason=?, exchange_order_id=?, filled_size=?, fee_usd=?,
@@ -435,6 +493,7 @@ async def book_fill(
                 event_id=market.event_id,
                 event_title=market.event_title,
                 category=market.category,
+                risk_factor=order.risk_factor,
                 market_slug=market.slug,
                 end_date=market.end_date,
                 question=market.question,
@@ -475,7 +534,7 @@ async def book_fill(
             raise ValueError("unknown_position_or_fill_below_floor")
         await reduce_position(conn, old, qty, notional, fee, "closed")
         cash += notional - fee
-    if order.mode == TradingMode.PAPER and cash < 0:
+    if not order.mode.uses_real_funds and cash < 0:
         raise ValueError("insufficient_cash")
     await conn.execute(
         "UPDATE accounts SET cash_usd=?, updated_at=? WHERE mode=?",

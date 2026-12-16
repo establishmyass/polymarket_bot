@@ -20,6 +20,9 @@ from polymarket import (
     RejectedOrder,
     SignedOrder,
 )
+from polymarket._internal.environment import PRODUCTION_CONFIG
+from polymarket._internal.wallet import derive_safe_wallet_address
+from polymarket.calls import MAX_UINT256
 from polymarket.streams import MarketBookEvent, MarketPriceChangeEvent
 from pydantic import SecretStr
 from web3 import Web3
@@ -28,6 +31,7 @@ from web3.exceptions import TransactionNotFound
 from polybot.config import Settings
 from polybot.db import Database
 from polybot.models import (
+    ConnectionMode,
     FeeScheduleModel,
     OrderBookSnapshot,
     OrderRecord,
@@ -344,6 +348,7 @@ async def test_paper_resting_order_reserves_cash_then_fills_as_maker(settings, d
     paper = PaperPolymarketAdapter(settings, db, public_client=public)
     market = map_market(sdk_market())
     settings.max_category_exposure_pct = settings.max_total_exposure_pct = 1.0
+    settings.max_factor_exposure_pct = 1.0
     await db.update_account_balances("paper", cash_usd=5)
     crossing = await paper.place_order(market, "YES", "BUY", 5, "0.49", post_only=True)
     assert crossing.status == "rejected"
@@ -521,8 +526,10 @@ def verifier():
 
 @pytest.fixture
 def live_settings(settings, verifier):
-    settings.trading_mode = "live"
+    settings.trading_mode = TradingMode.LIVE
+    settings.connection_mode = ConnectionMode.ALLOWLISTED_EOA
     settings.polymarket_funder_address = HOLDER
+    settings.polymarket_verified_eoa = HOLDER
     settings.dashboard_password_hash = verifier
     return settings
 
@@ -824,7 +831,7 @@ async def test_erc20_approval_default_denied_and_operator_grants_explicit_and_re
         await wallet.ensure_trading_approval(route, "BUY", "4.9000001")
     assert not rpc.sent
     await wallet.ensure_trading_approval(route, "BUY", "4.9000001", allow_approvals=True)
-    assert rpc.allowances == {(PUSD, EXCHANGES[route]): 4_900_001}
+    assert rpc.allowances == {(PUSD, EXCHANGES[route]): MAX_UINT256}
     with pytest.raises(PermissionError):
         await wallet.ensure_trading_approval(route, "SELL", 0, allow_approvals=True)
     await wallet.ensure_trading_approval(route, "SELL", 0, allow_operator_approvals=True)
@@ -853,12 +860,14 @@ async def test_reverted_and_missing_event_receipts_never_confirm(chain, db):
 
 
 async def test_proxy_never_falls_back_to_signer(live_settings, db):
-    live_settings.polymarket_funder_address = DEST
+    safe = derive_safe_wallet_address(HOLDER, PRODUCTION_CONFIG.wallet_derivation)
+    live_settings.polymarket_funder_address = safe
+    live_settings.connection_mode = ConnectionMode.LEGACY_SMART_WALLET
     live_settings.polymarket_wallet_type = "gnosis_safe"
     account = InertAccount()
     rpc = Polygon(account, db)
     wallet = WalletChain(live_settings, db, account, providers=[rpc])
-    assert (await wallet.get_balances()).wallet_address == DEST
+    assert (await wallet.get_balances()).wallet_address == safe
     with pytest.raises(PermissionError, match="Manual holder"):
         await wallet.wrap_collateral(1, request_id="wrap")
     with pytest.raises(PermissionError, match="Manual holder"):
@@ -950,6 +959,7 @@ async def test_missing_or_duplicate_merge_does_not_credit_more_cash(settings, db
 class Venue:
     """Read pages overlap as they can during exchange settlement."""
 
+    mode = "live"
     wallet = HOLDER
     signer = HOLDER
     wallet_type = "EOA"
@@ -1000,7 +1010,7 @@ class Venue:
         return pages(list(self.trades), list(self.trades))
 
     def list_positions(self, *, user, full_history, include_archived):
-        assert user == HOLDER
+        assert user == self.wallet
         return pages(
             [],
             [
@@ -1078,7 +1088,7 @@ class Venue:
             order_id=oid,
             price=price,
             side=order.side,
-            maker_address=HOLDER,
+            maker_address=self.wallet,
             matched_amount=qty,
             fee_rate_bps=0,
         )
@@ -1106,7 +1116,7 @@ class Venue:
             )
 
     async def post_orders(self, signed_orders):
-        intents = await self.db.list_orders("live", statuses=["submitting"], limit=-1)
+        intents = await self.db.list_orders(self.mode, statuses=["submitting"], limit=-1)
         assert len(intents) == len(signed_orders)
         assert all(
             o["exchange_order_id"] and (o["side"] == "SELL" or o["reserved_usd"] > 0)
@@ -1120,7 +1130,7 @@ class Venue:
             oid = intent["exchange_order_id"]
             open_order = SimpleNamespace(
                 id=oid,
-                maker_address=HOLDER,
+                maker_address=self.wallet,
                 condition_id=self.condition,
                 asset_id=signed.token_id,
                 side=signed.side,
@@ -1197,7 +1207,9 @@ def venue(chain, db, monkeypatch):
     client = httpx.AsyncClient
 
     def http(**kwargs):
-        kwargs["transport"] = httpx.MockTransport(lambda req: httpx.Response(200, json={"blocked": False}))
+        kwargs["transport"] = httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"blocked": False, "country": "ES"})
+        )
         return client(**kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", http)
@@ -1391,6 +1403,7 @@ async def test_paper_preflight_never_authenticates_and_live_switch_checks_real_l
         chain[1].balances[PUSD] = 0
         with pytest.raises(TradeRefused):
             await trader.switch_mode("live", actor="operator")
+        assert await db.get_runtime_setting("live_holder") is None
         assert rt.mode == "paper" and trader.engine.mode == "paper"
         assert (await db.get_runtime_setting("trading_mode")) == "paper"
         chain[1].balances[PUSD] = 100_000_000
@@ -1407,7 +1420,7 @@ async def test_paper_preflight_never_authenticates_and_live_switch_checks_real_l
 
 @pytest.mark.parametrize(
     ("field", "value"),
-    [("closed_only", True), ("wallet", DEST), ("wallet_type", "GNOSIS_SAFE"), ("signer", DEST)],
+    [("closed_only", None), ("wallet", DEST), ("wallet_type", "GNOSIS_SAFE"), ("signer", DEST)],
 )
 async def test_failed_live_gate_closes_and_never_signs(
     live_settings, db, chain, venue, field, value
@@ -1620,7 +1633,7 @@ async def test_expired_paper_confirmation_cannot_spend_or_remain_pending(setting
 
 
 @pytest.mark.parametrize(
-    ("scenario", "delta"), [("partial", 5), ("miss", 10), ("failed", 10), ("full", 0)]
+    ("scenario", "delta"), [("partial", 5), ("miss", 10), ("full", 0)]
 )
 async def test_pair_unwinds_only_the_confirmed_delta_and_deduplicates_fills(
     live_settings, db, chain, venue, scenario, delta
@@ -1652,7 +1665,7 @@ async def test_pair_unwinds_only_the_confirmed_delta_and_deduplicates_fills(
     await live.close()
 
 
-@pytest.mark.parametrize("scenario", ["dust", "delayed", "miss"])
+@pytest.mark.parametrize("scenario", ["dust", "delayed", "miss", "failed"])
 async def test_pair_unwind_unsafe_or_uncertain_freezes_entries_and_alerts_once(
     live_settings, db, chain, venue, scenario
 ):
@@ -1868,6 +1881,7 @@ async def test_geoblock_denied_or_unclear_before_authentication(
 
 
 async def test_allowlist_unverified_fails_before_authentication(live_settings, db, chain, venue):
+    live_settings.polymarket_verified_eoa = ""
     live = LivePolymarketAdapter(
         live_settings, db, public_client=PublicData(), wallet_chain=chain[0]
     )
@@ -2124,7 +2138,7 @@ async def test_live_buy_sell_uses_ledger_specific_id_approvals_and_balance_type(
     spenders = {EXCHANGES[market.settlement_route]}
     if version == "v1" and neg:
         spenders.add(NEG_RISK_ADAPTER)
-    assert chain[1].allowances == {(PUSD, s): 4_724_200 for s in spenders}
+    assert chain[1].allowances == {(PUSD, s): MAX_UINT256 for s in spenders}
     assert chain[1].operators == {(ledger(market.settlement_route), s) for s in spenders}
 
 

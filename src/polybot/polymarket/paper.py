@@ -1,6 +1,8 @@
 """Public market data only. All fills and settlement stay in the paper ledger."""
 
+import asyncio
 from decimal import Decimal
+from time import monotonic
 
 from polybot.models import (
     MarketCandidate,
@@ -29,6 +31,17 @@ from polybot.polymarket.wallet_chain import confirm_paper_withdrawal, request_wi
 class PaperPolymarketAdapter(PolymarketAdapter):
     mode = TradingMode.PAPER
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._markouts: set[asyncio.Task] = set()
+
+    async def _stop_streams(self) -> None:
+        tasks = list(self._markouts)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await super()._stop_streams()
+
     async def connect(self) -> None:
         await super().connect()
         if (await self.db.get_engine_state())["state"] == "stopped":
@@ -56,6 +69,8 @@ class PaperPolymarketAdapter(PolymarketAdapter):
         action_request_id: str | None = None,
     ) -> WithdrawalRecord:
         self._assert_mode()
+        if self.mode == TradingMode.SHADOW:
+            raise PermissionError("Shadow trading does not move funds")
         return await request_withdrawal(
             self.db,
             self.mode,
@@ -69,11 +84,13 @@ class PaperPolymarketAdapter(PolymarketAdapter):
 
     async def confirm_withdrawal(self, withdrawal_id: str) -> bool:
         self._assert_mode()
+        if self.mode == TradingMode.SHADOW:
+            raise PermissionError("Shadow trading does not move funds")
         return await confirm_paper_withdrawal(self.db, withdrawal_id)
 
     async def get_balances(self) -> WalletBalances:
         account = await self.db.get_account(self.mode)
-        return WalletBalances(wallet_address="paper", pusd=account["cash_usd"])
+        return WalletBalances(wallet_address=self.mode.value, pusd=account["cash_usd"])
 
     async def _submit(
         self,
@@ -99,6 +116,8 @@ class PaperPolymarketAdapter(PolymarketAdapter):
         for level in levels:
             if level.price_dec > limit if buy else level.price_dec < limit:
                 break
+            if resting and self.mode == TradingMode.SHADOW and level.price_dec == limit:
+                break  # A touch alone does not establish that the queue ahead traded out.
             if not resting and order.post_only:
                 await save_order(self.db.conn, order, "rejected", "post_only_would_cross")
                 return
@@ -127,8 +146,41 @@ class PaperPolymarketAdapter(PolymarketAdapter):
                 current_bid=book.best_bid or 0,
                 slippage=slippage,
             )
+            if self.mode == TradingMode.SHADOW:
+                stamp = utc_now().isoformat()
+                price = notional / qty
+                await self.db.conn.execute(
+                    """INSERT INTO order_markouts
+                       (order_id,market_id,fill_price,mid_at_fill,recorded_at) VALUES (?,?,?,?,?)""",
+                    (order.id, order.market_id, float(price), book.mid_price, stamp),
+                )
+                task = asyncio.create_task(self._record_markouts(order, price, stamp))
+                self._markouts.add(task)
+                task.add_done_callback(self._markouts.discard)
         status = "filled" if qty == remaining else ("partial" if order.filled_size else "open")
         await save_order(self.db.conn, order, status)
+
+    async def _record_markouts(self, order: OrderRecord, price: Decimal, stamp: str) -> None:
+        start = monotonic()
+        for seconds in (10, 60, 300):
+            await asyncio.sleep(max(0, start + seconds - monotonic()))
+            try:
+                book = await self.get_order_book(order.token_id)
+                if book.spread is None or not is_fresh(book, self.settings.max_book_age_ms):
+                    continue
+                mid = book.mid_price
+                bps = (decimal(mid) / price - 1) * (10000 if order.side == "BUY" else -10000)
+                async with self.db.write_tx() as conn:
+                    await conn.execute(
+                        f"""UPDATE order_markouts SET mid_{seconds}s=?,
+                            markout_60s_bps=COALESCE(?,markout_60s_bps)
+                            WHERE order_id=? AND recorded_at=?""",
+                        (mid, float(bps) if seconds == 60 else None, order.id, stamp),
+                    )
+            except Exception:
+                await self.db.log_event(
+                    "WARNING", "polymarket", f"Missing {seconds}s shadow markout.", mode=self.mode
+                )
 
     async def reconcile(self) -> None:
         self._assert_mode()
@@ -179,7 +231,9 @@ class PaperPolymarketAdapter(PolymarketAdapter):
             await save_order(conn, order, "cancelled")
             return True
 
-    async def cancel_owned_orders(self, *, order_ids: set[str] | None = None) -> dict[str, list[str]]:
+    async def cancel_owned_orders(
+        self, *, order_ids: set[str] | None = None
+    ) -> dict[str, list[str]]:
         cancelled = []
         async with self._lock, self.db.write_tx() as conn:
             for row in await self.db.list_orders(self.mode, statuses=CANCELLABLE, limit=-1):

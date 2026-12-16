@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import secrets
 import stat
 import time
@@ -17,7 +18,11 @@ from weakref import WeakValueDictionary
 from eth_abi import encode
 from eth_account import Account
 from eth_account.signers.local import LocalAccount
+from polymarket import AsyncSecureClient
+from polymarket._internal.actions.relayer.poll import fetch_gasless_transaction
+from polymarket._internal.environment import PRODUCTION_CONFIG
 from polymarket.calls import (
+    MAX_UINT256,
     TransactionCall,
     erc20_approval_call,
     erc20_transfer_call,
@@ -31,6 +36,7 @@ from web3.middleware import ExtraDataToPOAMiddleware
 from polybot.config import Settings
 from polybot.db import Database
 from polybot.models import (
+    ConnectionMode,
     OrderSide,
     SettlementRoute,
     TradingMode,
@@ -38,6 +44,12 @@ from polybot.models import (
     WalletType,
     WithdrawalRecord,
     utc_now,
+)
+from polybot.polymarket.account import (
+    account_wallet_type,
+    checked_address,
+    session_account,
+    sponsorship_key,
 )
 from polybot.polymarket.book import Number, decimal
 from polybot.polymarket.execution import pending_cash, spendable_profit
@@ -64,6 +76,8 @@ NEG_RISK_CTF_ADAPTER = "0xadA2005600Dec949baf300f4C6120000bDB6eAab"
 EXCHANGE_V3 = "0xe3333700cA9d93003F00f0F71f8515005F6c00Aa"
 POSITION_MANAGER = "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF"
 ROUTER = "0x12121212006e4CD160D18e3f00711DA5c3372600"
+PERPS_DEPOSIT = PRODUCTION_CONFIG.perps_deposit_contract
+AUTO_REDEEMER = PRODUCTION_CONFIG.auto_redeem_operator
 
 EXCHANGES = {
     SettlementRoute.V1_STANDARD: CTF_EXCHANGE_V2,
@@ -76,6 +90,21 @@ ADAPTERS = {
     SettlementRoute.V2_EXCHANGE_V3: ROUTER,
 }
 TOKENS = {"pUSD": PUSD, "USDC.e": USDCE}
+# SDK 0.24 omits both V1 NegRiskAdapter permissions. Never approve an arbitrary remote target.
+PUSD_SPENDERS = (*EXCHANGES.values(), *ADAPTERS.values(), NEG_RISK_ADAPTER, PERPS_DEPOSIT)
+OPERATORS = {
+    CTF: (
+        CTF_EXCHANGE_V2,
+        NEG_RISK_CTF_EXCHANGE,
+        CTF_ADAPTER,
+        NEG_RISK_CTF_ADAPTER,
+        AUTO_REDEEMER,
+        PRODUCTION_CONFIG.binary_module,
+        PRODUCTION_CONFIG.neg_risk_module,
+        NEG_RISK_ADAPTER,
+    ),
+    POSITION_MANAGER: (ROUTER, EXCHANGE_V3, AUTO_REDEEMER),
+}
 CONTRACTS = {
     *TOKENS.values(),
     USDC,
@@ -86,8 +115,17 @@ CONTRACTS = {
     POSITION_MANAGER,
     *EXCHANGES.values(),
     *ADAPTERS.values(),
+    *PUSD_SPENDERS,
+    *OPERATORS[CTF],
 }
 SCALE = 1_000_000
+
+
+def trading_approval_targets(*, include_perps: bool = False) -> tuple[tuple[str, str], ...]:
+    return (
+        *((PUSD, s) for s in PUSD_SPENDERS if include_perps or s != PERPS_DEPOSIT),
+        *((token, s) for token, operators in OPERATORS.items() for s in operators),
+    )
 
 
 def _password(settings: Settings, password: str | None) -> str:
@@ -261,11 +299,13 @@ async def request_withdrawal(
     checks: dict | None = None,
     ttl_minutes: int = 5,
 ) -> WithdrawalRecord:
-    if mode == TradingMode.LIVE:
+    if TradingMode(mode).uses_real_funds:
         holder = Web3.to_checksum_address(holder)
         if not int(holder, 16):
             raise ValueError("Invalid source wallet")
     validate_destination(destination, holder)
+    if mode == TradingMode.SHADOW:
+        raise PermissionError("Shadow trading does not move funds")
     if token_symbol not in TOKENS or (mode == TradingMode.PAPER and token_symbol != "pUSD"):
         raise ValueError("Unsupported withdrawal token")
     units = raw_units(amount)
@@ -281,7 +321,12 @@ async def request_withdrawal(
         token_address=TOKENS[token_symbol],
         amount_raw=str(units),
         amount_usd=float(decimal(amount)),
-        checks={**(checks or {}), "chain_id": CHAIN_ID, "source": holder, "arriving_token": token_symbol},
+        checks={
+            **(checks or {}),
+            "chain_id": CHAIN_ID,
+            "source": holder,
+            "arriving_token": token_symbol,
+        },
         expires_at=utc_now() + timedelta(minutes=ttl_minutes),
     )
     review.checks["review_hash"] = _review_hash(
@@ -425,16 +470,46 @@ def _web3(url: str) -> AsyncWeb3:
     return client
 
 
-def holder_address(settings: Settings, signer: str) -> str:
-    configured = settings.polymarket_funder_address.strip()
-    if not Web3.is_address(configured) or int(configured, 16) == 0:
-        raise ValueError("Configure a non-zero POLYMARKET_FUNDER_ADDRESS")
-    holder = Web3.to_checksum_address(configured)
-    if holder in CONTRACTS or (configured != configured.lower() and holder != configured):
+def configured_holder(settings: Settings) -> str:
+    configured = settings.holder_address.strip() or settings.polymarket_funder_address.strip()
+    holder = checked_address(configured)
+    if holder in CONTRACTS or (
+        settings.polymarket_funder_address
+        and checked_address(settings.polymarket_funder_address.strip()) != holder
+    ):
         raise ValueError("Invalid funding holder address")
-    if (settings.polymarket_wallet_type == WalletType.EOA) != (holder.lower() == signer.lower()):
-        raise PermissionError("Signer and funding holder do not match the configured wallet type")
     return holder
+
+
+async def _fresh_rpc(providers: Sequence[AsyncWeb3], read=None):
+    for provider in providers:
+        try:
+            async with asyncio.timeout(9):
+                eth = provider.eth
+                if await eth.chain_id == CHAIN_ID:
+                    block = await eth.get_block("latest")
+                    if -15 <= time.time() - block["timestamp"] <= 90:
+                        return eth if read is None else await read(eth, block)
+        except Exception:
+            continue
+    raise RuntimeError("No fresh Polygon mainnet RPC available")
+
+
+async def verify_deployment(
+    settings: Settings,
+    holder: str,
+    wallet_type: WalletType,
+    *,
+    providers=None,
+) -> None:
+    nodes = providers if providers is not None else [_web3(url) for url in settings.rpc_urls]
+    try:
+        code = await _fresh_rpc(nodes, lambda eth, _: eth.get_code(holder))
+        if bool(code) != (wallet_type != WalletType.EOA):
+            raise PermissionError("Unverified or undeployed funding wallet")
+    finally:
+        if providers is None:
+            await asyncio.gather(*(node.provider.disconnect() for node in nodes))
 
 
 class WalletChain:
@@ -448,13 +523,21 @@ class WalletChain:
         *,
         providers: Sequence[AsyncWeb3] | None = None,
     ):
-        if settings.trading_mode != TradingMode.LIVE:
+        self.mode = TradingMode(settings.trading_mode)
+        if not self.mode.uses_real_funds:
             raise PermissionError("Polygon sending requires live mode")
         self.settings, self.db, self.account = settings, db, account
         self.signer = Web3.to_checksum_address(account.address)
-        self.holder = holder_address(settings, self.signer)
-        self.wallet_type = settings.polymarket_wallet_type
-        self.lock = _locks.setdefault((CHAIN_ID, self.signer), asyncio.Lock())
+        self.connection_mode = ConnectionMode(settings.connection_mode)
+        self.holder = configured_holder(settings)
+        self.wallet_type = account_wallet_type(settings, self.holder, self.signer)
+        if (
+            self.connection_mode == ConnectionMode.SESSION_KEY
+            and session_account(settings).address != self.signer
+        ):
+            raise PermissionError("Session signer mismatch")
+        self._owner: AsyncSecureClient | None = None
+        self.lock = _locks.setdefault((CHAIN_ID, self.holder), asyncio.Lock())
         self._providers = (
             list(providers) if providers is not None else [_web3(url) for url in settings.rpc_urls]
         )
@@ -468,42 +551,63 @@ class WalletChain:
 
     def _check_live(self) -> None:
         if (
-            self.settings.trading_mode != TradingMode.LIVE
-            or self.wallet_type != self.settings.polymarket_wallet_type
-            or self.holder != holder_address(self.settings, self.signer)
+            self.settings.trading_mode != self.mode
+            or self.settings.connection_mode != self.connection_mode
+            or self.holder != configured_holder(self.settings)
+            or self.wallet_type != account_wallet_type(self.settings, self.holder, self.signer)
         ):
             raise PermissionError("Wallet or trading mode changed")
 
     def require_sender(self) -> None:
         self._check_live()
-        if self.wallet_type != WalletType.EOA or self.signer != self.holder:
+        if self.connection_mode == ConnectionMode.SESSION_KEY:
+            raise PermissionError("CLOB session signers cannot move funds or modify approvals")
+        if self.wallet_type == WalletType.EOA:
+            if self.settings.polymarket_verified_eoa.lower() != self.holder.lower():
+                raise PermissionError("Allowlisted EOA required for Polygon sends")
+        elif not self.gas_sponsored:
             raise PermissionError(
                 "Manual holder action required. Proxy and Safe sends need a relayer."
             )
 
+    @property
+    def gas_sponsored(self) -> bool:
+        return (
+            self._owner is not None
+            and self._owner.signer.lower() == self.signer.lower()
+            and self._owner.wallet.lower() == self.holder.lower()
+            and self._owner.wallet_type.lower() == self.wallet_type
+            and self.connection_mode
+            in (
+                ConnectionMode.RELAYER_ACCOUNT,
+                ConnectionMode.BUILDER_BOT,
+                ConnectionMode.LEGACY_SMART_WALLET,
+            )
+        )
+
+    def bind_sponsor(self, client: AsyncSecureClient) -> None:
+        self._check_live()
+        if not sponsorship_key(self.settings, self.signer):
+            raise PermissionError("Owner sponsorship credentials required")
+        self._owner = client
+        if not self.gas_sponsored:
+            self._owner = None
+            raise PermissionError("Sponsor client identity mismatch")
+
     async def close(self) -> None:
+        self._owner = None
         if self._owned:
             await asyncio.gather(*(provider.provider.disconnect() for provider in self._providers))
 
     async def _rpc(self, read=None):
         self._check_live()
-        for provider in self._providers:
-            try:
-                async with asyncio.timeout(9):
-                    eth = provider.eth
-                    if await eth.chain_id == CHAIN_ID:
-                        block = await eth.get_block("latest")
-                        if -15 <= time.time() - block["timestamp"] <= 90:
-                            return eth if read is None else await read(eth, block)
-            except Exception:
-                continue
-        raise RuntimeError("No fresh Polygon mainnet RPC available")
+        return await _fresh_rpc(self._providers, read)
 
     async def verify_holder(self) -> None:
-        eth = await self._rpc()
-        has_code = bool(await eth.get_code(self.holder))
-        if has_code != (self.wallet_type != WalletType.EOA):
-            raise PermissionError("Unverified or undeployed funding wallet")
+        self._check_live()
+        await verify_deployment(
+            self.settings, self.holder, self.wallet_type, providers=self._providers
+        )
 
     async def read_uint(
         self,
@@ -553,18 +657,19 @@ class WalletChain:
 
     async def _journal(self, tx_id: str) -> dict | None:
         rows = await self.db.conn.execute_fetchall(
-            """SELECT * FROM chain_tx_journal WHERE id=? AND mode='live' AND chain_id=?
+            """SELECT * FROM chain_tx_journal WHERE id=? AND mode=? AND chain_id=?
                AND LOWER(signer_address)=LOWER(?)""",
-            (tx_id, CHAIN_ID, self.signer),
+            (tx_id, self.mode, CHAIN_ID, self.signer),
         )
         return dict(rows[0]) if rows else None
 
     async def _active(self) -> list[dict]:
         rows = await self.db.conn.execute_fetchall(
-            """SELECT * FROM chain_tx_journal WHERE mode='live' AND chain_id=?
-               AND LOWER(signer_address)=LOWER(?) AND status NOT IN ('finalized','reverted')
+            """SELECT * FROM chain_tx_journal WHERE mode IN ('live','canary') AND chain_id=?
+               AND (LOWER(signer_address)=LOWER(?) OR json_extract(metadata_json,'$.holder')=?)
+               AND status NOT IN ('finalized','reverted')
                ORDER BY nonce""",
-            (CHAIN_ID, self.signer),
+            (CHAIN_ID, self.signer, self.holder),
         )
         return [dict(r) for r in rows]
 
@@ -618,8 +723,64 @@ class WalletChain:
 
     async def _check_send_state(self) -> None:
         self.require_sender()
+        if await self.db.get_runtime_setting("trading_mode", self.mode) != self.mode:
+            raise PermissionError("Trading mode changed. Polygon sends are disabled.")
         if (await self.db.get_engine_state())["state"] == "stopped":
             raise PermissionError("Engine stopped. Polygon sends are disabled.")
+
+    async def _relay(self, kind: str, tx_id: str, meta: dict) -> None:
+        """Use only typed owner operations. Never replay a possibly submitted wallet batch."""
+        owner = self._owner
+        try:
+            if kind == "approve":
+                handle = await owner.approve_erc20(
+                    token_address=meta["to"],
+                    spender_address=meta["spender"],
+                    amount=meta["amount"],
+                )
+            elif kind == "operator":
+                handle = await owner.approve_erc1155_for_all(
+                    token_address=meta["to"],
+                    operator_address=meta["operator"],
+                    approved=meta["approved"],
+                )
+            elif kind == "merge":
+                handle = await owner.merge_positions(
+                    condition_id=meta["condition_id"], amount=meta["expected_units"]
+                )
+            elif kind == "redeem":
+                if meta["route"] == SettlementRoute.V2_EXCHANGE_V3:
+                    (position_id,) = meta["expected_positions"]
+                    handle = await owner.redeem_positions(position_id=position_id)
+                else:
+                    handle = await owner.redeem_positions(condition_id=meta["condition_id"])
+            elif kind == "withdrawal":
+                handle = await owner.transfer_erc20(
+                    token_address=meta["receive_token"],
+                    recipient_address=meta["recipient"],
+                    amount=meta["expected_units"],
+                )
+            else:
+                raise ValueError("Unsupported relayed operation")
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", handle.transaction_id):
+                raise ValueError("Missing relayer transaction ID")
+            meta["relayer_id"] = handle.transaction_id
+            await self.db.update_chain_tx(tx_id, status="relayed", metadata=meta)
+            result = await handle.wait()
+            await self._relay_confirmed(tx_id, meta, result)
+        except Exception:
+            raise RuntimeError(
+                "Relayed transaction requires reconciliation before retrying"
+            ) from None
+
+    async def _relay_confirmed(self, tx_id: str, meta: dict, result) -> None:
+        if result.transaction_id != meta["relayer_id"] or not re.fullmatch(
+            r"0x[0-9a-fA-F]{64}", result.transaction_hash or ""
+        ):
+            raise RuntimeError("Unverified relayer confirmation")
+        await self.db.update_chain_tx(
+            tx_id, status="submitted", tx_hash=result.transaction_hash.lower()
+        )
 
     async def _send_locked(
         self, kind: str, tx_id: str, call: TransactionCall, metadata: dict
@@ -630,33 +791,42 @@ class WalletChain:
         if await self._journal(tx_id):
             raise RuntimeError("Duplicate Polygon intent. Reconcile prior transaction.")
         eth = await self._rpc()
-        tx = await self._envelope(eth, call)
+        if self.gas_sponsored:
+            if await self._active():
+                raise RuntimeError("Relayed transaction pending or requires review")
+            tx = None
+        else:
+            tx = await self._envelope(eth, call)
         metadata = metadata | {
             "to": call.to,
             "holder": self.holder,
+            "relayed": tx is None,
             "data_hash": Web3.to_hex(Web3.keccak(hexstr=call.data)),
         }
         await self.db.record_chain_tx(
             tx_id=tx_id,
-            mode=TradingMode.LIVE,
+            mode=self.mode,
             kind=kind,
             signer_address=self.signer,
-            nonce=tx["nonce"],
+            nonce=tx["nonce"] if tx else None,
             status="pending",
             metadata=metadata,
         )
         await self._check_send_state()
-        signed = self.account.sign_transaction(tx)
-        raw = bytes(signed.raw_transaction)
-        tx_hash = Web3.to_hex(Web3.keccak(raw))
-        if tx_hash != Web3.to_hex(signed.hash):
-            raise RuntimeError("Invalid transaction fingerprint")
-        if not await self.db.update_chain_tx(
-            tx_id, status="signed", tx_hash=tx_hash, raw_signed_hex=Web3.to_hex(raw)
-        ):
-            raise RuntimeError("Failed to persist signed transaction")
+        if tx is None:
+            await self._relay(kind, tx_id, metadata)
+        else:
+            signed = self.account.sign_transaction(tx)
+            raw = bytes(signed.raw_transaction)
+            tx_hash = Web3.to_hex(Web3.keccak(raw))
+            if tx_hash != Web3.to_hex(signed.hash):
+                raise RuntimeError("Invalid transaction fingerprint")
+            if not await self.db.update_chain_tx(
+                tx_id, status="signed", tx_hash=tx_hash, raw_signed_hex=Web3.to_hex(raw)
+            ):
+                raise RuntimeError("Failed to persist signed transaction")
+            await self._broadcast(eth, await self._journal(tx_id))
         row = await self._journal(tx_id)
-        await self._broadcast(eth, row)
         try:
             async with asyncio.timeout(45):
                 while True:
@@ -669,6 +839,8 @@ class WalletChain:
 
     async def _broadcast(self, eth: AsyncEth, row: dict) -> None:
         await self._check_send_state()
+        if self.wallet_type != WalletType.EOA:
+            raise PermissionError("Direct broadcast requires an allowlisted EOA")
         raw = bytes.fromhex(row["raw_signed_hex"][2:])
         if Web3.to_hex(Web3.keccak(raw)) != row["tx_hash"]:
             await self._review(row, "Journal fingerprint mismatch")
@@ -682,17 +854,18 @@ class WalletChain:
         now = utc_now().isoformat()
         async with self.db.write_tx() as conn:
             await conn.execute(
-                "UPDATE chain_tx_journal SET status='submitted',updated_at=? WHERE id=? AND mode='live'",
-                (now, row["id"]),
+                "UPDATE chain_tx_journal SET status='submitted',updated_at=? WHERE id=? AND mode=?",
+                (now, row["id"], self.mode),
             )
             if row["kind"] == "withdrawal":
                 await conn.execute(
                     """UPDATE withdrawals SET status='sent',tx_hash=?,nonce=?
-                       WHERE id=? AND mode='live' AND status='sending'""",
+                       WHERE id=? AND mode=? AND status='sending'""",
                     (
                         row["tx_hash"],
                         row["nonce"],
                         json.loads(row["metadata_json"])["withdrawal_id"],
+                        self.mode,
                     ),
                 )
 
@@ -714,13 +887,28 @@ class WalletChain:
         if (
             block["hash"] != receipt["blockHash"]
             or Web3.to_hex(receipt["transactionHash"]) != row["tx_hash"]
-            or receipt["from"].lower() != self.signer.lower()
-            or receipt["to"].lower() != meta["to"].lower()
+            or not meta.get("relayed")
+            and (
+                receipt["from"].lower() != self.signer.lower()
+                or receipt["to"].lower() != meta["to"].lower()
+            )
             or self.holder != meta["holder"]
             or receipt["status"] not in (0, 1)
         ):
             await self._review(row, "Noncanonical receipt or unexpected holder")
         success = receipt["status"] == 1
+        if success and meta.get("relayed") and row["kind"] in ("approve", "operator"):
+            erc20 = row["kind"] == "approve"
+            actual = await self.read_uint(
+                meta["to"],
+                "allowance(address,address)" if erc20 else "isApprovedForAll(address,address)",
+                self.holder,
+                meta["spender" if erc20 else "operator"],
+                eth=eth,
+                block=receipt["blockNumber"],
+            )
+            if actual != meta["amount" if erc20 else "approved"]:
+                await self._review(row, "Relayed permission was not applied")
         if success and row["kind"] in ("merge", "redeem"):
             # A losing redemption emits no pUSD Transfer. Verify consumption on the ledger too.
             for token, remaining in meta["expected_positions"].items():
@@ -755,21 +943,27 @@ class WalletChain:
         async with self.db.write_tx() as conn:
             cur = await conn.execute(
                 """UPDATE chain_tx_journal SET status=?,metadata_json=?,updated_at=?
-                   WHERE id=? AND mode='live' AND status IN ('signed','submitted')""",
-                ("finalized" if success else "reverted", json.dumps(meta), now, row["id"]),
+                   WHERE id=? AND mode=? AND status IN ('signed','submitted')""",
+                (
+                    "finalized" if success else "reverted",
+                    json.dumps(meta),
+                    now,
+                    row["id"],
+                    self.mode,
+                ),
             )
             if cur.rowcount != 1:
                 raise RuntimeError("Polygon receipt already processed")
             if success and row["kind"] in ("wrap", "unwrap"):
                 await conn.execute(
-                    "UPDATE accounts SET cash_usd=?,updated_at=? WHERE mode='live'",
-                    (meta["pusd_units"] / SCALE, now),
+                    "UPDATE accounts SET cash_usd=?,updated_at=? WHERE mode=?",
+                    (meta["pusd_units"] / SCALE, now, self.mode),
                 )
             if row["kind"] == "withdrawal":
                 wid = meta["withdrawal_id"]
                 await conn.execute(
                     """UPDATE withdrawals SET status=?, tx_hash=?,nonce=?,completed_at=?,error=?
-                       WHERE id=? AND mode='live' AND status IN ('sending','sent')""",
+                       WHERE id=? AND mode=? AND status IN ('sending','sent')""",
                     (
                         "sent" if success else "failed",
                         row["tx_hash"],
@@ -777,12 +971,13 @@ class WalletChain:
                         None if success else now,
                         None if success else "reverted",
                         wid,
+                        self.mode,
                     ),
                 )
                 if success:
                     withdrawal = await self.db.get_withdrawal(wid)
                     if (
-                        withdrawal["mode"] != "live"
+                        withdrawal["mode"] != self.mode
                         or withdrawal["destination_address"] != meta["recipient"]
                         or withdrawal["token_address"] != meta["receive_token"]
                         or int(withdrawal["amount_raw"]) != meta["expected_units"]
@@ -792,7 +987,7 @@ class WalletChain:
             if success and row["kind"] in ("merge", "redeem"):
                 from polybot.polymarket.redemption import book_settlement
 
-                await book_settlement(self.db, TradingMode.LIVE, row["kind"], meta)
+                await book_settlement(self.db, self.mode, row["kind"], meta)
         if not success:
             raise RuntimeError("Polygon transaction reverted")
         return receipt
@@ -803,7 +998,28 @@ class WalletChain:
         async with self.lock:
             eth = await self._rpc()
             for row in await self._active():
+                if row["mode"] != self.mode or row["signer_address"].lower() != self.signer.lower():
+                    raise RuntimeError("Another account or mode has a pending Polygon transaction")
                 self.require_sender()
+                meta = json.loads(row["metadata_json"])
+                if meta.get("relayed"):
+                    if not self.gas_sponsored or meta["holder"] != self.holder:
+                        raise PermissionError("Original owner sponsorship required")
+                    if row["status"] == "relayed":
+                        result = await fetch_gasless_transaction(
+                            self._owner._ctx.relayer, transaction_id=meta["relayer_id"]
+                        )
+                        if result.state in ("STATE_INVALID", "STATE_FAILED"):
+                            await self._review(row, "Relayer reported failure")
+                        if result.state != "STATE_CONFIRMED":
+                            raise RuntimeError("Relayed transaction still pending")
+                        await self._relay_confirmed(row["id"], meta, result)
+                        row = await self._journal(row["id"])
+                    if row["status"] != "submitted" or not row["tx_hash"]:
+                        await self._review(row, "Unverified relayer submission")
+                    if await self._receipt(eth, row, recovering=True) is None:
+                        raise RuntimeError("Relayed transaction pending finality")
+                    continue
                 if (
                     row["status"] not in ("signed", "submitted")
                     or not row["tx_hash"]
@@ -833,7 +1049,7 @@ class WalletChain:
             if self.wallet_type == WalletType.EOA:
                 await self._next_nonce(eth)
             stranded = await self.db.conn.execute_fetchall(
-                "SELECT id FROM withdrawals WHERE mode='live' AND status IN ('sending','sent')"
+                "SELECT id FROM withdrawals WHERE mode IN ('live','canary') AND status IN ('sending','sent')"
             )
             if stranded:
                 raise RuntimeError("Unjournaled withdrawal requires review")
@@ -850,7 +1066,7 @@ class WalletChain:
         self.require_sender()
         return await request_withdrawal(
             self.db,
-            TradingMode.LIVE,
+            self.mode,
             self.holder,
             amount,
             destination,
@@ -868,7 +1084,7 @@ class WalletChain:
         )
         if not await verify_password_async(password, verifier):
             raise PermissionError("Dashboard password re-entry required")
-        if not await claim_withdrawal(self.db, withdrawal_id, TradingMode.LIVE):
+        if not await claim_withdrawal(self.db, withdrawal_id, self.mode):
             return False
         await self.send_claimed_withdrawal(withdrawal_id)
         return True
@@ -882,9 +1098,9 @@ class WalletChain:
                 row = await self.db.get_withdrawal(withdrawal_id)
                 if not row or row["status"] != "sending" or await self._journal(tx_id):
                     raise ValueError("Withdrawal was not claimed or already journaled")
-                units = validate_withdrawal(row, TradingMode.LIVE, self.holder)
+                units = validate_withdrawal(row, self.mode, self.holder)
                 if row["action_request_id"] and units > SCALE * await spendable_profit(
-                    self.db, TradingMode.LIVE, exclude_withdrawal=withdrawal_id
+                    self.db, self.mode, exclude_withdrawal=withdrawal_id
                 ):
                     raise ValueError("Profit is no longer available")
                 token, destination = row["token_address"], row["destination_address"]
@@ -892,10 +1108,10 @@ class WalletChain:
                 if await eth.get_code(destination):
                     raise ValueError("Contract withdrawals require manual review")
                 reserved = await pending_cash(
-                    self.db, TradingMode.LIVE, row["token_symbol"], exclude_withdrawal=withdrawal_id
+                    self.db, self.mode, row["token_symbol"], exclude_withdrawal=withdrawal_id
                 )
                 balance = await self.balance(token, eth=eth)
-                if token == USDCE and units > balance:
+                if token == USDCE and units > balance and self.wallet_type == WalletType.EOA:
                     await self._convert_locked(
                         Decimal(units - balance) / SCALE, f"wd_{withdrawal_id}", wrap=False
                     )
@@ -919,31 +1135,42 @@ class WalletChain:
                 # Once journaled, even a transport failure can mean funds moved.
                 if not await self._journal(tx_id):
                     await self.db.update_withdrawal_state(
-                        withdrawal_id, "failed", error="preflight_failed",
-                        completed_at=utc_now(), expected="sending", mode=TradingMode.LIVE,
+                        withdrawal_id,
+                        "failed",
+                        error="preflight_failed",
+                        completed_at=utc_now(),
+                        expected="sending",
+                        mode=self.mode,
                     )
                 raise
 
     async def _allowance(self, token: str, spender: str, units: int, permitted: bool) -> None:
-        if not 0 < units < 2**256 - 1 or (token, spender) not in {
-            (USDCE, COLLATERAL_ONRAMP),
-            (PUSD, COLLATERAL_OFFRAMP),
-            *((PUSD, s) for s in (*EXCHANGES.values(), NEG_RISK_ADAPTER)),
-        }:
+        trading = token == PUSD and spender in PUSD_SPENDERS
+        if (
+            not 0 < units <= MAX_UINT256
+            or not trading
+            and (token, spender)
+            not in {
+                (USDCE, COLLATERAL_ONRAMP),
+                (PUSD, COLLATERAL_OFFRAMP),
+            }
+        ):
             raise ValueError("Invalid approval target or amount")
+        # Maximum-only pUSD trading allowances. Keep unrelated on/off-ramp grants bounded.
+        target = MAX_UINT256 if trading else units
 
         async def current() -> int:
             return await self.read_uint(token, "allowance(address,address)", self.holder, spender)
 
         existing = await current()
-        if existing >= units:
+        if existing >= target:
             return
         if not permitted:
-            raise PermissionError("Bounded collateral approval required")
+            raise PermissionError("Explicit collateral approval required")
         self.require_sender()
-        if units > await self.balance(token):
+        if not trading and units > await self.balance(token):
             raise ValueError("Approval exceeds collateral balance")
-        for amount in (0, units) if existing else (units,):
+        for amount in (0, target) if existing and not trading else (target,):
             call = erc20_approval_call(token_address=token, spender=spender, amount=amount)
             await self._send_locked(
                 "approve", uuid4().hex, call, dict(spender=spender, amount=amount)
@@ -959,6 +1186,13 @@ class WalletChain:
         ):
             raise ValueError("Unexpected operator")
         token = ledger(route)
+        await self._set_operator(token, operator, permitted, approved=approved)
+
+    async def _set_operator(
+        self, token: str, operator: str, permitted: bool, *, approved: bool = True
+    ) -> None:
+        if operator not in OPERATORS.get(token, ()):
+            raise ValueError("Unexpected operator")
 
         async def current() -> int:
             return await self.read_uint(
@@ -981,6 +1215,37 @@ class WalletChain:
         if await current() != int(approved):
             raise RuntimeError("Unexpected ledger approval after transaction")
 
+    async def missing_trading_approvals(
+        self, *, include_perps: bool = False
+    ) -> list[tuple[str, str]]:
+        missing = []
+        for token, target in trading_approval_targets(include_perps=include_perps):
+            erc20 = token == PUSD
+            actual = await self.read_uint(
+                token,
+                "allowance(address,address)" if erc20 else "isApprovedForAll(address,address)",
+                self.holder,
+                target,
+            )
+            if actual != (MAX_UINT256 if erc20 else 1):
+                missing.append((token, target))
+        return missing
+
+    async def setup_trading_approvals(self, *, include_perps: bool = False) -> None:
+        """Explicit owner setup only. Normal order preparation checks its own route."""
+        self.require_sender()
+        if not (
+            self.settings.polymarket_allow_approvals
+            and self.settings.polymarket_allow_operator_approvals
+        ):
+            raise PermissionError("Explicit ERC-20 and ERC-1155 permissions required")
+        async with self.lock:
+            for token, target in trading_approval_targets(include_perps=include_perps):
+                if token == PUSD:
+                    await self._allowance(token, target, MAX_UINT256, True)
+                else:
+                    await self._set_operator(token, target, True)
+
     async def ensure_trading_approval(
         self,
         route: SettlementRoute,
@@ -996,7 +1261,7 @@ class WalletChain:
             spenders.append(NEG_RISK_ADAPTER)
         async with self.lock:
             if OrderSide(side) == OrderSide.BUY:
-                total = max(decimal(required_usd), await pending_cash(self.db, TradingMode.LIVE))
+                total = max(decimal(required_usd), await pending_cash(self.db, self.mode))
                 if total * SCALE > await self.balance(PUSD):
                     raise ValueError("Insufficient collateral for outstanding reservations")
             for spender in spenders:
@@ -1032,6 +1297,8 @@ class WalletChain:
 
     async def _convert_locked(self, amount: Number, request_id: str, *, wrap: bool) -> dict:
         self.require_sender()
+        if self.wallet_type != WalletType.EOA:
+            raise PermissionError("Use the bridge for smart wallet funding")
         units = raw_units(amount)
         action, source, target, ramp = (
             ("wrap", USDCE, PUSD, COLLATERAL_ONRAMP)
@@ -1041,7 +1308,7 @@ class WalletChain:
         tx_id = f"{action}:{request_id}"
         if not request_id or await self._journal(tx_id):
             raise RuntimeError("Duplicate or empty collateral request")
-        reserved = await pending_cash(self.db, TradingMode.LIVE, "USDC.e" if wrap else "pUSD")
+        reserved = await pending_cash(self.db, self.mode, "USDC.e" if wrap else "pUSD")
         if units + reserved * SCALE > await self.balance(source):
             raise ValueError("Insufficient unreserved collateral")
         eth = await self._rpc()

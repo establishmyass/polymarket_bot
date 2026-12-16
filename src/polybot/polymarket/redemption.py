@@ -125,7 +125,12 @@ async def settle(
     allow_operator_approvals: bool = False,
 ) -> Decimal:
     validate_identity(market)
-    if (mode == TradingMode.LIVE) != (wallet is not None) or wallet and wallet.db is not db:
+    mode = TradingMode(mode)
+    if (
+        mode.uses_real_funds != (wallet is not None)
+        or wallet
+        and (wallet.db is not db or wallet.mode != mode)
+    ):
         raise PermissionError("Settlement mode mismatch")
     if kind == "redeem":
         if (
@@ -137,6 +142,7 @@ async def settle(
     elif (
         kind != "merge"
         or market.is_augmented_placeholder
+        or market.is_other_or_placeholder
         or market.resolution_status in ("settled", "resolved")
     ):
         raise ValueError("Cannot merge these positions")

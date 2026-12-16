@@ -5,7 +5,6 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from uuid import uuid4
 
-import httpx
 from polymarket import AsyncPublicClient
 
 from polybot.config import Settings
@@ -19,22 +18,12 @@ from polybot.models import (
     TradingMode,
     WalletBalances,
 )
+from polybot.polymarket.account import check_geoblock as check_geoblock
 from polybot.polymarket.book import Number, quote_complementary_pair
 from polybot.polymarket.discovery import asset_id, candidate, discover_markets, validate_tradable
-from polybot.polymarket.execution import order_intent
+from polybot.polymarket.execution import ACTIVE, order_intent
+from polybot.polymarket.resolution import apply_uma_states, label_decisions
 from polybot.polymarket.streams import BookCache
-
-
-async def check_geoblock() -> None:
-    try:
-        async with httpx.AsyncClient(timeout=8, follow_redirects=False) as http:
-            response = await http.get("https://polymarket.com/api/geoblock")
-            response.raise_for_status()
-            data = response.json()
-    except (httpx.HTTPError, ValueError):
-        raise RuntimeError("Geographic eligibility check unavailable") from None
-    if not isinstance(data, dict) or data.get("blocked") is not False:
-        raise PermissionError("Geographic eligibility denied or unverified")
 
 
 class PolymarketAdapter(ABC):
@@ -44,12 +33,16 @@ class PolymarketAdapter(ABC):
         self, settings: Settings, db: Database, *, public_client: AsyncPublicClient | None = None
     ):
         self.settings, self.db = settings, db
+        mode = TradingMode(settings.trading_mode)
+        if mode.uses_real_funds == self.mode.uses_real_funds:
+            self.mode = mode
         self._assert_mode()
         self.public = public_client or AsyncPublicClient()
         self._owns_public = public_client is None
         self.books = BookCache(self.public, settings.max_book_age_ms)
         self._lock = asyncio.Lock()
-        self._streams: list[asyncio.Task] = []
+        self._book_task: asyncio.Task | None = None
+        self._labels: asyncio.Task | None = None
         self._closing = False
 
     def _assert_mode(self) -> None:
@@ -59,32 +52,56 @@ class PolymarketAdapter(ABC):
     async def connect(self) -> None:
         self._assert_mode()
         await self.db.get_engine_state()
+        if hasattr(self.public, "subscribe"):
+            await self.start_streams([])
+        if self._labels is None and hasattr(self.public, "get_token_references"):
+            self._labels = asyncio.create_task(self._label_loop())
+
+    async def _label_loop(self) -> None:
+        while not self._closing:
+            try:
+                await label_decisions(self.db, self.public)
+            except Exception:
+                await self.db.log_event(
+                    "WARNING", "polymarket", "Could not refresh resolution labels.", mode=self.mode
+                )
+            await asyncio.sleep(self.settings.wallet_sync_interval_seconds)
 
     async def discover_markets(self, limit: int | None = None) -> list[MarketCandidate]:
-        return await discover_markets(
+        markets = await discover_markets(
             self.public, self.settings.max_markets_per_scan if limit is None else limit
         )
+        await apply_uma_states(self.db, markets)
+        markets = [market for market in markets if market.accepting_orders]
+        if hasattr(self.public, "subscribe"):
+            await self.start_streams(markets)
+        return markets
 
     async def get_market(self, market_id: str) -> MarketCandidate:
         raw = await self.public.get_market(id=market_id)
         if raw.id != market_id:
             raise ValueError("market_identity_changed")
-        return await candidate(self.public, raw, {})
+        market = await candidate(self.public, raw, {})
+        await apply_uma_states(self.db, [market])
+        return market
 
     async def get_order_book(self, token_id: str, *, fresh: bool = False) -> OrderBookSnapshot:
         return await self.books.get_order_book(token_id, fresh=fresh)
 
     async def start_streams(self, markets: Sequence[MarketCandidate]) -> None:
         self._assert_mode()
-        await self._stop_streams()
-        if markets:
-            self._streams.append(asyncio.create_task(self.books.watch(markets)))
+        positions = await self.db.list_positions(self.mode, status="open")
+        orders = await self.db.list_orders(self.mode, statuses=ACTIVE, limit=-1)
+        self.books.set_markets(markets, [r["token_id"] for r in positions + orders])
+        if not self._closing and (self._book_task is None or self._book_task.done()):
+            self._book_task = asyncio.create_task(self.books.watch())
 
     async def _stop_streams(self) -> None:
-        for task in self._streams:
+        tasks = [task for task in (self._book_task, self._labels) if task]
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*self._streams, return_exceptions=True)
-        self._streams.clear()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._book_task = self._labels = None
         self.books.disconnect()
 
     async def place_order(
@@ -136,7 +153,7 @@ class PolymarketAdapter(ABC):
     ) -> tuple[OrderRecord, OrderRecord]:
         self._assert_mode()
         validate_tradable(market)
-        if self.mode == TradingMode.LIVE and not self.settings.enable_live_arb:
+        if self.mode.uses_real_funds and not self.settings.enable_live_arb:
             raise PermissionError("Live arbitrage disabled")
         async with self._lock:
             if self._closing:
@@ -196,7 +213,9 @@ class PolymarketAdapter(ABC):
     async def cancel_order(self, order_id: str) -> bool: ...
 
     @abstractmethod
-    async def cancel_owned_orders(self, *, order_ids: set[str] | None = None) -> dict[str, list[str]]: ...
+    async def cancel_owned_orders(
+        self, *, order_ids: set[str] | None = None
+    ) -> dict[str, list[str]]: ...
 
     async def stop(self) -> dict[str, list[str]]:
         self._assert_mode()
