@@ -554,6 +554,13 @@ def test_init_wallet_cannot_print_a_private_key(tmp_path: Path) -> None:
     assert run.returncode == 2 and "unrecognized arguments" in run.stderr and not (tmp_path / "w.json").exists()
 
 
+def test_builder_wallet_cli_never_offers_the_signer_as_the_funder(tmp_path: Path) -> None:
+    env = {"DATA_DIR": str(tmp_path / "data"), "CONNECTION_MODE": "builder_bot"}
+    run = run_cli("init-wallet", cwd=tmp_path, env=env)
+    assert run.returncode == 0
+    assert "OWNER_ADDRESS=" in run.stdout and "POLYMARKET_FUNDER_ADDRESS=" not in run.stdout
+
+
 async def test_cli_account_status_and_evaluate(tmp_path: Path) -> None:
     env = {"DATA_DIR": str(tmp_path / "data")}
     status = run_cli("account-status", "--offline", "--json", cwd=tmp_path, env=env)

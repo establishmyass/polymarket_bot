@@ -28,6 +28,7 @@ from polybot.db import Database
 from polybot.models import (
     AccountReadiness,
     ComponentHealth,
+    ConnectionMode,
     DoctorReport,
     PromotionGateReport,
     TradingMode,
@@ -166,7 +167,12 @@ def cmd_init_wallet(settings: Settings, args: argparse.Namespace) -> int:
     print(f"Address: {address}")
     print(f"         {_groups(address)}")
     print("Put these in .env, then restart:")
-    print(f"  WALLET_KEYSTORE_PATH={keystore}\n  WALLET_PASSWORD_FILE={password_file}\n  POLYMARKET_FUNDER_ADDRESS={address}")
+    print(f"  WALLET_KEYSTORE_PATH={keystore}\n  WALLET_PASSWORD_FILE={password_file}")
+    if settings.connection_mode in (ConnectionMode.ALLOWLISTED_EOA, ConnectionMode.OBSERVE) and settings.polymarket_wallet_type == "eoa":
+        print(f"  POLYMARKET_FUNDER_ADDRESS={address}")
+    else:
+        print(f"  OWNER_ADDRESS={address}")
+        print("Use only the separately verified smart wallet holder for funding.")
     print("Back up both files. Anyone with both can spend from this wallet.")
     return 0
 
@@ -235,7 +241,7 @@ def cmd_init_session_signer(settings: Settings) -> int:
 
 
 async def _account_status(settings: Settings, *, offline: bool) -> AccountReadiness:
-    from polybot.models import ConnectionMode, GeoblockMode
+    from polybot.models import GeoblockMode
     from polybot.polymarket.account import API_OPEN, classify_geoblock, inspect_account
     from polybot.web.account import fallback_readiness, signer_address, stored_grant
     from polybot.web.api import probe
@@ -256,6 +262,7 @@ async def _account_status(settings: Settings, *, offline: bool) -> AccountReadin
                 )
                 readiness.geoblock_mode = inspected.geoblock_mode
                 readiness.country_code = inspected.country_code
+                readiness.region_code = inspected.region_code
                 readiness.wallet_type = inspected.wallet_type or readiness.wallet_type
                 if inspected.session_grant is not None:
                     readiness.session_grant = inspected.session_grant
@@ -515,6 +522,7 @@ def _files_check(settings: Settings) -> list[ComponentHealth]:
 
 def _live_check(settings: Settings) -> ComponentHealth:
     from polybot.strategy.health import live_configuration_issues
+    from polybot.web.account import wallet_type
 
     live = settings.trading_mode.uses_real_funds
     holder = (settings.holder_address or settings.polymarket_funder_address).strip()
@@ -523,7 +531,7 @@ def _live_check(settings: Settings) -> ComponentHealth:
         return _check(
             "Live trading keys",
             True,
-            f"{settings.connection_mode.value} ({settings.polymarket_wallet_type.value}) holder {holder}",
+            f"{settings.connection_mode.value} ({(wallet_type(settings) or settings.polymarket_wallet_type).value}) holder {holder}",
         )
     if not live:
         return _check(

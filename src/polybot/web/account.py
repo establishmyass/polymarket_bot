@@ -248,6 +248,7 @@ def fallback_readiness(
     return AccountReadiness(
         connection_mode=mode, wallet_type=kind, holder_address=holder, signer_address=signer,
         geoblock_mode=geo, country_code=country,
+        region_code=str((probe or {}).get("region") or ""),
         can_buy=can_sell and geo in API_OPEN, can_sell=can_sell, can_merge=owner,
         can_redeem=owner, can_withdraw=owner, gas_sponsored=sponsored,
         session_grant=grant if mode == CM.SESSION_KEY else None, blocking_reasons=blocking, warnings=warnings,

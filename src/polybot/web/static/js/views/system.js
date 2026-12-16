@@ -271,7 +271,7 @@ export function system(root) {
     connections(wallet, s, "Wallet", {
       default_withdraw_address: "Default withdrawal address",
       polymarket_funder_address: "Funding holder address", polymarket_verified_eoa: "Independently verified EOA address",
-      polymarket_allow_approvals: "Allow bounded token approvals",
+      polymarket_allow_approvals: "Allow maximum pUSD trading approvals and amount-limited conversions",
       polymarket_allow_operator_approvals: "Allow operator approvals for all positions on this ledger",
     });
     wallet.append(h("p.dim.hint", {}, "Change funding and approvals in paper mode. Verify eligibility independently before entering an EOA address."),

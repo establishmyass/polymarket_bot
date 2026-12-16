@@ -191,6 +191,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
         if geographic:
             geo = await check_geoblock(monitor=True)
             self.readiness.country_code = geo.country_code
+            self.readiness.region_code = geo.region_code
             self.readiness.geoblock_mode = geo.geoblock_mode
             self.readiness.warnings = geo.warnings
             await self._session_evidence(refresh=True)
@@ -264,7 +265,7 @@ class LivePolymarketAdapter(PolymarketAdapter):
             await self._eligibility(geographic=False)
             if sponsor:
                 wallet.bind_sponsor(self._client)
-            self.readiness.gas_sponsored = wallet.gas_sponsored
+            self.readiness.gas_sponsored = wallet.gas_sponsored or mode == ConnectionMode.SESSION_KEY
             await self._sync_or_block()
             await super().connect()
             self._poll = asyncio.create_task(self._monitor())

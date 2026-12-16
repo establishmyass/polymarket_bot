@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 import json
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import httpx
 from eth_account import Account
@@ -105,7 +105,9 @@ async def check_geoblock(*, monitor: bool = False) -> AccountReadiness:
     mode = classify_geoblock(data)
     if mode == GeoblockMode.UNKNOWN or (not monitor and mode not in API_OPEN):
         raise PermissionError("Geographic eligibility denied or unverified")
-    result = AccountReadiness(geoblock_mode=mode, country_code=data["country"].upper())
+    result = AccountReadiness(
+        geoblock_mode=mode, country_code=data["country"].upper(), region_code=data.get("region") or "",
+    )
     if result.country_code == "MT":
         result.warnings.append("Malta has a sports-only frontend restriction.")
     return result
@@ -214,9 +216,9 @@ def _owner_identity(owner: AsyncSecureClient) -> tuple[str, str]:
 
 
 def validate_session_grant(
-    grant: SessionGrantEvidence, *, holder: str, signer: str, owner: str
+    grant: SessionGrantEvidence, *, holder: str, signer: str, owner: str, now: datetime | None = None,
 ) -> None:
-    now = utc_now()
+    now = now or utc_now()
     verified, expiry = grant.verified_at, grant.valid_until
     if (
         checked_address(grant.holder_address) != holder

@@ -1748,6 +1748,7 @@ async def test_health_go_live_checklist_wallet_sync_and_manual_close_while_stopp
 
             geo = await diag.test_connection("geoblock")
             assert not geo.ok and geo.metadata["geoblock_mode"] == "close_only"
+            assert "Close-only (GB)" in geo.detail
 
             # Go-live fails if approvals are incomplete
             not_ready = await diag.evaluate_go_live_checklist(

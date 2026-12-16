@@ -48,6 +48,8 @@ Open **Wallet → Trading account** to connect a Polymarket V2 account without e
 
 Save the holder and owner addresses, then choose **Verify existing grant**. Use only a trusted server and a secure connection. The server uses the temporary owner key in memory to query the owner registry. Creating a new grant requires matching Relayer or Builder credentials. SDK 0.24 sets a fixed 4,315-hour term. Reverify any grant recorded by a prerelease build. For a Relayer account, save the account and choose **Verify holder** to check the deployment without signing.
 
+**Approvals are off by default.** Enabling trading approvals permits the maximum pUSD allowance for the approved exchange or adapter. Collateral conversions use amount-limited allowances. Operator approval covers every position on the selected ledger. Session signers cannot grant approvals. Perpetuals permissions require a separate opt-in.
+
 ### Universal Bridge funding & Geoblock jurisdiction rules
 
 - **Universal Bridge** (**Wallet → Fund via Universal Bridge**): Queries Polymarket's Universal Bridge (`bridge.polymarket.com`) for supported multi-chain assets (EVM, Solana, Bitcoin, Tron) and generates verified deposit routes that deliver `pUSD` solely to the verified holder address (Polygon `pUSD` and `USDC.e` deposit directly to the holder with no bridge hop).

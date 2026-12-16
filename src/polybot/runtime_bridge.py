@@ -136,7 +136,7 @@ class PolymarketEngineAdapter:
       broadcast, or send CLOB heartbeats.
     - Paper/Shadow fills walk the normalized L2 orderbook in ``Decimal`` with exact non-linear
       ``FeeScheduleModel`` fees under a single ledger transaction.
-    - Canary and Live modes delegate execution, bounded approvals, reconciliation, heartbeats,
+    - Canary and Live modes delegate execution, trading approvals, reconciliation, heartbeats,
       and single-sender ``WalletChain`` custody to ``LivePolymarketAdapter``.
     """
 
@@ -210,7 +210,23 @@ class PolymarketEngineAdapter:
 
     async def get_account_readiness(self) -> AccountReadiness:
         if isinstance(self.raw, LivePolymarketAdapter):
-            return self.raw.readiness
+            profile = self.raw.readiness
+            reason = ""
+            if profile.can_buy and not self.raw.eligibility_verified:
+                reason = "eligibility_unverified"
+            if profile.connection_mode == ConnectionMode.SESSION_KEY:
+                try:
+                    await load_session_grant(
+                        self.db, holder=profile.holder_address, signer=profile.signer_address,
+                        owner=checked_address(self.settings.owner_address),
+                    )
+                except (ValueError, PermissionError):
+                    reason = "session_grant_unverified"
+            if reason:
+                return profile.model_copy(update={
+                    "can_buy": False, "blocking_reasons": [*profile.blocking_reasons, reason],
+                })
+            return profile
         if self._readiness_provider is not None:
             res = self._readiness_provider()
             if asyncio.iscoroutine(res):
@@ -719,7 +735,7 @@ class BotTrader:
     async def inspect_account_readiness(self) -> AccountReadiness:
         raw = self.adapter.raw
         if isinstance(raw, LivePolymarketAdapter):
-            return raw.readiness
+            return await self.adapter.get_account_readiness()
         settings = self.rt.settings
         grant = await stored_grant(self.rt.db, settings.holder_address, signer_address(settings))
         return fallback_readiness(settings, grant=grant, probe=self.rt.probes.get("geoblock"))

@@ -84,7 +84,7 @@ class FakeTrader:
 
     async def inspect_account_readiness(self) -> dict[str, Any] | None:
         if self.rt.settings.connection_mode == "allowlisted_eoa":
-            return {"connection_mode": "allowlisted_eoa", "geoblock_mode": "unrestricted",
+            return {"connection_mode": "allowlisted_eoa", "geoblock_mode": "unrestricted", "country_code": "CH", "holder_address": FUNDER,
                     "can_buy": True, "can_sell": True, "can_withdraw": True}
         return None
 

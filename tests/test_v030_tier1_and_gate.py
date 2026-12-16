@@ -13,6 +13,8 @@ from typing import Any
 import httpx
 import pytest
 from eth_utils import to_checksum_address
+from polymarket._internal.environment import PRODUCTION_CONFIG
+from polymarket._internal.wallet import derive_beacon_deposit_wallet_address
 
 from polybot.config import Settings
 from polybot.db import Database
@@ -1280,19 +1282,21 @@ async def test_replay_paired_brier_bootstrap_and_shadow_to_canary_promotion_gate
         assert "session_grant_expired" in gate_bad.blocking_reasons
 
         # 4. Green AccountReadiness + passing Shadow cohort UNLOCKS Canary & persists promotion_gate_runs!
+        owner = to_checksum_address("0x" + "33" * 20)
+        holder = derive_beacon_deposit_wallet_address(owner, PRODUCTION_CONFIG.wallet_derivation)
         green_readiness = AccountReadiness(
             connection_mode=ConnectionMode.SESSION_KEY,
-            holder_address=to_checksum_address("0x" + "11" * 20),
+            holder_address=holder,
             signer_address=to_checksum_address("0x" + "22" * 20),
             wallet_type=WalletType.DEPOSIT_WALLET,
             geoblock_mode=GeoblockMode.UNRESTRICTED,
-            country_code="NL",
+            country_code="CH",
             can_buy=True,
             can_sell=True,
             session_grant=SessionGrantEvidence(
-                holder_address=to_checksum_address("0x" + "11" * 20),
+                holder_address=holder,
                 signer_address=to_checksum_address("0x" + "22" * 20),
-                owner_address=to_checksum_address("0x" + "33" * 20),
+                owner_address=owner,
                 scopes=("CLOB",),
                 valid_until=NOW + timedelta(days=90),
                 verified_at=NOW,
@@ -1313,6 +1317,16 @@ async def test_replay_paired_brier_bootstrap_and_shadow_to_canary_promotion_gate
         )
         assert ok_canary is True, reasons_canary
         assert gate_ok.eligible_for_canary is True
+        for fault in ("holder", "country", "scope"):
+            invalid = green_readiness.model_copy(deep=True)
+            if fault == "holder":
+                invalid.holder_address = invalid.session_grant.holder_address = to_checksum_address("0x" + "11" * 20)
+            elif fault == "country":
+                invalid.country_code = "US"
+            else:
+                invalid.session_grant.scopes = ("CLOB", "ALL")
+            ok, _, _ = await may_increase_risk(db, settings, account_readiness=invalid, now=NOW)
+            assert not ok, fault
 
         # Verify persisted rows in promotion_gate_runs
         runs = await db.conn.execute_fetchall("SELECT * FROM promotion_gate_runs ORDER BY id ASC")

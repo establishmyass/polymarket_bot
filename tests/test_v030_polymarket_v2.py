@@ -445,7 +445,7 @@ async def reserve_canary(db, settings, shares=5, *, price=0.4, intent="test"):
     )
     async with db.write_tx():
         readiness = AccountReadiness(
-            connection_mode="allowlisted_eoa", geoblock_mode="unrestricted", can_buy=True, can_sell=True,
+            connection_mode="allowlisted_eoa", geoblock_mode="unrestricted", country_code="CH", can_buy=True, can_sell=True,
         )
         await reserve_orders(db, [order], market, settings, readiness=readiness)
     return order

@@ -18,6 +18,7 @@ from polybot.models import (
     ComponentHealth,
     ConnectionMode,
     DoctorReport,
+    GeoblockMode,
     PromotionGateReport,
     TradingMode,
     WalletBalances,
@@ -320,15 +321,13 @@ class HealthDiagnostics:
                     name="geoblock",
                     ok=api_open,
                     status="ok" if api_open else "blocked",
-                    detail=(
-                        f"Frontend close-only / API open ({country})"
-                        if blocked and api_open
-                        else (
-                            f"Region blocked ({country or 'unknown'})"
-                            if not api_open
-                            else f"Region allowed ({country or 'verified'})"
-                        )
-                    ),
+                    detail={
+                        GeoblockMode.UNRESTRICTED: f"Region allowed ({country})",
+                        GeoblockMode.FRONTEND_CLOSE_ONLY_API_OPEN: f"Frontend close-only / API open ({country})",
+                        GeoblockMode.CLOSE_ONLY: f"Close-only ({country}). New orders blocked.",
+                        GeoblockMode.FULLY_BLOCKED: f"Region fully blocked ({country})",
+                        GeoblockMode.UNKNOWN: "Region unverified. New orders blocked.",
+                    }[geo_mode],
                     metadata={
                         "blocked": blocked,
                         "country": country,

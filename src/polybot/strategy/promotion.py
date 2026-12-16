@@ -12,23 +12,23 @@ from polybot.models import (
     AccountReadiness,
     ConnectionMode,
     EngineStateName,
-    GeoblockMode,
     PromotionGateReport,
     TradingMode,
+    WalletType,
+)
+from polybot.polymarket.account import (
+    API_OPEN,
+    checked_address,
+    classify_geoblock,
+    validate_session_grant,
 )
 from polybot.replay.engine import ReplayEngine
 from polybot.strategy.quant import is_daily_loss_breached
 
-_API_PERMITTED_GEOBLOCK = frozenset(
-    {
-        GeoblockMode.UNRESTRICTED,
-        GeoblockMode.FRONTEND_CLOSE_ONLY_API_OPEN,
-    }
-)
-
 
 def _check_account_readiness(
     readiness: AccountReadiness | None,
+    settings: Settings,
     *,
     now: datetime,
 ) -> list[str]:
@@ -37,6 +37,11 @@ def _check_account_readiness(
         return ["account_readiness_unverified"]
 
     reasons: list[str] = []
+    if readiness.connection_mode != settings.connection_mode:
+        reasons.append("account_mode_mismatch")
+    holder = settings.holder_address or settings.polymarket_funder_address
+    if holder and readiness.holder_address.lower() != holder.lower():
+        reasons.append("account_holder_mismatch")
     if readiness.connection_mode == ConnectionMode.OBSERVE:
         reasons.append("observe_only")
     if not readiness.can_buy:
@@ -45,8 +50,11 @@ def _check_account_readiness(
         reasons.append("account_cannot_sell")
     if readiness.closed_only_account:
         reasons.append("account_closed_only")
-    if readiness.geoblock_mode not in _API_PERMITTED_GEOBLOCK:
-        reasons.append(f"geoblock_not_permitted:{readiness.geoblock_mode.value}")
+    geo = readiness.geoblock_mode
+    if geo in API_OPEN:
+        geo = classify_geoblock({"country": readiness.country_code, "region": readiness.region_code, "blocked": False})
+    if geo not in API_OPEN:
+        reasons.append(f"geoblock_not_permitted:{geo.value}")
 
     if readiness.connection_mode == ConnectionMode.SESSION_KEY or readiness.session_grant is not None:
         grant = readiness.session_grant
@@ -57,15 +65,21 @@ def _check_account_readiness(
                 reasons.append("session_grant_inactive")
             if tuple(s.upper() for s in grant.scopes) != ("CLOB",):
                 reasons.append("session_grant_missing_clob_scope")
-            if (
-                grant.withdraw_capable or readiness.can_withdraw
-                or grant.holder_address.lower() != readiness.holder_address.lower()
-                or grant.signer_address.lower() != readiness.signer_address.lower()
-                or not grant.verified_at or not grant.verified_at.tzinfo or grant.verified_at > now
-            ):
-                reasons.append("session_grant_unverified")
             if not grant.valid_until or not grant.valid_until.tzinfo or grant.valid_until <= now:
                 reasons.append("session_grant_expired")
+            if (
+                readiness.wallet_type != WalletType.DEPOSIT_WALLET
+                or readiness.can_withdraw or readiness.can_merge or readiness.can_redeem
+            ):
+                reasons.append("session_capability_mismatch")
+            try:
+                validate_session_grant(
+                    grant, holder=checked_address(readiness.holder_address),
+                    signer=checked_address(readiness.signer_address),
+                    owner=checked_address(settings.owner_address or grant.owner_address), now=now,
+                )
+            except (PermissionError, ValueError):
+                reasons.append("session_grant_unverified")
 
     for r in readiness.blocking_reasons:
         if r and r not in reasons:
@@ -155,9 +169,9 @@ async def evaluate_promotion_gate(
 
     # (a) Green AccountReadiness required for real-funds modes
     if require_account_readiness:
-        blocking.extend(_check_account_readiness(account_readiness, now=ts_now))
-        if account_readiness and settings.connection_mode != account_readiness.connection_mode:
-            blocking.append("account_mode_mismatch")
+        blocking.extend(_check_account_readiness(account_readiness, settings, now=ts_now))
+        if TradingMode(source_mode) != TradingMode.SHADOW:
+            blocking.append("shadow_evidence_required")
 
     # (b) Statistical Shadow -> Canary promotion gate
     if settings.enforce_shadow_promotion_gate:

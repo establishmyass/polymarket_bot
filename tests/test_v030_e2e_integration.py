@@ -1200,6 +1200,13 @@ async def test_e2e_shadow_to_canary_promotion_gate_and_5usd_cap(tmp_path: Path) 
         })
         assert res.status_code == 200
         assert (await client.post("/api/engine/resume", headers=csrf)).status_code == 200
+        await client.post("/api/control/pause", headers=csrf)
+        async with rt.db.write_tx() as conn:
+            await conn.execute("UPDATE session_grants SET registry_active=0")
+        assert (await client.post("/api/control/resume", headers=csrf)).status_code == 409
+        async with rt.db.write_tx() as conn:
+            await conn.execute("UPDATE session_grants SET registry_active=1")
+        assert (await client.post("/api/control/resume", headers=csrf)).status_code == 200
         await rt.db.update_account_balances("canary", cash_usd=75.0)
         result = await trader.engine.run_scan_once()
         assert result["reason"] == "canary_drawdown_breached"

@@ -139,6 +139,7 @@ class AccountReadiness(BasePolyModel):
     signer_address: str = ""
     geoblock_mode: GeoblockMode = GeoblockMode.UNKNOWN
     country_code: str = ""
+    region_code: str = ""
     closed_only_account: bool = False
     can_buy: bool = False
     can_sell: bool = False
