@@ -1377,6 +1377,7 @@ async def test_paper_preflight_never_authenticates_and_live_switch_checks_real_l
     live_settings, db, chain, venue, monkeypatch
 ):
     live_settings.trading_mode = TradingMode.PAPER
+    live_settings.enforce_shadow_promotion_gate = False
     live_settings.polymarket_verified_eoa = HOLDER
     live_settings.polymarket_private_key = SecretStr("fixture-key")
     rt = await Runtime.open(live_settings, db, build="offline")

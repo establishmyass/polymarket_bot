@@ -235,6 +235,8 @@ def cmd_init_session_signer(settings: Settings) -> int:
 
 
 async def _account_status(settings: Settings, *, offline: bool) -> AccountReadiness:
+    from polybot.models import ConnectionMode, GeoblockMode
+    from polybot.polymarket.account import API_OPEN, classify_geoblock, inspect_account
     from polybot.web.account import fallback_readiness, signer_address, stored_grant
     from polybot.web.api import probe
 
@@ -243,9 +245,39 @@ async def _account_status(settings: Settings, *, offline: bool) -> AccountReadin
         await db.connect()
         await _saved_settings(settings, db)
         grant = await stored_grant(db, settings.holder_address, signer_address(settings))
+        geo_probe = None if offline else await probe("geoblock", settings)
+        readiness = fallback_readiness(settings, grant=grant, probe=geo_probe)
+        if not offline and settings.connection_mode != ConnectionMode.OBSERVE:
+            try:
+                inspected = await inspect_account(
+                    settings,
+                    signer_address=signer_address(settings) or settings.owner_address,
+                    db=db,
+                )
+                readiness.geoblock_mode = inspected.geoblock_mode
+                readiness.country_code = inspected.country_code
+                readiness.wallet_type = inspected.wallet_type or readiness.wallet_type
+                if inspected.session_grant is not None:
+                    readiness.session_grant = inspected.session_grant
+                for reason in inspected.blocking_reasons:
+                    if reason not in readiness.blocking_reasons:
+                        readiness.blocking_reasons.append(reason)
+                for warning in inspected.warnings:
+                    if warning not in readiness.warnings:
+                        readiness.warnings.append(warning)
+                if inspected.geoblock_mode not in API_OPEN:
+                    readiness.can_buy = False
+            except Exception as exc:
+                readiness.warnings.append(f"On-chain inspection incomplete ({type(exc).__name__})")
+        elif geo_probe is not None and type(geo_probe.get("blocked")) is bool:
+            geo_mode = classify_geoblock(geo_probe)
+            if geo_mode != GeoblockMode.UNKNOWN:
+                readiness.geoblock_mode = geo_mode
+                if geo_mode not in API_OPEN:
+                    readiness.can_buy = False
+        return readiness
     finally:
         await db.close()
-    return fallback_readiness(settings, grant=grant, probe=None if offline else await probe("geoblock", settings))
 
 
 def cmd_account_status(settings: Settings, *, offline: bool, as_json: bool) -> int:
@@ -272,13 +304,20 @@ def cmd_account_status(settings: Settings, *, offline: bool, as_json: bool) -> i
 
 
 async def _evaluate(settings: Settings) -> PromotionGateReport:
-    from polybot.web.promotion import evaluate_gate
+    from polybot.strategy.promotion import evaluate_promotion_gate
 
     db = _reader(settings)
     try:
         await db.connect()
         await _saved_settings(settings, db)
-        return await evaluate_gate(db, settings)
+        return await evaluate_promotion_gate(
+            db,
+            settings,
+            target_mode=TradingMode.CANARY,
+            source_mode=TradingMode.SHADOW,
+            require_account_readiness=False,
+            persist=False,
+        )
     finally:
         await db.close()
 
@@ -445,7 +484,7 @@ def _password_check(settings: Settings) -> ComponentHealth:
     if not value:
         if settings.dashboard_password and settings.dashboard_password.get_secret_value().strip():
             return _check("Dashboard password", False, "only DASHBOARD_PASSWORD is set; store a hash instead (polybot hash-password)")
-        return _check("Dashboard password", False, "not set, so nobody can sign in; run ./setup.sh or polybot hash-password", fatal=settings.trading_mode == TradingMode.LIVE)
+        return _check("Dashboard password", False, "not set, so nobody can sign in; run ./setup.sh or polybot hash-password", fatal=settings.trading_mode.uses_real_funds)
     try:
         resolve_password_verifier(value, None)
     except ValueError as exc:
@@ -471,13 +510,22 @@ def _files_check(settings: Settings) -> list[ComponentHealth]:
 def _live_check(settings: Settings) -> ComponentHealth:
     from polybot.strategy.health import live_configuration_issues
 
-    live = settings.trading_mode == TradingMode.LIVE
-    funder = settings.polymarket_funder_address.strip()
+    live = settings.trading_mode.uses_real_funds
+    holder = (settings.holder_address or settings.polymarket_funder_address).strip()
     problems = live_configuration_issues(settings)
     if not problems:
-        return _check("Live trading keys", True, f"{settings.polymarket_wallet_type.value} wallet {funder}")
+        return _check(
+            "Live trading keys",
+            True,
+            f"{settings.connection_mode.value} ({settings.polymarket_wallet_type.value}) holder {holder}",
+        )
     if not live:
-        return _check("Live trading keys", True, f"not needed in paper mode ({'; '.join(problems)})", status="off")
+        return _check(
+            "Live trading keys",
+            True,
+            f"not needed in {settings.trading_mode.value} mode ({'; '.join(problems)})",
+            status="off",
+        )
     return _check("Live trading keys", False, "; ".join(problems), fatal=True)
 
 
@@ -500,7 +548,7 @@ async def _health_diag_checks(settings: Settings) -> list[ComponentHealth]:
 async def _network_checks(settings: Settings) -> list[ComponentHealth]:
     from polybot.web.api import probe
 
-    live = settings.trading_mode == TradingMode.LIVE
+    live = settings.trading_mode.uses_real_funds
     results = await asyncio.gather(*(probe(name, settings) for name in ("polygon_rpc", "polymarket", "geoblock")))
     return [_check(r["name"], r["state"] == "ok", f"{r['detail']} ({r['ms']} ms)", fatal=live) for r in results]
 

@@ -121,16 +121,17 @@ async def evaluate_promotion_gate(
     target_mode: TradingMode | str = TradingMode.CANARY,
     account_readiness: AccountReadiness | None = None,
     source_mode: TradingMode | str = TradingMode.SHADOW,
+    require_account_readiness: bool = True,
     persist: bool = True,
     now: datetime | None = None,
 ) -> PromotionGateReport:
     """Evaluate the unified Shadow -> $100 Canary (and Canary -> Live) promotion gate.
 
     - ``paper`` and ``shadow`` are always safe simulation modes.
-    - ``canary`` / ``live`` require green ``AccountReadiness`` and (when
-      ``settings.enforce_shadow_promotion_gate=True``) statistically beating market price
-      (``paired_brier_upper_95 < 0``), minimum resolved clusters & shadow days, and positive
-      cost-adjusted Shadow net PnL.
+    - ``canary`` / ``live`` require green ``AccountReadiness`` (unless ``require_account_readiness=False``
+      for offline statistical replay) and (when ``settings.enforce_shadow_promotion_gate=True``)
+      statistically beating market price (``paired_brier_upper_95 < 0``), minimum resolved
+      clusters & shadow days, and positive cost-adjusted Shadow net PnL.
     - ``live`` beyond ``canary`` additionally requires completed positive live Canary cycles.
     """
     ts_now = (now or datetime.now(UTC)).astimezone(UTC)
@@ -148,7 +149,8 @@ async def evaluate_promotion_gate(
     blocking: list[str] = []
 
     # (a) Green AccountReadiness required for real-funds modes
-    blocking.extend(_check_account_readiness(account_readiness, now=ts_now))
+    if require_account_readiness:
+        blocking.extend(_check_account_readiness(account_readiness, now=ts_now))
 
     # (b) Statistical Shadow -> Canary promotion gate
     if settings.enforce_shadow_promotion_gate:

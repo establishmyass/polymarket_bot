@@ -159,9 +159,30 @@ class ReplayEngine:
         ) as cur:
             markouts = [dict(r) for r in await cur.fetchall()]
 
-        return self.evaluate_records(
+        report, details = self.evaluate_records(
             decisions,
             positions=positions,
             markouts=markouts,
             now=now,
         )
+        if not positions and report.simulated_cycles == 0:
+            account = await db.get_account(mode_val)
+            llm_cost_usd = sum(float(d.get("estimated_cost_usd") or 0.0) for d in decisions)
+            acct_pnl = (
+                float(account["cash_usd"])
+                - float(account["initial_balance_usd"])
+                - float(account.get("net_flows_usd") or 0.0)
+                - llm_cost_usd
+            )
+            if abs(acct_pnl) > 1e-9:
+                report.shadow_net_pnl_usd = round(acct_pnl, 4)
+                details["shadow_net_pnl_usd"] = report.shadow_net_pnl_usd
+            async with db.conn.execute(
+                "SELECT COUNT(*) FROM scan_runs WHERE mode = ? AND finished_at IS NOT NULL AND error IS NULL",
+                (mode_val,),
+            ) as cur:
+                row = await cur.fetchone()
+                if row and int(row[0] or 0) > 0:
+                    report.simulated_cycles = int(row[0])
+                    details["simulated_cycles"] = report.simulated_cycles
+        return report, details

@@ -50,6 +50,7 @@ from polybot.strategy.filters import (
     evaluate_pre_llm_trigger_gate,
     rank_and_diversify_candidates,
 )
+from polybot.strategy.health import requires_direct_pol_gas
 from polybot.strategy.promotion import may_increase_risk
 from polybot.strategy.quant import (
     evaluate_directional_trade,
@@ -1553,7 +1554,12 @@ class BotEngine:
 
         # Low gas and profit prompt checks (disabled while STOPPED)
         if self.state != EngineStateName.STOPPED:
-            if self.mode == TradingMode.LIVE and balances.pol < self.settings.min_pol_gas:
+            readiness = await self._resolve_account_readiness()
+            if (
+                self.mode.uses_real_funds
+                and requires_direct_pol_gas(self.settings, balances, readiness)
+                and balances.pol < self.settings.min_pol_gas
+            ):
                 await self._raise_action_request(
                     kind=ActionRequestKind.ADD_GAS,
                     title=f"Low POL gas ({balances.pol:.2f} POL left)",

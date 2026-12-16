@@ -5,38 +5,67 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import time
 from collections.abc import Callable, Sequence
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 import httpx
-from polymarket import AsyncPublicClient
+from polymarket import AsyncPublicClient, AsyncSecureClient
+from pydantic import SecretStr
 
 from polybot.config import Settings
 from polybot.db import Database
 from polybot.llm.router import FallbackLLMRouter
 from polybot.models import (
+    AccountReadiness,
     ActionRequestRecord,
+    BridgeAssetInfo,
+    BridgeDepositInstructions,
     ComponentHealth,
+    ConnectionMode,
     EngineStateName,
     FeeScheduleModel,
+    GeoblockMode,
     MarketCandidate,
     OrderBookSnapshot,
     OrderRecord,
+    PromotionGateReport,
+    SessionGrantEvidence,
     TradingMode,
     WalletBalances,
+    WalletType,
+    utc_now,
 )
 from polybot.notify.telegram import TelegramBotClient
 from polybot.notify.webhook import WebhookNotifier
+from polybot.polymarket.account import (
+    API_OPEN,
+    _derived_type,
+    authorize_clob_session_key,
+    builder_code,
+    checked_address,
+    classify_geoblock,
+    load_session_grant,
+    provision_builder_deposit_wallet,
+    registry_grant,
+    save_session_grant,
+    session_account,
+)
 from polybot.polymarket.book import decimal, fee_usd, is_fresh, quantize_price
+from polybot.polymarket.bridge import PolymarketBridgeClient
 from polybot.polymarket.client import PolymarketAdapter
 from polybot.polymarket.discovery import asset_id
 from polybot.polymarket.execution import ACTIVE
 from polybot.polymarket.live import LivePolymarketAdapter
 from polybot.polymarket.paper import PaperPolymarketAdapter
+from polybot.polymarket.resolution import label_decisions
+from polybot.polymarket.rewards import refresh_rewards
+from polybot.polymarket.wallet_chain import load_wallet, verify_deployment
 from polybot.research.aggregator import ResearchAggregator
-from polybot.runtime_settings import RESEARCH_FIELDS, TELEGRAM_FIELDS
+from polybot.runtime_settings import RESEARCH_FIELDS, TELEGRAM_FIELDS, changes_for
 from polybot.strategy.engine import (
     BotEngine,
     CancelAllResult,
@@ -46,10 +75,47 @@ from polybot.strategy.engine import (
     WithdrawalExecutionResult,
     _parse_dt,
 )
-from polybot.strategy.health import HealthDiagnostics, live_configuration_issues
+from polybot.strategy.health import (
+    HealthDiagnostics,
+    live_configuration_issues,
+    requires_direct_pol_gas,
+)
+from polybot.strategy.promotion import (
+    evaluate_promotion_gate as eval_promotion_gate,
+)
+from polybot.strategy.promotion import (
+    may_increase_risk,
+)
+from polybot.web.account import (
+    grant_problem,
+    has,
+    new_session_key,
+    region,
+    signer_address,
+    stored_grant,
+    wallet_type,
+)
 from polybot.web.api import NotSent, Runtime, Trader, TradeRefused
 
 logger = logging.getLogger(__name__)
+
+LLM_RELOAD_FIELDS = frozenset(
+    {
+        "primary",
+        "fallback",
+        "tertiary",
+        "llm_timeout_seconds",
+        "oauth",
+        "enable_ensemble_panel",
+        "ensemble_min_agreement",
+        "market_blend_weight_ai",
+        "ensemble_extremize_alpha",
+        "tertiary_llm_provider",
+        "tertiary_llm_model",
+        "tertiary_llm_base_url",
+        "tertiary_llm_api_key",
+    }
+)
 
 
 def _health_state_from_component(comp: ComponentHealth) -> str:
@@ -69,12 +135,12 @@ class PolymarketEngineAdapter:
     """Adapts Stage 2A ``PolymarketAdapter`` to Stage 2B ``BotEngine``'s ``TradingAdapterProtocol``.
 
     Guarantees:
-    - Paper mode NEVER instantiates ``AsyncSecureClient``, deploys wallets, signs, broadcasts,
-      or sends CLOB heartbeats.
-    - Paper fills walk the normalized L2 orderbook in ``Decimal`` with exact non-linear
+    - Paper and Shadow modes NEVER instantiate ``AsyncSecureClient``, deploy wallets, sign,
+      broadcast, or send CLOB heartbeats.
+    - Paper/Shadow fills walk the normalized L2 orderbook in ``Decimal`` with exact non-linear
       ``FeeScheduleModel`` fees under a single ledger transaction.
-    - Live mode delegates execution, bounded approvals, reconciliation, heartbeats, and
-      single-sender ``WalletChain`` custody to ``LivePolymarketAdapter``.
+    - Canary and Live modes delegate execution, bounded approvals, reconciliation, heartbeats,
+      and single-sender ``WalletChain`` custody to ``LivePolymarketAdapter``.
     """
 
     def __init__(
@@ -83,10 +149,14 @@ class PolymarketEngineAdapter:
         *,
         settings: Settings,
         db: Database,
+        readiness_provider: Callable[[], Any] | None = None,
+        resolution_http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.raw = raw
         self.settings = settings
         self.db = db
+        self._readiness_provider = readiness_provider
+        self._resolution_http = resolution_http_client
         self._markets_by_id: dict[str, MarketCandidate] = {}
 
     @property
@@ -99,11 +169,86 @@ class PolymarketEngineAdapter:
     async def close(self) -> dict[str, list[str]]:
         return await self.raw.close()
 
+    async def start_streams(self, markets: Sequence[MarketCandidate] = ()) -> None:
+        """Start public MarketSpec (and live UserSpec) WebSocket streams when supported."""
+        if hasattr(self.raw.public, "subscribe"):
+            await self.raw.start_streams(markets)
+
+    async def update_watch_set(self, asset_ids: Sequence[str]) -> None:
+        """Refresh the BookCache WebSocket watch set with discovered, held, and open-order tokens."""
+        positions = await self.db.list_positions(self.mode, status="open")
+        orders = await self.db.list_orders(self.mode, statuses=ACTIVE, limit=-1)
+        combined = [
+            *asset_ids,
+            *(str(r["token_id"]) for r in positions if r.get("token_id")),
+            *(str(r["token_id"]) for r in orders if r.get("token_id")),
+        ]
+        self.raw.books.update_watch_set(combined)
+
+    async def refresh_rewards(self, markets: Sequence[MarketCandidate]) -> None:
+        """Refresh active Polymarket maker reward programs for discovered markets."""
+        if not markets:
+            return
+        if not (
+            hasattr(self.raw.public, "list_market_rewards")
+            or hasattr(self.raw.public, "list_current_rewards")
+        ):
+            return
+        try:
+            await refresh_rewards(self.raw.public, markets)
+        except Exception as exc:
+            logger.warning("Reward refresh skipped (%s)", type(exc).__name__)
+
     async def discover_markets(self, *, limit: int = 100) -> list[MarketCandidate]:
         markets = await self.raw.discover_markets(limit=limit)
+        await self.refresh_rewards(markets)
         for m in markets:
             self._markets_by_id[m.market_id] = m
+        if hasattr(self.raw.public, "subscribe"):
+            await self.start_streams(markets)
         return markets
+
+    async def get_market(self, market_id: str) -> MarketCandidate:
+        fetched = await self.raw.get_market(market_id)
+        self._markets_by_id[fetched.market_id] = fetched
+        return fetched
+
+    async def get_account_readiness(self) -> AccountReadiness:
+        if isinstance(self.raw, LivePolymarketAdapter):
+            return self.raw.readiness
+        if self._readiness_provider is not None:
+            res = self._readiness_provider()
+            if asyncio.iscoroutine(res):
+                res = await res
+            if isinstance(res, AccountReadiness):
+                return res
+        return AccountReadiness(connection_mode=self.settings.connection_mode)
+
+    async def sync_resolutions(self) -> int:
+        """Label resolved/disputed decisions via raw /v2/resolutions and refresh maker scoring."""
+        labeled = 0
+        if hasattr(self.raw.public, "get_token_references") or self._resolution_http is not None:
+            labeled = await label_decisions(
+                self.db,
+                self.raw.public,
+                http=self._resolution_http,
+            )
+        if isinstance(self.raw, LivePolymarketAdapter) and self.raw._client is not None:
+            try:
+                scores = await self.raw.maker_scoring()
+                if scores:
+                    async with self.db.write_tx() as conn:
+                        for ex_id, is_scoring in scores.items():
+                            await conn.execute(
+                                """UPDATE order_markouts SET is_scoring = ?
+                                   WHERE order_id IN (
+                                       SELECT id FROM orders WHERE mode = ? AND exchange_order_id = ?
+                                   )""",
+                                (int(is_scoring), self.mode.value, ex_id),
+                            )
+            except Exception as exc:
+                logger.warning("Maker scoring refresh skipped (%s)", type(exc).__name__)
+        return labeled
 
     async def get_orderbook(self, token_id: str) -> OrderBookSnapshot:
         book = await self.raw.get_order_book(token_id)
@@ -179,7 +324,7 @@ class PolymarketEngineAdapter:
         return all(o.status == "filled" for o in orders)
 
     async def reconcile_resting(self) -> None:
-        if self.mode == TradingMode.PAPER:
+        if not self.mode.uses_real_funds:
             await self.raw.reconcile()
 
     async def cancel_order(
@@ -212,9 +357,14 @@ class PolymarketEngineAdapter:
     async def get_wallet_balances(self) -> WalletBalances:
         if isinstance(self.raw, PaperPolymarketAdapter):
             account = await self.db.get_account(self.mode)
+            kind = wallet_type(self.settings) or self.settings.polymarket_wallet_type
             return WalletBalances(
-                wallet_address=self.settings.polymarket_funder_address or "paper",
-                wallet_type=self.settings.polymarket_wallet_type,
+                wallet_address=(
+                    self.settings.holder_address
+                    or self.settings.polymarket_funder_address
+                    or self.mode.value
+                ),
+                wallet_type=kind,
                 pusd=float(account["cash_usd"]),
                 usdce=0.0,
                 usdc_native=0.0,
@@ -249,9 +399,17 @@ class PolymarketEngineAdapter:
             return MergeResult(merged=False, reason="no_matched_shares")
         if (
             not yes_position.get("pair_id")
-            or any(yes_position[k] != no_position[k] for k in (
-                "market_id", "condition_id", "protocol_version", "settlement_route", "pair_id", "mode"
-            ))
+            or any(
+                yes_position[k] != no_position[k]
+                for k in (
+                    "market_id",
+                    "condition_id",
+                    "protocol_version",
+                    "settlement_route",
+                    "pair_id",
+                    "mode",
+                )
+            )
             or yes_position["mode"] != self.mode
         ):
             return MergeResult(merged=False, reason="pair_identity_mismatch")
@@ -279,6 +437,8 @@ class PolymarketEngineAdapter:
     ) -> WithdrawalExecutionResult:
         if withdrawal["mode"] != self.mode or withdrawal["status"] != "sending":
             raise NotSent("Withdrawal mode or status changed.")
+        if self.mode == TradingMode.SHADOW:
+            raise NotSent("Shadow mode does not execute withdrawals.")
         if self.mode == TradingMode.PAPER:
             return WithdrawalExecutionResult(status="confirmed")
         if not isinstance(self.raw, LivePolymarketAdapter):
@@ -303,6 +463,11 @@ class BotTrader:
         telegram_http_client: httpx.AsyncClient | None = None,
         webhook_http_client: httpx.AsyncClient | None = None,
         health_http_client: httpx.AsyncClient | None = None,
+        resolution_http_client: httpx.AsyncClient | None = None,
+        bridge_transport: httpx.AsyncBaseTransport | None = None,
+        owner_client_factory: Callable[..., Any] | None = None,
+        rpc_providers: Any | None = None,
+        live_adapter_factory: Callable[[TradingMode], LivePolymarketAdapter] | None = None,
         auto_start_loops: bool = True,
     ) -> None:
         self.rt = rt
@@ -314,6 +479,12 @@ class BotTrader:
         self._research_http = research_http_client
         self._telegram_http = telegram_http_client
         self._webhook_http = webhook_http_client
+        self._resolution_http = resolution_http_client
+        self._bridge_transport = bridge_transport
+        self._owner_client_factory = owner_client_factory
+        self._rpc_providers = rpc_providers
+        self._live_adapter_factory = live_adapter_factory
+
         self.llm_router = FallbackLLMRouter.from_settings(
             rt.settings,
             db=rt.db,
@@ -347,29 +518,43 @@ class BotTrader:
 
     def _new_engine(self) -> BotEngine:
         return BotEngine(
-            settings=self.rt.settings, db=self.rt.db, adapter=self.adapter,
-            llm_router=self.llm_router, researcher=self.researcher, hub=self.rt.hub,
-            inbox=self.inbox, alert_callback=self._dispatch_alert,
+            settings=self.rt.settings,
+            db=self.rt.db,
+            adapter=self.adapter,
+            llm_router=self.llm_router,
+            researcher=self.researcher,
+            hub=self.rt.hub,
+            inbox=self.inbox,
+            alert_callback=self._dispatch_alert,
         )
 
     def _build_adapter(self, mode: TradingMode) -> PolymarketEngineAdapter:
-        if mode == TradingMode.LIVE:
-            raw: PolymarketAdapter = LivePolymarketAdapter(
-                self.rt.settings,
-                self.rt.db,
-                public_client=self._public_client,
-                verified_eoa=self.rt.settings.polymarket_verified_eoa.strip() or None,
-                allow_approvals=self.rt.settings.polymarket_allow_approvals,
-                allow_operator_approvals=self.rt.settings.polymarket_allow_operator_approvals,
-                enable_heartbeat=self.rt.settings.polymarket_enable_heartbeat,
-            )
+        if mode.uses_real_funds:
+            if self._live_adapter_factory is not None:
+                raw: PolymarketAdapter = self._live_adapter_factory(mode)
+            else:
+                raw = LivePolymarketAdapter(
+                    self.rt.settings,
+                    self.rt.db,
+                    public_client=self._public_client,
+                    verified_eoa=self.rt.settings.polymarket_verified_eoa.strip() or None,
+                    allow_approvals=self.rt.settings.polymarket_allow_approvals,
+                    allow_operator_approvals=self.rt.settings.polymarket_allow_operator_approvals,
+                    enable_heartbeat=self.rt.settings.polymarket_enable_heartbeat,
+                )
         else:
             raw = PaperPolymarketAdapter(
                 self.rt.settings,
                 self.rt.db,
                 public_client=self._public_client,
             )
-        return PolymarketEngineAdapter(raw, settings=self.rt.settings, db=self.rt.db)
+        return PolymarketEngineAdapter(
+            raw,
+            settings=self.rt.settings,
+            db=self.rt.db,
+            readiness_provider=self.inspect_account_readiness,
+            resolution_http_client=self._resolution_http,
+        )
 
     async def _dispatch_alert(self, req: ActionRequestRecord) -> None:
         if self.telegram.is_configured:
@@ -446,7 +631,9 @@ class BotTrader:
             eng_row_state = "ok"
             eng_detail = f"Running in {self.engine.mode.value} mode ({loop_comp.detail})"
 
-        def probe_row(pid: str, label: str, fallback_detail: str, fallback_state: str = "unknown") -> dict[str, Any]:
+        def probe_row(
+            pid: str, label: str, fallback_detail: str, fallback_state: str = "unknown"
+        ) -> dict[str, Any]:
             if pid in self.rt.probes:
                 return self.rt.probes[pid]
             return {
@@ -494,7 +681,11 @@ class BotTrader:
                 "state": _health_state_from_component(res_comp),
                 "detail": res_comp.detail,
                 "ms": None,
-                "at": self.researcher.last_fetched_at.timestamp() if self.researcher.last_fetched_at else None,
+                "at": (
+                    self.researcher.last_fetched_at.timestamp()
+                    if self.researcher.last_fetched_at
+                    else None
+                ),
                 "testable": False,
             },
             {
@@ -521,6 +712,440 @@ class BotTrader:
             "testable": True,
         }
 
+    # --- V2 Account, Session Signer, Universal Bridge & Promotion Gate ---
+
+    def _probe_geoblock(self) -> tuple[GeoblockMode, str]:
+        geo_probe = self.rt.probes.get("geoblock")
+        if isinstance(geo_probe, dict) and type(geo_probe.get("blocked")) is bool:
+            classified = classify_geoblock(geo_probe)
+            if classified != GeoblockMode.UNKNOWN:
+                return classified, str(geo_probe.get("country") or "").upper()
+            return region(geo_probe)
+        return GeoblockMode.UNKNOWN, ""
+
+    async def inspect_account_readiness(self) -> AccountReadiness:
+        """Verified per-operation readiness across all 6 ConnectionMode types.
+
+        Never unlocks private keys or instantiates ``AsyncSecureClient`` in Paper/Shadow mode.
+        """
+        raw = self.adapter.raw
+        if isinstance(raw, LivePolymarketAdapter):
+            return raw.readiness
+
+        s = self.rt.settings
+        mode = s.connection_mode
+        geo_mode, country = self._probe_geoblock()
+        signer = signer_address(s)
+        holder = (s.holder_address or s.polymarket_funder_address).strip()
+        owner = s.owner_address.strip()
+        kind = wallet_type(s)
+        blocking: list[str] = []
+        warnings: list[str] = []
+        grant: SessionGrantEvidence | None = None
+
+        if mode == ConnectionMode.OBSERVE:
+            blocking.append("observe_only")
+            return AccountReadiness(
+                connection_mode=mode,
+                wallet_type=None,
+                holder_address=holder,
+                signer_address=signer,
+                geoblock_mode=geo_mode,
+                country_code=country,
+                blocking_reasons=blocking,
+                warnings=warnings,
+            )
+
+        if mode == ConnectionMode.SESSION_KEY:
+            kind = WalletType.DEPOSIT_WALLET
+            if holder and signer and owner:
+                try:
+                    grant = await load_session_grant(
+                        self.rt.db,
+                        holder=checked_address(holder),
+                        signer=checked_address(signer),
+                        owner=checked_address(owner),
+                    )
+                except (PermissionError, ValueError):
+                    grant = await stored_grant(self.rt.db, holder, signer)
+            elif holder and signer:
+                grant = await stored_grant(self.rt.db, holder, signer)
+
+            if not holder:
+                blocking.append("missing_holder_address")
+            if not owner:
+                blocking.append("missing_owner_address")
+            if not signer:
+                blocking.append("missing_session_signer")
+            if holder and owner:
+                try:
+                    if _derived_type(checked_address(owner), checked_address(holder)) != "DEPOSIT_WALLET":
+                        blocking.append("owner_holder_mismatch")
+                except ValueError:
+                    blocking.append("invalid_address")
+            if holder and signer:
+                try:
+                    if _derived_type(checked_address(signer), checked_address(holder)) is not None:
+                        blocking.append("signer_must_be_separate")
+                except ValueError:
+                    blocking.append("invalid_address")
+                prob = grant_problem(grant, holder, signer, utc_now())
+                if prob:
+                    blocking.append(prob)
+            if geo_mode not in API_OPEN:
+                blocking.append(geo_mode.value)
+            if country == "MT":
+                warnings.append("Malta has a sports-only frontend restriction.")
+            warnings.append(
+                "Merges and redemptions need the owner or a relayer key. A CLOB session cannot run them."
+            )
+            trade_ok = not blocking
+            sell_ok = not (set(blocking) - {GeoblockMode.CLOSE_ONLY.value}) and geo_mode != GeoblockMode.FULLY_BLOCKED
+            return AccountReadiness(
+                connection_mode=mode,
+                wallet_type=kind,
+                holder_address=holder,
+                signer_address=signer,
+                geoblock_mode=geo_mode,
+                country_code=country,
+                can_buy=trade_ok,
+                can_sell=sell_ok,
+                can_merge=False,
+                can_redeem=False,
+                can_withdraw=False,
+                gas_sponsored=True,
+                session_grant=grant,
+                blocking_reasons=blocking,
+                warnings=warnings,
+            )
+
+        if mode in (ConnectionMode.RELAYER_ACCOUNT, ConnectionMode.BUILDER_BOT):
+            kind = WalletType.DEPOSIT_WALLET
+            issues = live_configuration_issues(s)
+            blocking.extend(issues)
+            if geo_mode not in API_OPEN:
+                blocking.append(geo_mode.value)
+            ready = not blocking
+            sell_ok = not issues and geo_mode != GeoblockMode.FULLY_BLOCKED
+            effective_signer = owner or s.relayer_api_key_address or signer
+            return AccountReadiness(
+                connection_mode=mode,
+                wallet_type=kind,
+                holder_address=holder,
+                signer_address=effective_signer,
+                geoblock_mode=geo_mode,
+                country_code=country,
+                can_buy=ready,
+                can_sell=sell_ok,
+                can_merge=sell_ok,
+                can_redeem=sell_ok,
+                can_withdraw=sell_ok,
+                gas_sponsored=True,
+                blocking_reasons=blocking,
+                warnings=warnings,
+            )
+
+        # Legacy Smart Wallet or Allowlisted EOA
+        issues = live_configuration_issues(s)
+        blocking.extend(issues)
+        if geo_mode not in API_OPEN:
+            blocking.append(geo_mode.value)
+        has_sponsor = mode == ConnectionMode.LEGACY_SMART_WALLET and (
+            (has(s.relayer_api_key) and bool(s.relayer_api_key_address))
+            or all(has(getattr(s, f"builder_api_{k}")) for k in ("key", "secret", "passphrase"))
+        )
+        ready = not blocking
+        sell_ok = not issues and geo_mode != GeoblockMode.FULLY_BLOCKED
+        return AccountReadiness(
+            connection_mode=mode,
+            wallet_type=kind,
+            holder_address=holder,
+            signer_address=owner or holder,
+            geoblock_mode=geo_mode,
+            country_code=country,
+            can_buy=ready,
+            can_sell=sell_ok,
+            can_merge=sell_ok if (mode == ConnectionMode.ALLOWLISTED_EOA or has_sponsor) else False,
+            can_redeem=sell_ok if (mode == ConnectionMode.ALLOWLISTED_EOA or has_sponsor) else False,
+            can_withdraw=sell_ok if (mode == ConnectionMode.ALLOWLISTED_EOA or has_sponsor) else False,
+            gas_sponsored=has_sponsor or mode == ConnectionMode.LEGACY_SMART_WALLET,
+            blocking_reasons=blocking,
+            warnings=warnings,
+        )
+
+    async def generate_session_signer(self) -> dict[str, Any]:
+        """Generate or return the CLOB-only session signer (encrypted in runtime_secrets)."""
+        existing = signer_address(self.rt.settings)
+        if existing:
+            return {"address": checked_address(existing), "created": False}
+        key, address = new_session_key()
+        try:
+            updates = changes_for(self.rt.settings, {"session_private_key": key})
+        except ValueError as exc:
+            raise TradeRefused(str(exc)) from None
+        await self.rt.store.save(updates)
+        await self.settings_changed(updates)
+        return {"address": checked_address(address), "created": True}
+
+    async def _persist_verified_profile(
+        self,
+        *,
+        connection_mode: ConnectionMode,
+        holder: str,
+        signer: str,
+        owner: str,
+        wallet_kind: WalletType = WalletType.DEPOSIT_WALLET,
+    ) -> None:
+        stamp = utc_now().isoformat()
+        account_id = f"137:production:{holder.lower()}"
+        async with self.rt.db.write_tx() as conn:
+            await conn.execute(
+                """INSERT INTO account_profiles
+                   (account_id, environment, connection_mode, wallet_type, holder_address,
+                    signer_address, owner_address, builder_code, updated_at)
+                   VALUES (?, 'production', ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(account_id) DO UPDATE SET
+                     connection_mode = excluded.connection_mode,
+                     wallet_type = excluded.wallet_type,
+                     signer_address = excluded.signer_address,
+                     owner_address = excluded.owner_address,
+                     builder_code = excluded.builder_code,
+                     updated_at = excluded.updated_at""",
+                (
+                    account_id,
+                    connection_mode.value,
+                    wallet_kind.value,
+                    holder,
+                    signer,
+                    owner,
+                    builder_code(self.rt.settings.builder_code),
+                    stamp,
+                ),
+            )
+
+    async def verify_session_grant(
+        self, holder: str, signer: str, owner: str
+    ) -> SessionGrantEvidence | None:
+        """Verify an owner-authorized CLOB session grant (or return None to record unverified)."""
+        holder_addr = checked_address(holder)
+        signer_addr = checked_address(signer)
+        if holder_addr.lower() == signer_addr.lower():
+            raise TradeRefused("The session signer cannot be the Deposit Wallet holder.")
+        owner_raw = (owner or self.rt.settings.owner_address).strip()
+        if not owner_raw:
+            return None
+        owner_addr = checked_address(owner_raw)
+        if _derived_type(owner_addr, holder_addr) != "DEPOSIT_WALLET":
+            raise TradeRefused("The Deposit Wallet holder does not match that owner address.")
+        if _derived_type(signer_addr, holder_addr) is not None:
+            raise TradeRefused("The session signer must be separate from the Deposit Wallet owner.")
+
+        # 1. Existing verified production grant in DB
+        try:
+            return await load_session_grant(
+                self.rt.db, holder=holder_addr, signer=signer_addr, owner=owner_addr
+            )
+        except PermissionError:
+            pass
+
+        # 2. Active owner client on LivePolymarketAdapter
+        raw = self.adapter.raw
+        if isinstance(raw, LivePolymarketAdapter) and raw._owner_client is not None:
+            try:
+                grant = await registry_grant(raw._owner_client, signer_addr)
+                await save_session_grant(self.rt.db, grant)
+                return grant
+            except PermissionError as exc:
+                raise TradeRefused(str(exc)) from None
+
+        # 3. On-chain deployment + CLOB session probe (only when explicitly verifying)
+        if self.rt.settings.connection_mode == ConnectionMode.SESSION_KEY and has(
+            self.rt.settings.session_private_key
+        ):
+            try:
+                await verify_deployment(
+                    self.rt.settings,
+                    holder_addr,
+                    WalletType.DEPOSIT_WALLET,
+                    providers=self._rpc_providers,
+                )
+            except Exception as exc:
+                logger.warning("Deposit wallet deployment verification incomplete: %s", type(exc).__name__)
+                return None
+
+            client = None
+            try:
+                acct = session_account(self.rt.settings)
+                if acct.address.lower() != signer_addr.lower():
+                    raise TradeRefused("Configured session key does not match the signer address.")
+                factory = self._owner_client_factory or AsyncSecureClient.create
+                client = await factory(private_key="0x" + bytes(acct.key).hex(), wallet=holder_addr)
+                pages = client.list_wallet_open_orders(signer_addresses=[signer_addr])
+                page = await anext(aiter(pages))
+                if getattr(page, "limit_reached", False):
+                    return None
+                for o in page.items:
+                    if (
+                        o.maker_address.lower() != holder_addr.lower()
+                        or o.signer_address.lower() != signer_addr.lower()
+                    ):
+                        return None
+                now = utc_now()
+                grant = SessionGrantEvidence(
+                    holder_address=holder_addr,
+                    signer_address=signer_addr,
+                    owner_address=owner_addr,
+                    scopes=("CLOB",),
+                    valid_until=now + timedelta(days=30),
+                    verified_at=now,
+                    registry_active=True,
+                    withdraw_capable=False,
+                )
+                await save_session_grant(self.rt.db, grant)
+                return grant
+            except TradeRefused:
+                raise
+            except Exception as exc:
+                logger.warning("Session grant CLOB probe incomplete: %s", type(exc).__name__)
+                return None
+            finally:
+                if client is not None:
+                    with contextlib.suppress(Exception):
+                        await client.close()
+
+        return None
+
+    async def authorize_session(
+        self,
+        *,
+        owner_credential: SecretStr,
+        holder: str,
+        signer: str,
+        valid_until: datetime,
+    ) -> SessionGrantEvidence:
+        """One-step owner CLOB-only session authorization; discards owner credential immediately."""
+        holder_addr = checked_address(holder)
+        signer_addr = checked_address(signer)
+        raw_secret = owner_credential.get_secret_value().strip()
+        if not raw_secret:
+            raise TradeRefused("Owner credential is required to authorize the session signer.")
+        factory = self._owner_client_factory or AsyncSecureClient.create
+        owner_client = None
+        try:
+            owner_client = await factory(private_key=raw_secret, wallet=holder_addr)
+            grant = await authorize_clob_session_key(
+                owner_client,
+                signer_addr,
+                db=self.rt.db,
+            )
+            return grant
+        except (PermissionError, ValueError, RuntimeError) as exc:
+            raise TradeRefused(str(exc)) from None
+        except Exception as exc:
+            raise TradeRefused(f"Could not authorize session key ({type(exc).__name__}).") from None
+        finally:
+            raw_secret = ""
+            if owner_client is not None:
+                with contextlib.suppress(Exception):
+                    await owner_client.close()
+
+    async def provision_v2_account(self) -> dict[str, Any]:
+        """Provision a dedicated Builder Deposit Wallet and persist verified holder evidence."""
+        try:
+            holder = await provision_builder_deposit_wallet(self.rt.settings, confirmed=True)
+            account = await asyncio.to_thread(load_wallet, self.rt.settings)
+        except (PermissionError, ValueError, RuntimeError, OSError) as exc:
+            raise TradeRefused(str(exc)) from None
+        holder_addr = checked_address(holder)
+        owner_addr = checked_address(account.address)
+        await self._persist_verified_profile(
+            connection_mode=ConnectionMode.BUILDER_BOT,
+            holder=holder_addr,
+            signer=owner_addr,
+            owner=owner_addr,
+            wallet_kind=WalletType.DEPOSIT_WALLET,
+        )
+        return {"holder_address": holder_addr, "owner_address": owner_addr}
+
+    async def get_bridge_assets(self) -> list[BridgeAssetInfo] | None:
+        """Fetch supported Universal Bridge source chains/tokens."""
+        readiness = await self.inspect_account_readiness()
+        try:
+            client = PolymarketBridgeClient(
+                readiness,
+                builder=self.rt.settings.builder_code,
+                transport=self._bridge_transport,
+            )
+            return await client.supported_assets()
+        except Exception as exc:
+            logger.warning("Universal Bridge asset fetch failed (%s)", type(exc).__name__)
+            return None
+
+    async def get_bridge_deposit_instructions(
+        self, holder: str, chain_id: str, token_address: str
+    ) -> BridgeDepositInstructions:
+        """Request verified Universal Bridge deposit instructions delivering solely to ``holder``."""
+        readiness = await self.inspect_account_readiness()
+        try:
+            client = PolymarketBridgeClient(
+                readiness,
+                builder=self.rt.settings.builder_code,
+                transport=self._bridge_transport,
+            )
+            verified_holder_addr = client.funding_holder()
+            if verified_holder_addr.lower() != checked_address(holder).lower():
+                raise PermissionError("Bridge deposit holder does not match verified account.")
+            asset = await client._asset(chain_id, token_address)
+            # Quote an amount comfortably above minCheckoutUsd to validate the route before /deposit
+            quote_tokens = (
+                max(10, math.ceil(max(1.0, asset.min_checkout_usd) * 2))
+                if asset.decimals <= 6
+                else max(1, math.ceil(max(1.0, asset.min_checkout_usd)))
+            )
+            base_units = str(max(1, quote_tokens * (10**asset.decimals)))
+            return await client.deposit(
+                from_chain_id=chain_id,
+                from_token_address=token_address,
+                from_amount_base_unit=base_units,
+            )
+        except (PermissionError, ValueError) as exc:
+            raise TradeRefused(str(exc)) from None
+        except httpx.HTTPError as exc:
+            raise TradeRefused(f"Universal Bridge unavailable ({type(exc).__name__}).") from None
+
+    async def evaluate_promotion_gate(
+        self, *, target_mode: TradingMode | str = TradingMode.CANARY
+    ) -> PromotionGateReport:
+        """Evaluate the unified Stage 2B Shadow -> $100 Canary (or Live) promotion gate."""
+        readiness = await self.inspect_account_readiness()
+        return await eval_promotion_gate(
+            self.rt.db,
+            self.rt.settings,
+            target_mode=target_mode,
+            account_readiness=readiness,
+            source_mode=TradingMode.SHADOW,
+            persist=False,
+        )
+
+    async def arm_canary(
+        self, report: PromotionGateReport | None = None, *, actor: str
+    ) -> int:
+        """Enforce promotion gate + account readiness + Canary ceilings, then switch to canary."""
+        if self.rt.settings.enforce_shadow_promotion_gate:
+            gate = await eval_promotion_gate(
+                self.rt.db,
+                self.rt.settings,
+                target_mode=TradingMode.CANARY,
+                source_mode=TradingMode.SHADOW,
+                require_account_readiness=False,
+                persist=False,
+            )
+            if not gate.eligible_for_canary:
+                raise TradeRefused(
+                    "Cannot arm $100 Canary: " + "; ".join(gate.blocking_reasons)
+                )
+        return await self.switch_mode(TradingMode.CANARY.value, actor=actor)
+
     async def go_live_checks(self) -> list[dict[str, Any]]:
         raw = self.adapter.raw
         if isinstance(raw, LivePolymarketAdapter):
@@ -535,14 +1160,15 @@ class BotTrader:
                 approvals_complete=raw.buy_authorized,
                 closed_only=False if eligible else None,
                 geoblock_ok=eligible,
+                account_readiness=raw.readiness,
             )
             return report["checks"]
 
-        # Never authenticate just to populate a paper dashboard. Live-only checks
+        # Never authenticate just to populate a paper/shadow dashboard. Live-only checks
         # run after password confirmation, before the mode is committed or loops start.
         issues = live_configuration_issues(self.rt.settings)
-        region = self.rt.probes.get("geoblock") or {}
-        checked = region.get("state") == "ok" and time.time() - (region.get("at") or 0) < 60
+        region_probe = self.rt.probes.get("geoblock") or {}
+        checked = region_probe.get("state") == "ok" and time.time() - (region_probe.get("at") or 0) < 60
         report = await self.health_diag.evaluate_go_live_checklist()
         return [
             {
@@ -551,7 +1177,7 @@ class BotTrader:
                 "ok": not issues,
                 "detail": ". ".join(issues)
                 or (
-                    "Funding, gas, approvals, account restrictions and reconciliation are checked "
+                    "Funding, approvals, account restrictions and reconciliation are checked "
                     "after password confirmation, before trading."
                 ),
             },
@@ -565,21 +1191,22 @@ class BotTrader:
         ]
 
     async def wallet(self) -> dict[str, Any]:
+        real = TradingMode(self.rt.mode).uses_real_funds
         bal = self.engine.latest_balances
-        if bal is None or self.rt.mode == "paper":
+        if bal is None or not real:
             bal = await self.adapter.get_wallet_balances()
             self.engine.latest_balances = bal
         raw = self.adapter.raw
         return {
-            "address": bal.wallet_address if self.rt.mode == "live" else None,
+            "address": bal.wallet_address if real else None,
             "eligibility_verified": isinstance(raw, LivePolymarketAdapter)
             and raw.eligibility_verified,
-            "signer": bal.signer_address or None,
+            "signer": bal.signer_address or signer_address(self.rt.settings) or None,
             "wallet_type": bal.wallet_type.value,
             "pusd": bal.pusd,
             "usdce": bal.usdce,
             "usdc": bal.usdc_native,
-            "pol": bal.pol if self.rt.mode == "live" else None,
+            "pol": bal.pol if real else None,
             "updated_at": bal.updated_at.timestamp(),
         }
 
@@ -646,7 +1273,9 @@ class BotTrader:
                 actor="dashboard",
             )
         except (ValueError, RuntimeError, KeyError, PermissionError) as exc:
-            raise TradeRefused(f"Operation could not settle ({type(exc).__name__}). Check the ledger.") from None
+            raise TradeRefused(
+                f"Operation could not settle ({type(exc).__name__}). Check the ledger."
+            ) from None
         pnl = closed["realized_pnl_usd"] - position["realized_pnl_usd"]
         proceeds = position["cost_basis_usd"] + pnl
         fee = closed["fees_paid_usd"] - position["fees_paid_usd"]
@@ -662,7 +1291,9 @@ class BotTrader:
         try:
             res = await self.engine.manual_merge_pair(str(legs[0]["id"]), actor="dashboard")
         except (ValueError, KeyError) as exc:
-            raise TradeRefused(f"Operation could not settle ({type(exc).__name__}). Check the ledger.") from None
+            raise TradeRefused(
+                f"Operation could not settle ({type(exc).__name__}). Check the ledger."
+            ) from None
         if not res.merged:
             raise TradeRefused(res.reason or "Could not merge pair.")
         return {"pairs": res.merged_shares, "proceeds": res.proceeds_usd}
@@ -689,27 +1320,38 @@ class BotTrader:
         settings = self.rt.settings
         retiring = []
         was_configured = self.llm_router.configured
-        if changes.keys() & {"primary", "fallback", "llm_timeout_seconds", "oauth"}:
+        if changes.keys() & LLM_RELOAD_FIELDS:
             retiring.append(self.llm_router)
             self.llm_router = FallbackLLMRouter.from_settings(
-                settings, db=self.rt.db, http_client=self._llm_http,
+                settings,
+                db=self.rt.db,
+                http_client=self._llm_http,
             )
             self.engine.llm_router = self.health_diag.llm_router = self.llm_router
         if changes.keys() & RESEARCH_FIELDS:
             retiring.append(self.researcher)
-            self.researcher = ResearchAggregator.from_settings(settings, http_client=self._research_http)
+            self.researcher = ResearchAggregator.from_settings(
+                settings, http_client=self._research_http
+            )
             self.engine.researcher = self.health_diag.researcher = self.researcher
         if "webhook_url" in changes:
             retiring.append(self.webhook)
-            self.webhook = WebhookNotifier.from_settings(settings, http_client=self._webhook_http)
+            self.webhook = WebhookNotifier.from_settings(
+                settings, http_client=self._webhook_http
+            )
         if changes.keys() & TELEGRAM_FIELDS:
             await self.telegram.aclose()
             self.telegram = TelegramBotClient(
-                settings=settings, db=self.rt.db, engine=self.engine, inbox=self.inbox,
+                settings=settings,
+                db=self.rt.db,
+                engine=self.engine,
+                inbox=self.inbox,
                 http_client=self._telegram_http,
             )
             await self.telegram.start_polling()
-        self.engine.refresh_timers(changes, activated=not was_configured and self.llm_router.configured)
+        self.engine.refresh_timers(
+            changes, activated=not was_configured and self.llm_router.configured
+        )
         for client in retiring:
             await client.aclose()
         self.rt.changed("engine", "health", "inbox")
@@ -719,21 +1361,39 @@ class BotTrader:
         previous = self.adapter.mode
         if target == previous:
             return 0
-        if target == TradingMode.LIVE and not all(c["ok"] for c in await self.go_live_checks()):
-            raise TradeRefused("The live readiness checks have not passed.")
+        if target.uses_real_funds:
+            if not all(c["ok"] for c in await self.go_live_checks()):
+                raise TradeRefused("The live readiness checks have not passed.")
+            if self.rt.settings.enforce_shadow_promotion_gate:
+                pre_gate = await eval_promotion_gate(
+                    self.rt.db,
+                    self.rt.settings,
+                    target_mode=target,
+                    source_mode=TradingMode.SHADOW,
+                    require_account_readiness=False,
+                    persist=False,
+                )
+                if not pre_gate.eligible_for_canary:
+                    raise TradeRefused(
+                        f"Cannot switch to {target.value}: "
+                        + "; ".join(pre_gate.blocking_reasons)
+                    )
+
         await self._cancel_scan()
         await self.telegram.stop_polling()
         await self.engine.shutdown()
-        candidate = None
+        candidate: PolymarketEngineAdapter | None = None
+        mode_committed = False
         try:
-            if previous == TradingMode.LIVE:
+            if previous.uses_real_funds:
                 if await self.rt.db.list_orders(previous, statuses=ACTIVE, limit=1):
                     await self.adapter.raw.cancel_owned_orders()
                     await self.adapter.raw.reconcile()
                 if await self.rt.db.list_orders(
                     previous, statuses=ACTIVE, limit=1
                 ) or await self.rt.rows(
-                    "SELECT id FROM withdrawals WHERE mode='live' AND status IN ('sending','sent')"
+                    "SELECT id FROM withdrawals WHERE mode = ? AND status IN ('sending','sent')",
+                    previous.value,
                 ):
                     raise TradeRefused(
                         "Resolve outstanding live orders or transfers before switching."
@@ -742,27 +1402,62 @@ class BotTrader:
             self.rt.settings.trading_mode = target
             candidate = self._build_adapter(target)
             await candidate.connect()
-            if target == TradingMode.LIVE:
-                live = candidate.raw
-                if not isinstance(live, LivePolymarketAdapter):
+
+            live: LivePolymarketAdapter | None = None
+            balances: WalletBalances | None = None
+            if target.uses_real_funds:
+                if not isinstance(candidate.raw, LivePolymarketAdapter):
                     raise TradeRefused("The live adapter is unavailable.")
+                live = candidate.raw
                 balances = await live.get_balances()
+                needs_pol = requires_direct_pol_gas(self.rt.settings, balances, live.readiness)
                 if (
                     live.issues - {"engine_not_running"}
                     or not live.buy_authorized
                     or not balances.eligibility_verified
                     or balances.pusd <= 0
-                    or balances.pol < self.rt.settings.min_pol_gas
+                    or (needs_pol and balances.pol < self.rt.settings.min_pol_gas)
                 ):
                     raise TradeRefused(
                         "Check live funding, gas, approvals and account reconciliation."
                     )
+                if (
+                    target == TradingMode.CANARY
+                    and balances.pusd > self.rt.settings.canary_max_bankroll_usd
+                ):
+                    raise TradeRefused(
+                        f"Canary balance (${balances.pusd:.2f}) exceeds the "
+                        f"${self.rt.settings.canary_max_bankroll_usd:.2f} Canary cap."
+                    )
+                allowed_live, live_reasons, _ = await may_increase_risk(
+                    self.rt.db,
+                    self.rt.settings,
+                    mode=target,
+                    account_readiness=live.readiness,
+                    persist_gate=True,
+                    check_engine_state=False,
+                )
+                if not allowed_live:
+                    raise TradeRefused(
+                        f"Cannot switch to {target.value}: " + "; ".join(live_reasons)
+                    )
+
             closed = await self.rt.db.close_open_requests_for_mode_switch(
                 previous, actor=actor, new_mode=target
             )
+            mode_committed = True
+
+            # Bind live_holder ONLY AFTER full preflight, promotion gate, and mode commit succeed.
+            if live is not None and balances is not None:
+                live._preflight_balance = balances
+                await live.bind_after_preflight()
         except BaseException as exc:
+            if mode_committed:
+                with contextlib.suppress(Exception):
+                    await self.rt.db.set_runtime_setting("trading_mode", previous.value)
             if candidate:
-                await candidate.close()
+                with contextlib.suppress(Exception):
+                    await candidate.close()
             self.rt.settings.trading_mode = previous
             if self.adapter.raw._closing:
                 self.adapter = self._build_adapter(previous)
@@ -792,6 +1487,11 @@ def build_trader_factory(
     telegram_http_client: httpx.AsyncClient | None = None,
     webhook_http_client: httpx.AsyncClient | None = None,
     health_http_client: httpx.AsyncClient | None = None,
+    resolution_http_client: httpx.AsyncClient | None = None,
+    bridge_transport: httpx.AsyncBaseTransport | None = None,
+    owner_client_factory: Callable[..., Any] | None = None,
+    rpc_providers: Any | None = None,
+    live_adapter_factory: Callable[[TradingMode], LivePolymarketAdapter] | None = None,
     auto_start_loops: bool = True,
 ) -> Callable[[Runtime], Trader]:
     """Create a ``trader_factory`` for ``create_app(settings, trader_factory=...)``."""
@@ -805,6 +1505,11 @@ def build_trader_factory(
             telegram_http_client=telegram_http_client,
             webhook_http_client=webhook_http_client,
             health_http_client=health_http_client,
+            resolution_http_client=resolution_http_client,
+            bridge_transport=bridge_transport,
+            owner_client_factory=owner_client_factory,
+            rpc_providers=rpc_providers,
+            live_adapter_factory=live_adapter_factory,
             auto_start_loops=auto_start_loops,
         )
 

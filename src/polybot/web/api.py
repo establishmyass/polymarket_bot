@@ -254,7 +254,7 @@ async def probe(name: str, settings: Settings, db: Database | None = None, *, ti
     return {
         "id": name, "name": PROBES[name], "state": state, "detail": detail,
         "ms": round((time.monotonic() - t0) * 1000), "at": time.time(), "testable": True,
-    } | {k: v for k, v in result.metadata.items() if k in ("blocked", "country")}
+    } | {k: v for k, v in result.metadata.items() if k in ("blocked", "country", "region", "geoblock_mode")}
 
 
 @dataclass(eq=False)
@@ -368,8 +368,17 @@ class Runtime:
         grant = await stored_grant(self.db, s.holder_address, signer_address(s))
         return fallback_readiness(s, grant=grant, probe=self.probes.get("geoblock")), False
 
-    async def promotion_report(self) -> PromotionGateReport:
-        found = await self.ask("evaluate_promotion_gate")
+    async def promotion_report(self, *, target_mode: str | None = None) -> PromotionGateReport:
+        fn = getattr(self.trader, "evaluate_promotion_gate", None)
+        found = None
+        if fn is not None:
+            if target_mode is not None:
+                try:
+                    found = await fn(target_mode=target_mode)
+                except TypeError:
+                    found = await fn()
+            else:
+                found = await fn()
         return PromotionGateReport.model_validate(found) if found else await evaluate_gate(self.db, self.settings)
 
     def withdraw_block(self) -> str | None:
@@ -1214,7 +1223,7 @@ class ModeBody(BaseModel):
 
 async def gate_real_money(rt: Runtime, new: str) -> PromotionGateReport:
     """Canary and live need the shadow evidence, unless you turned the gate off, and every go-live check."""
-    report = await rt.promotion_report()
+    report = await rt.promotion_report(target_mode=new)
     await record_run(rt.db, rt.mode, report)
     if rt.settings.enforce_shadow_promotion_gate and not report.eligible_for_canary:
         raise HTTPException(409, "The shadow promotion gate is not met. " + " ".join(report.blocking_reasons))

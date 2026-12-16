@@ -16,11 +16,15 @@ from polybot.llm.router import FallbackLLMRouter
 from polybot.models import (
     AccountReadiness,
     ComponentHealth,
+    ConnectionMode,
     DoctorReport,
+    GeoblockMode,
     PromotionGateReport,
     TradingMode,
     WalletBalances,
+    WalletType,
 )
+from polybot.polymarket.account import classify_geoblock
 from polybot.research.aggregator import ResearchAggregator
 from polybot.strategy.promotion import evaluate_promotion_gate
 from polybot.strategy.quant import compute_brier_scores
@@ -33,17 +37,108 @@ POLYMARKET_GAMMA_PING_URL = "https://gamma-api.polymarket.com/markets?limit=1"
 POLYMARKET_CLOB_PING_URL = "https://clob.polymarket.com/time"
 
 
+def requires_direct_pol_gas(
+    settings: Settings,
+    balances: WalletBalances | None = None,
+    readiness: AccountReadiness | None = None,
+) -> bool:
+    """Only direct allowlisted EOA wallets pay Polygon POL gas; V2 smart wallets are gas-sponsored."""
+    if readiness is not None and readiness.gas_sponsored:
+        return False
+    if settings.connection_mode in (
+        ConnectionMode.SESSION_KEY,
+        ConnectionMode.RELAYER_ACCOUNT,
+        ConnectionMode.BUILDER_BOT,
+    ):
+        return False
+    if settings.connection_mode == ConnectionMode.LEGACY_SMART_WALLET:
+        if readiness is not None:
+            return not readiness.gas_sponsored and (
+                balances is not None and balances.wallet_type == WalletType.EOA
+            )
+        has_sponsor = bool(
+            (settings.relayer_api_key and settings.relayer_api_key.get_secret_value().strip())
+            or (
+                settings.builder_api_key
+                and settings.builder_api_secret
+                and settings.builder_api_passphrase
+                and settings.builder_api_key.get_secret_value().strip()
+                and settings.builder_api_secret.get_secret_value().strip()
+                and settings.builder_api_passphrase.get_secret_value().strip()
+            )
+        )
+        if has_sponsor:
+            return False
+        return balances is None or balances.wallet_type == WalletType.EOA
+    return balances is None or balances.wallet_type == WalletType.EOA
+
+
 def live_configuration_issues(settings: Settings) -> list[str]:
-    """Paper and doctor can check configuration, never authenticated account state."""
-    holder = settings.polymarket_funder_address.strip()
-    issues = []
-    if not is_checksum_address(holder) or not int(holder, 16):
+    """Paper, shadow, and doctor can check configuration, never authenticated account state."""
+    mode = settings.connection_mode
+    holder = (settings.holder_address or settings.polymarket_funder_address).strip()
+    issues: list[str] = []
+
+    def _valid_addr(addr: str) -> bool:
+        return bool(addr) and is_checksum_address(addr) and bool(int(addr, 16))
+
+    def _has_secret(secret: Any) -> bool:
+        return bool(secret and secret.get_secret_value().strip())
+
+    if mode == ConnectionMode.SESSION_KEY:
+        if not _valid_addr(holder):
+            issues.append("Set a nonzero checksummed Deposit Wallet HOLDER_ADDRESS")
+        if not _valid_addr(settings.owner_address.strip()):
+            issues.append("Set a nonzero checksummed Deposit Wallet OWNER_ADDRESS")
+        if not _has_secret(settings.session_private_key):
+            issues.append("Generate or configure a CLOB-only session signer key")
+        return issues
+
+    if mode == ConnectionMode.RELAYER_ACCOUNT:
+        if not _valid_addr(holder):
+            issues.append("Set a nonzero checksummed Deposit Wallet HOLDER_ADDRESS")
+        if not _has_secret(settings.relayer_api_key) or not _valid_addr(
+            settings.relayer_api_key_address.strip()
+        ):
+            issues.append("Configure RELAYER_API_KEY and checksummed RELAYER_API_KEY_ADDRESS")
+        if not _has_secret(settings.polymarket_private_key) and not settings.keystore_path.is_file():
+            issues.append("Configure the owner wallet key or keystore")
+        return issues
+
+    if mode == ConnectionMode.BUILDER_BOT:
+        if not _valid_addr(holder):
+            issues.append("Provision or set a nonzero checksummed Deposit Wallet HOLDER_ADDRESS")
+        if not (
+            _has_secret(settings.builder_api_key)
+            and _has_secret(settings.builder_api_secret)
+            and _has_secret(settings.builder_api_passphrase)
+        ):
+            issues.append("Configure BUILDER_API_KEY, BUILDER_API_SECRET, and BUILDER_API_PASSPHRASE")
+        if not _has_secret(settings.polymarket_private_key) and not settings.keystore_path.is_file():
+            issues.append("Configure the bot owner wallet key or keystore")
+        return issues
+
+    if mode == ConnectionMode.LEGACY_SMART_WALLET:
+        if not _valid_addr(holder):
+            issues.append("Set a nonzero checksummed smart-wallet holder address")
+        if not _has_secret(settings.polymarket_private_key) and not settings.keystore_path.is_file():
+            issues.append("Configure an existing wallet key")
+        return issues
+
+    if mode == ConnectionMode.OBSERVE:
+        issues.append(
+            "Select a trading connection mode (session_key, relayer_account, builder_bot, legacy_smart_wallet, or allowlisted_eoa)"
+        )
+        return issues
+
+    # ConnectionMode.ALLOWLISTED_EOA
+    if not _valid_addr(holder):
         issues.append("Set a nonzero checksummed POLYMARKET_FUNDER_ADDRESS")
-    if settings.polymarket_wallet_type == "eoa" and (
+    if settings.polymarket_wallet_type == WalletType.EOA and (
         not holder or settings.polymarket_verified_eoa.strip().lower() != holder.lower()
     ):
         issues.append("Verify EOA allowlisting for this holder before funding it")
-    if not settings.polymarket_private_key and not settings.keystore_path.is_file():
+    if not _has_secret(settings.polymarket_private_key) and not settings.keystore_path.is_file():
         issues.append("Configure an existing wallet key")
     return issues
 
@@ -219,16 +314,28 @@ class HealthDiagnostics:
             else:
                 blocked = bool(data.get("blocked"))
                 country = str(data.get("country", "") or "")
+                region = str(data.get("region", "") or "")
+                geo_mode = classify_geoblock(data)
+                api_open = (not blocked) or (geo_mode == GeoblockMode.FRONTEND_CLOSE_ONLY_API_OPEN)
                 comp = ComponentHealth(
                     name="geoblock",
-                    ok=not blocked,
-                    status="blocked" if blocked else "ok",
+                    ok=api_open,
+                    status="ok" if api_open else "blocked",
                     detail=(
-                        f"Region blocked ({country or 'unknown'})"
-                        if blocked
-                        else f"Region allowed ({country or 'verified'})"
+                        f"Frontend close-only / API open ({country})"
+                        if blocked and api_open
+                        else (
+                            f"Region blocked ({country or 'unknown'})"
+                            if not api_open
+                            else f"Region allowed ({country or 'verified'})"
+                        )
                     ),
-                    metadata={"blocked": blocked, "country": country},
+                    metadata={
+                        "blocked": blocked,
+                        "country": country,
+                        "region": region,
+                        "geoblock_mode": geo_mode.value,
+                    },
                 )
         except Exception as exc:
             comp = ComponentHealth(
@@ -363,19 +470,25 @@ class HealthDiagnostics:
         balances: WalletBalances | None = None,
         approvals_complete: bool | None = None,
         closed_only: bool | None = None,
+        account_readiness: AccountReadiness | None = None,
     ) -> ComponentHealth:
         """Inspect wallet/gas/approvals readiness without triggering any live SDK side effects."""
         if balances is None:
-            if self.settings.trading_mode == TradingMode.PAPER:
+            if not self.settings.trading_mode.uses_real_funds:
+                mode_label = self.settings.trading_mode.value
                 return ComponentHealth(
                     name="wallet",
                     ok=True,
                     status="paper",
-                    detail="Paper trading mode active (no live wallet signing)",
-                    metadata={"mode": "paper"},
+                    detail=f"{mode_label.title()} trading mode active (no live wallet signing)",
+                    metadata={"mode": mode_label},
                 )
             keystore_exists = self.settings.keystore_path.exists()
-            has_key = bool(self.settings.polymarket_private_key) or keystore_exists
+            has_key = (
+                bool(self.settings.polymarket_private_key)
+                or keystore_exists
+                or bool(self.settings.session_private_key)
+            )
             return ComponentHealth(
                 name="wallet",
                 ok=has_key,
@@ -383,17 +496,18 @@ class HealthDiagnostics:
                 detail=(
                     "Wallet credentials present; balances & approvals not yet synced"
                     if has_key
-                    else "No wallet keystore or private key configured for live mode"
+                    else "No wallet keystore, private key, or session signer configured for live/canary mode"
                 ),
                 metadata={"keystore_exists": keystore_exists, "approvals_complete": approvals_complete},
             )
 
         issues: list[str] = []
-        if balances.pol < self.settings.min_pol_gas:
+        needs_pol = requires_direct_pol_gas(self.settings, balances, account_readiness)
+        if needs_pol and balances.pol < self.settings.min_pol_gas:
             issues.append(
                 f"{balances.pol:.2f} POL left (below {self.settings.min_pol_gas:.2f} POL minimum)"
             )
-        if balances.pusd <= 0.0 and self.settings.trading_mode == TradingMode.LIVE:
+        if balances.pusd <= 0.0 and self.settings.trading_mode.uses_real_funds:
             issues.append("pUSD balance is 0.00")
         if approvals_complete is False:
             issues.append("Trading approvals incomplete")
@@ -405,7 +519,11 @@ class HealthDiagnostics:
             name="wallet",
             ok=ok,
             status="ok" if ok else "degraded",
-            detail="Wallet balances & gas ready" if ok else "; ".join(issues),
+            detail=(
+                "Wallet balances ready (gas sponsored)"
+                if ok and not needs_pol
+                else ("Wallet balances & gas ready" if ok else "; ".join(issues))
+            ),
             metadata={
                 "wallet_address": balances.wallet_address,
                 "wallet_type": balances.wallet_type.value,
@@ -587,7 +705,8 @@ class HealthDiagnostics:
 
         wallet_loaded = balances is not None and bool(balances.wallet_address)
         pusd_ok = balances is not None and balances.pusd > 0.0
-        pol_ok = balances is not None and balances.pol >= self.settings.min_pol_gas
+        needs_pol = requires_direct_pol_gas(self.settings, balances, account_readiness)
+        pol_ok = balances is not None and (not needs_pol or balances.pol >= self.settings.min_pol_gas)
 
         llm_health = await self.check_llm_status()
         research_health = self.check_research_status()
@@ -602,10 +721,18 @@ class HealthDiagnostics:
         checks = [
             {
                 "id": "wallet_funded",
-                "label": "Wallet loaded, pUSD > 0, and sufficient POL gas",
+                "label": (
+                    "Wallet loaded and pUSD > 0 (gas sponsored)"
+                    if not needs_pol
+                    else "Wallet loaded, pUSD > 0, and sufficient POL gas"
+                ),
                 "ok": wallet_loaded and pusd_ok and pol_ok,
                 "detail": (
-                    f"pUSD={balances.pusd:.2f}, POL={balances.pol:.2f}"
+                    (
+                        f"pUSD={balances.pusd:.2f} (gas sponsored)"
+                        if not needs_pol
+                        else f"pUSD={balances.pusd:.2f}, POL={balances.pol:.2f}"
+                    )
                     if balances is not None
                     else "Live wallet not loaded"
                 ),
@@ -708,10 +835,10 @@ class HealthDiagnostics:
             if not comp.ok:
                 warnings.append(f"{comp.name}: {comp.detail}")
 
-        # In paper mode, only database failure is fatal for overall doctor ok; warn on network/unconfigured
+        # In paper/shadow mode, only database failure is fatal for overall doctor ok; warn on network/unconfigured
         critical_names = (
             {"database"}
-            if self.settings.trading_mode == TradingMode.PAPER
+            if not self.settings.trading_mode.uses_real_funds
             else {"database", "polygon_rpc", "polymarket_public", "geoblock", "wallet"}
         )
         overall_ok = all(comp.ok for comp in components if comp.name in critical_names)

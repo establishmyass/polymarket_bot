@@ -160,8 +160,14 @@ async def verified_holder(db: Database, holder: str) -> bool:
         return False
     rows = await db.conn.execute_fetchall(
         """SELECT 1 FROM session_grants g JOIN account_profiles p USING (account_id)
-           WHERE p.holder_address = ? AND g.verified_at IS NOT NULL AND g.registry_active = 1 LIMIT 1""",
-        (holder,),
+           WHERE p.holder_address = ? AND g.verified_at IS NOT NULL AND g.registry_active = 1
+           UNION ALL
+           SELECT 1 FROM account_profiles p
+           WHERE p.environment = 'production'
+             AND p.connection_mode IN ('builder_bot', 'relayer_account')
+             AND p.holder_address = ?
+           LIMIT 1""",
+        (holder, holder),
     )
     return bool(rows)
 
