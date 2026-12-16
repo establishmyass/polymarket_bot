@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import secrets
 import stat
 import time
 from collections.abc import Sequence
@@ -99,6 +100,34 @@ def _password(settings: Settings, password: str | None) -> str:
     if not password.strip():
         raise ValueError("A wallet passphrase is required")
     return password
+
+
+def initialize_wallet(settings: Settings) -> str:
+    """Create the two owner-only files once, sharing the same checks with the CLI and panel."""
+    keystore = settings.keystore_path
+    password_file = Path(settings.wallet_password_file or keystore.with_name("wallet.password"))
+    check_secret_path(keystore)
+    check_secret_path(password_file)
+    if password_file.absolute() == keystore.absolute():
+        raise ValueError("Passphrase and keystore paths must be distinct")
+    if keystore.exists() or settings.polymarket_private_key:
+        raise FileExistsError("Refusing to replace an existing wallet")
+    keystore.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if keystore.parent.stat().st_mode & 0o077:
+        raise PermissionError("Wallet directory must have mode 0700")
+    if password_file.exists():
+        passphrase = read_secret_file(password_file).rstrip("\r\n")
+        if len(passphrase) < 12:
+            raise ValueError("Passphrase must contain at least 12 characters")
+    else:
+        password_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        passphrase = secrets.token_urlsafe(32)
+        fd = os.open(password_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(passphrase + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    return create_keystore(settings, passphrase)
 
 
 def create_keystore(settings: Settings, password: str | None = None) -> str:

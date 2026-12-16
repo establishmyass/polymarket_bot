@@ -2,16 +2,23 @@ import { resolveAction } from "../api.js";
 import { now } from "../clock.js";
 import { h, sync } from "../dom.js";
 import { span } from "../format.js";
-import { on } from "../state.js";
+import { on, state } from "../state.js";
 import { openWithdraw } from "./withdraw.js";
 
 export function inbox(root) {
   const list = h("div.cards");
-  root.append(h("h2", {}, "Needs you"), list);
-  on("inbox", (items) => {
-    root.hidden = !items.length;
-    sync(list, items, (i) => i.id, card);
-  });
+  const setup = h("article.card.setup", { hidden: true },
+    h("div", {}, h("h3", {}, "Connect an AI provider to start forecasting"),
+      h("p.dim", {}, "Use a subscription plan or an API key. Forecasting is off until you connect.")),
+    h("a.button", { href: "#/system" }, "Open AI Setup"));
+  root.append(h("h2", {}, "Needs you"), setup, list);
+  const show = () => {
+    setup.hidden = state.engine?.ai_configured !== false || !["", "#/desk", "#/"].includes(location.hash);
+    root.hidden = setup.hidden && !state.inbox?.length;
+  };
+  on("inbox", (items) => { sync(list, items, (i) => i.id, card); show(); });
+  on("engine", show);
+  addEventListener("hashchange", show);
 }
 
 function card(item) {

@@ -61,6 +61,11 @@ CREATE TABLE IF NOT EXISTS runtime_settings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS runtime_secrets (
+    key TEXT PRIMARY KEY,
+    envelope BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS positions (
     id TEXT PRIMARY KEY,
     mode TEXT NOT NULL,
@@ -643,10 +648,10 @@ class Database:
     async def exposure_rows(self, mode: TradingMode | str) -> list[dict[str, Any]]:
         """Include the unfilled commitment on an order alongside any filled position."""
         rows = await self.conn.execute_fetchall(
-            """SELECT market_id, event_id, event_title, category, question, cost_basis_usd
+            """SELECT market_id, token_id, event_id, event_title, category, question, cost_basis_usd
                FROM positions WHERE mode=? AND status='open'
                UNION ALL
-               SELECT o.market_id, json_extract(s.value_json, '$.market.event_id'),
+               SELECT o.market_id, o.token_id, json_extract(s.value_json, '$.market.event_id'),
                       json_extract(s.value_json, '$.market.event_title'),
                       json_extract(s.value_json, '$.market.category'),
                       COALESCE(json_extract(s.value_json, '$.market.question'), o.market_id),
@@ -918,7 +923,12 @@ class Database:
             row = await cur.fetchone()
         if row is None:
             return 0.0, 0
-        return float(row["spend"]), int(row["calls"])
+        spend, calls = float(row["spend"]), int(row["calls"])
+        for scope in (mode,) if mode else TradingMode:
+            cost, count = await self.get_runtime_setting(f"ai_tests:{scope}:{day_prefix}", [0, 0])
+            spend += cost
+            calls += count
+        return spend, calls
 
     # -----------------------------------------------------------------------
     # Scan Runs

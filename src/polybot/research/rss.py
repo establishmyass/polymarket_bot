@@ -15,6 +15,7 @@ import feedparser
 import httpx
 
 from polybot.config import sanitize_url
+from polybot.endpoints import EndpointTransport
 from polybot.models import ResearchSnippet
 
 logger = logging.getLogger(__name__)
@@ -227,7 +228,7 @@ class RssNewsAdapter:
         self.timeout_seconds = timeout_seconds
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
-            timeout=timeout_seconds,
+            timeout=timeout_seconds, transport=EndpointTransport(),
             headers={"User-Agent": "polybot-research/0.1 (+https://polymarket.com)"},
         )
 

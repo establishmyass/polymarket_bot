@@ -242,13 +242,13 @@ class HealthDiagnostics:
         last_ok = telemetry.get("last_call_ok")
         last_err = telemetry.get("last_error")
 
-        has_key_or_local = self._has_llm_credentials()
+        has_key_or_local = self.settings.ai_configured()
         if not has_key_or_local and last_ok is None:
             return ComponentHealth(
                 name="llm",
                 ok=False,
                 status="unconfigured",
-                detail="No LLM API key configured for primary cloud provider",
+                detail="Connect an AI provider in System to start forecasting.",
                 metadata={
                     "calls_today": calls_today,
                     "max_calls": self.settings.max_llm_calls_per_day,
@@ -287,17 +287,6 @@ class HealthDiagnostics:
                 **telemetry,
             },
         )
-
-    def _has_llm_credentials(self) -> bool:
-        provider = self.settings.llm_provider.value
-        if provider == "anthropic":
-            return bool(self.settings.anthropic_api_key or self.settings.llm_primary_api_key)
-        if provider == "gemini":
-            return bool(self.settings.gemini_api_key or self.settings.llm_primary_api_key)
-        lower_url = self.settings.llm_base_url.lower()
-        if any(h in lower_url for h in ("127.0.0.1", "localhost", "::1", ":11434")):
-            return True
-        return bool(self.settings.llm_primary_api_key)
 
     def check_research_status(self) -> ComponentHealth:
         """Report configured news/search sources and article counts from last gather."""

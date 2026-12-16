@@ -11,6 +11,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import os
+import stat
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -121,7 +122,15 @@ def create_app(
             except BlockingIOError:
                 raise RuntimeError("Trading data directory is already in use") from None
             for suffix in ("", "-wal", "-shm"):
-                check_secret_path(Path(str(settings.db_path) + suffix))
+                path = Path(str(settings.db_path) + suffix)
+                check_secret_path(path)
+                if path.exists():
+                    info = path.stat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+                        raise PermissionError("Expected an owner-only database file")
+                    path.chmod(0o600)
+                elif not suffix:
+                    path.touch(mode=0o600, exist_ok=False)
             await db.connect()
             rt = await Runtime.open(settings, db, build=build)
             if rt.mode == "live" and rt.verifier is None:
@@ -135,6 +144,7 @@ def create_app(
             try:
                 if rt is not None:
                     rt.hub.close()
+                    await rt.oauth.aclose()
                     if rt.trader is not None:
                         await rt.trader.stop()
             finally:

@@ -1,6 +1,7 @@
 import * as api from "../api.js";
 import { now } from "../clock.js";
 import { band } from "../components/header.js";
+import { providers } from "../components/providers.js";
 import { closeSheet, h, sheet, stamp, sync } from "../dom.js";
 import { money, qty, span, words } from "../format.js";
 import { on, state } from "../state.js";
@@ -10,6 +11,9 @@ const WORD = { ok: "Working", warn: "Degraded", fail: "Failing", off: "Off", unk
 const LEVELS = { "": "All", info: "Info and worse", warning: "Warnings and errors", error: "Errors only" };
 /** Settings in the order and words the page shows them. Fractions stay fractions: 0.06 is 6%. */
 const LABELS = {
+  paper_starting_balance_usd: ["Starting paper balance", "USD, before the first order or withdrawal"],
+  max_position_usd: ["Most per outcome position", "USD, 0 disables this cap"],
+  max_daily_loss_pct: ["Daily loss as a fraction of equity", "0 disables this cap. The lower loss limit applies."],
   max_trade_usd: ["Most per trade", "USD"],
   max_market_exposure_usd: ["Most in one market", "USD"],
   max_event_exposure_usd: ["Most in one event", "USD"],
@@ -30,6 +34,7 @@ const LABELS = {
   prefer_maker_post_only: ["Prefer resting orders that pay no taker fee", ""],
   resting_order_ttl_seconds: ["Cancel resting orders after", "seconds"],
   max_markets_per_scan: ["Markets the AI looks at per scan", "count"],
+  llm_timeout_seconds: ["AI request timeout", "seconds"],
   llm_prior_shrinkage: ["Pull the AI's estimate toward the market by", "fraction"],
   max_llm_calls_per_day: ["AI calls per day", "count"],
   max_daily_llm_budget_usd: ["AI budget per day", "USD"],
@@ -37,6 +42,14 @@ const LABELS = {
   enable_live_arb: ["Trade YES + NO pairs that cost less than $1", ""],
   min_net_arb_edge_per_share: ["Smallest pair profit per share", "USD"],
   profit_prompt_threshold_usd: ["Offer a payout when profit passes", "USD"],
+  max_book_age_ms: ["Oldest order book to accept", "milliseconds"],
+  max_pair_skew_ms: ["Largest time difference between pair quotes", "milliseconds"],
+  max_unhedged_ms: ["Longest unhedged interval", "milliseconds"],
+  max_unwind_loss_usd: ["Most to lose unwinding a pair", "USD"],
+  max_tx_gas_pol: ["Maximum gas per transaction", "POL"],
+  max_fee_per_gas_gwei: ["Maximum fee per gas", "Gwei"],
+  max_priority_fee_gwei: ["Maximum priority fee", "Gwei"],
+  cancel_open_orders_on_shutdown: ["Cancel open orders on shutdown", ""],
   min_pol_gas: ["Warn when POL falls below", "POL"],
   auto_wrap_collateral: ["Wrap USDC.e into pUSD automatically", ""],
   auto_redeem_positions: ["Redeem resolved positions automatically", ""],
@@ -44,6 +57,72 @@ const LABELS = {
   guardian_interval_seconds: ["Check exits every", "seconds"],
   wallet_sync_interval_seconds: ["Sync the wallet every", "seconds"],
 };
+
+function confirmLive(title, error, run) {
+  if (state.engine?.mode !== "live") {
+    run("").catch((err) => { error.textContent = err.message; });
+    return;
+  }
+  const pw = h("input", { type: "password", id: "change-pw", autocomplete: "current-password", required: true });
+  const problem = h("p.error", { role: "alert" }), save = h("button.primary", { type: "submit" }, "Confirm");
+  sheet(h("form", { onsubmit: async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    try { await run(pw.value); closeSheet(); }
+    catch (err) { problem.textContent = err.message; save.disabled = false; }
+    finally { pw.value = ""; }
+  } }, band(), h("h2", {}, title), h("label", { for: pw.id }, "Web panel password"), pw, problem,
+    h("div.actions", {}, save, h("button.quiet", { type: "button", onclick: closeSheet }, "Cancel"))));
+}
+
+function connections(root, settings, title, fields) {
+  const error = h("p.error", { role: "alert" }), saved = h("p.dim.hint", { role: "status" });
+  const form = h("form.config"), save = h("button.primary", { type: "submit" }, `Save ${title.toLowerCase()}`);
+  const read = {};
+  function draw(s) {
+    form.replaceChildren();
+    for (const [name, label] of Object.entries(fields)) {
+      const value = s.mutable[name], secret = s.secrets[name], id = `set-${name}`;
+      if (typeof value === "boolean") {
+        const control = h("input", { type: "checkbox", id, checked: value });
+        form.append(h("label.check", {}, control, label));
+        read[name] = () => control.checked === value ? undefined : control.checked;
+      } else {
+        const control = h("input", { id, type: secret ? "password" : "text", value: value ?? "", maxlength: 8192,
+          placeholder: secret?.masked, spellcheck: "false", autocomplete: secret ? "new-password" : "off" });
+        form.append(h("div.field", {}, h("label", { for: id }, label), control));
+        const clear = h("input", { type: "checkbox", onchange: () => {
+          control.disabled = clear.checked;
+          if (clear.checked) control.value = "";
+        } });
+        if (secret?.configured) form.append(h("label.check", {}, clear, `Clear saved ${label}`));
+        read[name] = () => clear.checked ? "" : secret ? control.value.trim() || undefined
+          : control.value.trim() === value ? undefined : control.value.trim();
+      }
+    }
+    form.append(h("div.actions", {}, save), saved, error);
+  }
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const changes = {};
+    error.textContent = saved.textContent = "";
+    for (const [name, fn] of Object.entries(read)) {
+      const value = fn();
+      if (value !== undefined) changes[name] = value;
+    }
+    if (!Object.keys(changes).length) { saved.textContent = "Nothing changed."; return; }
+    confirmLive(`Update ${title.toLowerCase()}?`, error, async (password) => {
+      save.disabled = true;
+      try {
+        const result = await api.saveSettings(changes, password);
+        draw(result.settings);
+        saved.textContent = "Settings saved.";
+      } finally { save.disabled = false; }
+    });
+  });
+  draw(settings);
+  root.append(h("h2", {}, title), form);
+}
 
 export function system(root) {
   const checks = h("div.rows"), ai = h("div.meters"), aiNote = h("p.dim");
@@ -53,11 +132,14 @@ export function system(root) {
   const levels = h("select", { id: "log-level" }, Object.entries(LEVELS).map(([v, t]) => h("option", { value: v }, t)));
   const older = h("button.quiet", { type: "button" }, "Show older");
   const theme = h("select", { id: "theme" }, h("option", { value: "" }, "Same as this device"), h("option", { value: "light" }, "Light"), h("option", { value: "dark" }, "Dark"));
+  const providersRoot = h("div.providers"), research = h("section"), notifications = h("section"), wallet = h("section");
   root.append(
+    h("section.full", {}, h("h2", {}, "AI Providers"), providersRoot),
+    h("div.full.config-grid", {}, research, notifications, wallet),
     h("section.wide", {}, h("h2", {}, "Connections"), checks),
     h("section", {}, h("h2", {}, "AI usage today"), ai, aiNote),
     h("section", {}, h("h2", {}, "Trading mode"), mode, h("h3", {}, "Before going live"), golive, h("h3", {}, "Paper record"), record),
-    h("section.wide", {}, h("h2", {}, "Settings"), form, formError, saved, h("h3", {}, "Set in .env (read-only)"), readonly),
+    h("section.wide", {}, h("h2", {}, "Risk Guardrails & Strategy"), form, formError, saved, h("h3", {}, "Deployment"), readonly),
     h("section", {}, h("h2", {}, "Event log"), h("label", { for: "log-level" }, "Show"), levels, logError, log, h("div.actions", {}, older)),
     h("section", {}, h("h2", {}, "This browser"), h("label", { for: "theme" }, "Colours"), theme, user,
       h("div.actions", {}, h("button.quiet", { type: "button", onclick: () => api.logout().catch((err) => { outError.textContent = err.message; }) }, "Sign out")), outError));
@@ -98,7 +180,36 @@ export function system(root) {
 
   // Settings: read once, edited in place, and a diff to approve before anything is saved.
   let current = {};
-  const load = () => api.settings().then(draw, (err) => { formError.textContent = err.message; });
+  const load = () => api.settings().then((s) => {
+    draw(s);
+    providers(providersRoot, s, confirmLive);
+    connections(research, s, "Research", {
+      enable_rss_news: "Enable RSS news", extra_rss_feeds: "Extra RSS feeds (comma separated)",
+      searxng_base_url: "SearXNG URL", tavily_api_key: "Tavily API key",
+      exa_api_key: "Exa API key", brave_api_key: "Brave API key",
+    });
+    connections(notifications, s, "Notifications", {
+      telegram_bot_token: "Telegram bot token", telegram_chat_id: "Chat ID", telegram_user_id: "User ID",
+      enable_telegram_withdrawals: "Allow Telegram withdrawal confirmation for known addresses",
+      webhook_url: "Webhook URL",
+    });
+    connections(wallet, s, "Wallet", {
+      default_withdraw_address: "Default withdrawal address",
+      polymarket_funder_address: "Funding holder address", polymarket_verified_eoa: "Independently verified EOA address",
+      polymarket_allow_approvals: "Allow bounded token approvals",
+      polymarket_allow_operator_approvals: "Allow operator approvals for all positions on this ledger",
+    });
+    wallet.append(h("p.dim.hint", {}, "Change funding and approvals in paper mode. Verify eligibility independently before entering an EOA address."),
+      h("a.button", { href: "#/wallet" }, "Open Wallet"));
+    on("wallet", (w) => {
+      if (!w.has_wallet || s.readonly.has_wallet) return;
+      s.readonly.has_wallet = true;
+      api.settings().then((latest) => {
+        const holder = document.getElementById("set-polymarket_funder_address");
+        if (!holder.value) holder.value = latest.mutable.polymarket_funder_address;
+      }, (err) => { formError.textContent = err.message; });
+    });
+  }, (err) => { formError.textContent = err.message; });
   function draw(s) {
     current = s.mutable;
     form.replaceChildren(...Object.keys(LABELS).filter((k) => k in current).map((k) => {

@@ -1,42 +1,96 @@
-# polymarket_bot
+# polymarket_bot · v0.2.0
 
-Watch Polymarket order books, research markets, review forecasts and manage trades from a browser. **Paper trading is the default.** You can start without a funded wallet or an AI key.
+A self-hosted web panel for researching Polymarket markets, inspecting AI forecasts and managing trades. **A new installation starts in paper mode with forecasting off.** No wallet, subscription or API key is needed to sign in.
 
-## Install on Debian or Ubuntu
+## Install on a Debian or Ubuntu VPS
 
-Run on the machine that will host the dashboard, as the user who will run the bot.
+For HTTPS, point your domain at the server first and allow inbound TCP 80 and 443 in the VPS firewall. Run this on the VPS as root for `/opt/polymarket_bot`, or as a dedicated user for `~/polymarket_bot`. Package installation and host Caddy configuration require root or non-interactive sudo access.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/establishmyass/polymarket_bot/master/install.sh | bash
 ```
 
-To inspect the installer first, run this from an empty directory. It downloads the current `master` branch and runs `setup.sh` from that checkout.
+The installer reads from the terminal and asks at most two questions.
+
+1. **HTTPS domain** — Enter a hostname such as `bot.example.com`. Leave it blank for SSH-only access.
+2. **Web panel admin password** — Enter a unique password of at least eight characters. Leave it blank to generate a random 20-character password. **Save the generated password when the final summary shows it.** Only the salted PBKDF2-HMAC-SHA256 verifier with 600,000 iterations goes into `.env`.
+
+After the loopback health check returns HTTP 200, open the printed URL and sign in as `admin`. Go to **System → AI Providers**. You can also use **Open AI Setup** on the Desk.
+
+- **HTTPS** uses `https://your-domain`. Setup installs host Caddy through apt when needed, with the official Caddy repository as a second source. It writes the managed site to `/etc/caddy/conf.d/polymarket_bot.caddy`, backs up the main Caddyfile before adding its import, validates all sites, opens the two TCP ports on active UFW and reloads Caddy. If the host package cannot be installed, setup can use `compose.caddy.yaml` when the container engine can bind ports 80 and 443. Verify public DNS and certificate issuance separately.
+- **SSH-only** keeps the service on `127.0.0.1:8090`. Run `ssh -N -L 8090:127.0.0.1:8090 user@server` on your computer, then open [the local panel](http://127.0.0.1:8090).
+- **Service management** uses a Quadlet for Podman 4.4 or newer when the generator accepts it, with a classic systemd unit for older versions. Rootful deployments give mounted files to a dedicated non-login account. Docker and containerized Caddy use Compose. The service remains `polymarket-bot.service` and the image remains `localhost/polymarket-bot:latest`.
+
+To inspect the script before running it, download it to an empty directory.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/establishmyass/polymarket_bot/master/install.sh -o install.sh && less install.sh && bash install.sh
+curl -fsSL https://raw.githubusercontent.com/establishmyass/polymarket_bot/master/install.sh -o install.sh
+less install.sh
+bash install.sh
 ```
 
-The installer offers to install missing packages with `apt-get`. A non-root user needs `sudo` for package installation and host Caddy. The default directory is `~/polymarket_bot` or `/opt/polymarket_bot` as root. The wizard configures access, AI, trading and optional Telegram alerts, builds the image and asks for a dashboard password of at least eight characters. It checks `/healthz` on loopback and prints the dashboard URL.
+## Connect an AI provider
 
-- **Local or SSH** — Leave the domain blank and accept port `8090` for local access. On a remote machine, run `ssh -N -L 8090:127.0.0.1:8090 user@server` on your computer, then open [the dashboard](http://127.0.0.1:8090). Substitute your chosen port in both places.
-- **Domain with HTTPS** — Point DNS at the server and open TCP ports 80 and 443. Enter a hostname such as `bot.example.com`. Host mode offers to install [official Caddy packages](https://caddyserver.com/docs/install#debian-ubuntu-raspbian), validates the site and imports `/etc/caddy/polymarket_bot.caddy` into `/etc/caddy/Caddyfile`. Container mode runs `compose.caddy.yaml` and requires permission to bind ports 80 and 443. Use host mode for rootless users without that permission. Verify HTTPS separately after DNS and certificate issuance.
+In **System → AI Providers**, choose the primary model and optionally enable a fallback. Pick a preset or select **Custom model…**. Presets are suggestions. Available models, reasoning levels, usage limits, account eligibility and billing depend on the provider, plan and workspace.
 
-Podman uses a systemd Quadlet when supported, with a classic unit fallback. Rootful installs use a dedicated non-login `polybot` account for mounted secrets. Docker requires the Compose plugin. Docker and containerized Caddy use Compose. The existing image `localhost/polymarket-bot:latest`, container `polymarket-bot` and unit `polymarket-bot.service` keep their names across upgrades.
+### Plan OAuth
 
-### Update or automate
+Choose **Plan OAuth** and **Connect with OAuth**. The initial image contains no AI CLI. The server downloads the requested official standalone CLI on demand. Follow the progress in the panel and open the first-party sign-in link. Only authorize requests you started yourself. Never share the sign-in link, device code, redirect URL or token.
 
-Back up `.env`, your encrypted wallet and `data/polybot.sqlite3` first. Use SQLite's online backup while the bot is running. Rerun the installer as the same user and select the existing directory. It updates a clean `master` checkout with `git pull --ff-only`, keeps `data/` and uses existing settings as defaults. Run `./setup.sh` in that directory to reconfigure without updating Git.
+| Provider | How to complete sign-in |
+| --- | --- |
+| [OpenAI Codex](https://developers.openai.com/codex/auth/) | Approve the displayed device code in your ChatGPT account. Enable device authorization in your account or workspace if required. Alternatively use the access token field, which passes the token on stdin to `codex login`. |
+| [Google Antigravity](https://antigravity.google/docs/cli) | Sign in with Google and paste the authorization code or callback URL. When signed in, the panel adds models discovered by `agy models`. |
+| [Claude Code](https://code.claude.com/docs/en/authentication) | Use the Claude sign-in page and paste its code or matching loopback callback URL. For an operator-managed setup token, use `claude setup-token` on your trusted machine and the setup token field in your own panel. |
 
-For automation, supply `DASHBOARD_PASSWORD_HASH` from a secret store on first install. Alternatively supply `DASHBOARD_PASSWORD` through the process environment for hashing. Never put a password on the command line. Run the following after exporting the credential. `NONINTERACTIVE=1` also works with `bash install.sh`. Package installation requires root or passwordless sudo in this mode.
+**Use only your own authorized account on your own server.** Check the provider's current rules for automated use. [Anthropic's authentication and credential rules](https://code.claude.com/docs/en/legal-and-compliance#authentication-and-credential-use) restrict third-party sign-in, credential collection and routing through other people's plans. Do not offer this as a hosted login or credential relay for other users. Use an API key for product or service integrations.
+
+Sign-in expires after ten minutes. A signed-in status reflects the CLI's local check. Choose **Save & Activate**, then **Test AI** to verify model access with a short structured forecast and see round-trip latency. The test consumes provider usage and counts against the bot's daily quota. It never places an order. **Sign Out** ends the CLI session for both provider slots that use it.
+
+The installed binaries and CLI-managed credentials use `DATA_DIR/home`, mounted at `/app/data/home` in the container. A development host can also provide standalone `codex`, `agy` or `claude` binaries on `PATH`. Account state stays separate from your normal desktop home. The [Codex](https://chatgpt.com/codex/install.sh), [Antigravity](https://antigravity.google/cli/install.sh) and [Claude Code](https://claude.ai/install.sh) installers require outbound HTTPS and disk space. Allow roughly 1–2 GB for all three, depending on the current releases.
+
+Forecasts use private, empty work directories, bounded subprocesses, tool restrictions and Linux [Landlock](https://docs.kernel.org/userspace-api/landlock.html) via [setpriv](https://man7.org/linux/man-pages/man1/setpriv.1.html). The host kernel must support Landlock for these CLI forecasts. The image includes the required user-space tools. Recent Claude Code releases disable OAuth in bare mode, so compatible versions use safe mode with an empty tool set, strict MCP configuration and no session persistence.
+
+### API keys
+
+Choose **API Key** for OpenAI-compatible, Anthropic or Gemini. Enter the model and key. OpenAI-compatible servers also use a base URL. Public servers require HTTPS. To use an explicit loopback or LAN server, enable local access and enter the address reachable from the bot. Inside a container, `127.0.0.1` refers to that container.
+
+Leaving the key field empty keeps a saved credential for the same provider and URL. To change the URL, re-enter the key or select **Clear saved API key**. Changing provider drops the old key. The panel shows only a masked suffix. Select **Save & Activate**, then **Test AI**.
+
+## Configure the bot
+
+Changes take effect in the running process. The dashboard refreshes the affected data through server-sent events.
+
+- **System → Research** controls RSS news, extra feed URLs, SearXNG, Tavily, Exa and Brave.
+- **System → Notifications** accepts the Telegram bot token, numeric chat and sender IDs, and a webhook URL. Telegram withdrawals stay disabled by default. When enabled, confirmations require an authorized private chat and a known destination.
+- **Wallet → Create wallet** creates a local encrypted keystore and passphrase file. Setup refuses to replace an existing wallet. **System → Wallet** manages the default withdrawal destination, funding holder, verified EOA and approval permissions. Change custody settings in paper mode.
+- **System → Risk Guardrails & Strategy** controls exposure, Kelly sizing, daily loss, AI budget and call limits, exit rules, gas limits, and loop intervals. Starting paper cash is editable before the first order or withdrawal. For the optional per-outcome cap and daily loss fraction, zero disables the extra cap. When both daily limits apply, the lower dollar value wins.
+- **System → Trading mode** requires the dashboard password and readiness checks to activate live trading. Saving credentials, connecting or disconnecting a plan, and relaxing risk limits in live mode also require password confirmation.
+
+### Storage and upgrades
+
+**Back up `.env` and the entire private `data/` directory together.** Stop the service or use a consistent SQLite backup. Store backups encrypted and off the VPS. Anyone holding both `wallet.json` and `wallet.password` can spend from that wallet.
+
+The panel stores settings and write-only credentials, including an optional Claude setup token, as AES-GCM records in SQLite `runtime_secrets`. The encryption key is derived with HKDF-SHA256 from `SESSION_SECRET` or `data/session.secret`. Losing or replacing this secret prevents access to saved settings. Native CLI session files are managed by each CLI under the private `home/` directory. Protect that directory as carefully as the wallet. Existing [.env defaults](.env.example) remain available until overridden in the panel. Remove legacy plaintext credentials from `.env` after migrating them.
+
+To update or recover an interrupted v0.1.1 installation, rerun the one-liner as the same user. It verifies the origin, fetches `master` and resets the application checkout to `origin/master`. **Save local source edits first. The reset discards tracked changes and can replace conflicting untracked source files.** Existing `data/`, deployment settings and valid login hashes are retained. A missing or invalid verifier triggers password setup. Use `./setup.sh --reconfigure` in the checkout to change the domain or reset a forgotten password. The one-liner also accepts `bash -s -- --reconfigure`.
+
+For unattended installs, supply `CADDY_DOMAIN` or leave it empty for SSH-only access. Set `INSTALL_DIR` or `HOST_PORT` to override deployment defaults. Supply `DASHBOARD_PASSWORD_HASH` or `DASHBOARD_PASSWORD` through a protected process environment, or capture the one-time generated password in a private terminal. Avoid public CI logs.
 
 ```bash
-export INSTALL_DIR="$HOME/polymarket_bot" CADDY_MODE=local HOST_PORT=8090 TRADING_MODE=paper
+export CADDY_DOMAIN=bot.example.com
 curl -fsSL https://raw.githubusercontent.com/establishmyass/polymarket_bot/master/install.sh | bash -s -- --non-interactive
 ```
 
-## Manual quickstart
+## Before enabling live trading
 
-To install from source on a supported server, clone the repository and run `./setup.sh`. For a local paper session without containers, use Python 3.12 and [uv](https://docs.astral.sh/uv/). These commands assume a fresh checkout.
+**Live trading risks real funds.** Paper mode uses real market data and simulated balances. Verify regional and account eligibility from the deployment host, the funding holder, independent EOA allowlisting, gas, allowances and reconciliation. The dashboard only shows funding instructions after the live holder has been verified. Keep automatic approvals disabled until you understand their scope. Automatic wrapping can settle even if an order later fails. Reconcile uncertain broadcasts before retrying.
+
+Pause and Stop persist across restarts. Stop attempts to cancel the bot's orders. Check any orders the exchange could not cancel. A restart with `TRADING_MODE=paper` returns to paper. A saved paper state still requires explicit live activation if the environment says `live`.
+
+## Local development and diagnostics
+
+Use Python 3.12 and [uv](https://docs.astral.sh/uv/) for a local paper session.
 
 ```bash
 git clone https://github.com/establishmyass/polymarket_bot.git
@@ -48,54 +102,13 @@ uv run polybot doctor --offline
 uv run polybot run
 ```
 
-Open [127.0.0.1:8090](http://127.0.0.1:8090) and sign in as `admin`. The exports last for the shell session. For persistent settings, copy `.env.example` to `.env`, run `chmod 600 .env` and set the same values there. Keep the full password hash in single quotes to preserve dollar signs. The example's `HOST=0.0.0.0` and `DATA_DIR=/app/data` are for containers.
-
-## Features and architecture
-
-- **Market research** combines Polymarket data, RSS and optional SearXNG, Tavily, Exa or Brave search. OpenAI-compatible, Anthropic and Gemini providers support source-linked forecasts, fallback routing and daily usage limits. A cloud model needs a valid key to produce forecasts.
-- **Trading** evaluates order-book depth, fees, liquidity, spread, exposure and daily loss limits. The engine supports directional trades, binary arbitrage on complementary outcomes, and exit monitoring. Paper fills use live market data and simulated balances.
-- **Dashboard** uses FastAPI, native JavaScript modules and server-sent events. Inspect decisions, orders, positions, balances, alerts and health. SQLite stores mode-specific financial records and preserves Pause and Stop across restarts. Stop attempts to cancel owned orders. Check for any orders it could not cancel.
-- **Wallet** tracks Polygon pUSD, USDC.e, native USDC and POL separately. Transfers require review and confirmation. Check the full destination and arriving token. Telegram withdrawal confirmation is disabled by default and restricted to known addresses in an authorized private chat.
-
-## Configuration
-
-See [the configuration template](.env.example) for all settings. Automated installs accept the wizard fields below as environment variables. Edit other settings in `.env`, then rerun setup.
-
-| Setting | Purpose |
-| --- | --- |
-| `CADDY_MODE`, `CADDY_DOMAIN`, `HOST_PORT` | `local`, `host` or `container`. HTTPS modes require a domain. The loopback port defaults to `8090`. Setup derives `PUBLIC_ORIGIN` and the trusted proxy peer. |
-| `DASHBOARD_USERNAME`, `DASHBOARD_PASSWORD_HASH` | Username defaults to `admin`. The wizard stores a salted PBKDF2-HMAC-SHA256 verifier with 600,000 iterations. |
-| `TRADING_MODE`, `PAPER_STARTING_BALANCE_USD` | `paper` with a starting balance of `1000` USD. Existing balances persist. |
-| `LLM_PROVIDER` | `openai_compat`, `anthropic` or `gemini`. |
-| `LLM_MODEL`, `LLM_BASE_URL`, `LLM_API_KEY` | OpenAI-compatible model, HTTP(S) endpoint and optional key. |
-| `ANTHROPIC_MODEL`, `ANTHROPIC_API_KEY`, `GEMINI_MODEL`, `GEMINI_API_KEY` | Native provider model and key. |
-| `DEFAULT_WITHDRAW_ADDRESS` | Optional suggested Polygon address, `0x` followed by 40 hexadecimal digits. |
-| `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_USER_ID` | Optional alerts. Supply both numeric IDs with the token. |
-
-## Before enabling live trading
-
-**Live mode risks real funds.** Paper mode never signs orders or chain transactions. Check the active mode in the dashboard after every restart. A saved paper state requires explicit activation even if the environment says `live`.
-
-Verify regional and account eligibility from the deployment host. Configure a dedicated encrypted wallet, its password file and the funding holder. An EOA also requires an independently verified `POLYMARKET_VERIFIED_EOA`. Check balances, allowances and reconciled orders before activation. Keep automatic approvals disabled until you understand their scope. Automatic wrapping uses USDC.e only and can settle even if a later order fails. Reconcile uncertain broadcasts before retrying.
-
-Keep `.env`, wallet files and session secrets private (mode `0600`). Only expose the dashboard via the SSH tunnel or HTTPS. The dashboard uses signed sessions, CSRF protection and login throttling. Trust forwarded headers only from the measured proxy peer. Use a strong unique password and keep backups encrypted.
-
-## CLI and checks
-
-Run `uv run polybot --help` in the checkout. For a running container, use `podman exec polymarket-bot polybot doctor` or the Docker equivalent.
-
-| Command | Purpose |
-| --- | --- |
-| `polybot run` or `polybot serve` | Start the engine and dashboard. |
-| `polybot doctor [--offline] [--json]` | Check configuration, file permissions and connectivity without signing or trading. |
-| `polybot hash-password` | Prompt twice and print a password verifier. |
-| `polybot init-wallet` | Explicitly create a local encrypted keystore and passphrase file. Back up both securely. |
-| `polybot render-deploy` or `./setup.sh --render-only` | Render templates from `.env` into `deploy/rendered/` without starting services. |
+The CLI also provides `polybot init-wallet` and `polybot render-deploy`. Run `podman exec polymarket-bot polybot doctor` on a running service for read-only deployment checks. A standalone doctor run reports environment defaults. Use **System** for the running panel's saved provider and connection status.
 
 ```bash
+bash -n install.sh && bash -n setup.sh
+shellcheck install.sh setup.sh
 uv run ruff check src tests
 uv run pytest -v
-shellcheck install.sh setup.sh
 podman build --format docker -t localhost/polymarket-bot:latest -f Containerfile .
-podman run --rm localhost/polymarket-bot:latest python -m polybot.cli doctor
+podman run --rm localhost/polymarket-bot:latest polybot doctor
 ```

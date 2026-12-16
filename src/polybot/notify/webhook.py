@@ -15,6 +15,7 @@ from tenacity import (
 )
 
 from polybot.config import Settings, sanitize_url
+from polybot.endpoints import EndpointTransport
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +43,7 @@ class WebhookNotifier:
         self.max_retries = max(1, max_retries)
         self.retry_initial_seconds = retry_initial_seconds
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=timeout_seconds)
+        self._client = http_client or httpx.AsyncClient(timeout=timeout_seconds, transport=EndpointTransport())
 
     @classmethod
     def from_settings(

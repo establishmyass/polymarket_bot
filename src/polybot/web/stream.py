@@ -222,6 +222,7 @@ class Board:
         return {
             "mode": rt.mode,
             "env_mode": rt.env_mode,
+            "ai_configured": s.ai_configured(),
             "state": st["state"],
             "reason": st["reason"],
             "resumes_at": ts(st["resumes_at"]),
@@ -250,7 +251,7 @@ class Board:
             "invested": invested,
             "profit": equity - invested,
             "today": today[0]["daily_pnl_usd"] if today else 0.0,
-            "daily_limit": rt.settings.max_daily_loss_usd,
+            "daily_limit": rt.settings.daily_loss_limit(equity),
             "wins": sum(1 for p in closed if p["realized_pnl_usd"] > 0),
             "closed": len(closed),
             "withdrawn": acc["total_withdrawn_usd"],
@@ -381,6 +382,7 @@ class Board:
             "updated_at": (live or {}).get("updated_at"),
             "min_pol": s.min_pol_gas,
             "default_to": s.default_withdraw_address or None,
+            "has_wallet": bool(s.polymarket_private_key or s.keystore_path.exists()),
             "withdrawals": [withdrawal_view(r) for r in await rt.db.list_withdrawals(rt.mode, limit=20)],
         }
 

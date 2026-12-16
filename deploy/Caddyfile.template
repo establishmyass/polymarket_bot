@@ -1,5 +1,5 @@
 # Rendered from deploy/Caddyfile.template by ./setup.sh or `polybot render-deploy`.
-# Host Caddy: add `import /path/to/deploy/rendered/Caddyfile` to /etc/caddy/Caddyfile.
+# Host Caddy imports this site from /etc/caddy/conf.d/polymarket_bot.caddy.
 __CADDY_DOMAIN__ {
 	# Compression buffers, so never on the live-update stream.
 	@compressible not path /api/events

@@ -364,6 +364,18 @@ async def test_paper_resting_order_reserves_cash_then_fills_as_maker(settings, d
     await paper.close()
 
 
+async def test_per_outcome_cap_counts_unfilled_buy_commitments(settings, db):
+    public, market = paired_public(sdk_market())
+    paper = PaperPolymarketAdapter(settings, db, public_client=public)
+    settings.max_position_usd = 5
+    first = await paper.place_order(market, "YES", "BUY", 10, 0.44, post_only=True)
+    another = await paper.place_order(market, "YES", "BUY", 5, 0.44, post_only=True)
+    opposite = await paper.place_order(market, "NO", "BUY", 5, 0.44, post_only=True)
+    assert first.status == opposite.status == "open"
+    assert another.status == "rejected" and another.reason == "max_position_usd"
+    await paper.close()
+
+
 async def test_pending_buys_reserve_exposure_and_a_pair_must_fit_as_one_intent(settings, db):
     public, market = paired_public(sdk_market())
     paper = PaperPolymarketAdapter(settings, db, public_client=public)
@@ -1185,10 +1197,8 @@ def venue(chain, db, monkeypatch):
     client = httpx.AsyncClient
 
     def http(**kwargs):
-        return client(
-            transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"blocked": False})),
-            **kwargs,
-        )
+        kwargs["transport"] = httpx.MockTransport(lambda req: httpx.Response(200, json={"blocked": False}))
+        return client(**kwargs)
 
     monkeypatch.setattr(httpx, "AsyncClient", http)
     monkeypatch.setattr(

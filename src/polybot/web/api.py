@@ -29,16 +29,20 @@ from fastapi.responses import JSONResponse
 from fastapi.sse import EventSourceResponse
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 
-from polybot.config import RedactingLogFilter, Settings
+from polybot.config import SECRET_FIELDS, SLOTS, Settings
 from polybot.db import Database
-from polybot.models import TradingMode
+from polybot.llm.base import LLMError, LLMQuotaExceededError
+from polybot.llm.oauth_manager import CLIS, OAuthError, OAuthManager
+from polybot.llm.router import FallbackLLMRouter
+from polybot.models import MarketCandidate, ResearchBundle, TradingMode, utc_now
 from polybot.notify.inbox import (
     KNOWN_BLOCKED_CONTRACTS,
     InboxService,
     WithdrawalClaimError,
     WithdrawalValidationError,
 )
-from polybot.polymarket.wallet_chain import USDCE, request_withdrawal
+from polybot.polymarket.wallet_chain import USDCE, initialize_wallet, request_withdrawal
+from polybot.runtime_settings import RuntimeStore, changes_for
 from polybot.security import (
     LoginRateLimiter,
     SessionManager,
@@ -75,11 +79,15 @@ LOOSER_IF_HIGHER = frozenset({
     "stop_loss_pct", "max_spread", "max_days_to_resolution", "max_markets_per_scan",
     "max_llm_calls_per_day", "max_daily_llm_budget_usd", "enable_live_arb",
     "resting_order_ttl_seconds", "auto_wrap_collateral", "auto_redeem_positions",
+    "max_position_usd", "max_daily_loss_pct", "max_book_age_ms", "max_pair_skew_ms",
+    "max_unhedged_ms", "max_unwind_loss_usd", "max_tx_gas_pol", "max_priority_fee_gwei",
+    "max_fee_per_gas_gwei", "guardian_interval_seconds", "wallet_sync_interval_seconds",
 })
 LOOSER_IF_LOWER = frozenset({
     "min_edge", "min_confidence", "min_market_liquidity_usd", "min_market_volume_24h_usd",
     "min_hours_to_resolution", "annual_capital_hurdle_rate", "min_net_arb_edge_per_share",
-    "llm_prior_shrinkage", "min_pol_gas", "prefer_maker_post_only",
+    "llm_prior_shrinkage", "min_pol_gas", "prefer_maker_post_only", "cancel_open_orders_on_shutdown",
+    "llm_price_move_trigger", "scan_interval_seconds",
 })
 PROBES = {"database": "Database", "polygon_rpc": "Polygon RPC", "polymarket": "Polymarket", "geoblock": "Region check"}
 
@@ -181,11 +189,6 @@ def has(secret: SecretStr | None) -> bool:
     return bool(secret and secret.get_secret_value().strip())
 
 
-def apply_setting(settings: Settings, key: str, value: Any) -> None:
-    """Validate one mutable setting with the field's own constraints, then set it."""
-    Settings.__pydantic_validator__.validate_assignment(settings, key, value)
-
-
 @dataclass(eq=False)
 class Runtime:
     """What every route and slice reads through: settings, database, sessions, trader."""
@@ -193,6 +196,7 @@ class Runtime:
     settings: Settings
     db: Database
     sessions: SessionManager
+    store: RuntimeStore
     verifier: str | None
     env_mode: str
     build: str
@@ -200,18 +204,28 @@ class Runtime:
     user_limiter: LoginRateLimiter
     trader: Trader | None = None
     probes: dict[str, dict[str, Any]] = field(default_factory=dict)
+    oauth: OAuthManager = field(init=False)
     hub: Hub = field(init=False)
     inbox: InboxService = field(init=False)
+    ai_test_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     action_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def __post_init__(self) -> None:
         self.hub = Hub(Board(self).readers(), build=self.build, refresh=("engine", "inbox"))
         self.inbox = InboxService(db=self.db, settings=self.settings, hub=self.hub)
+        self.oauth = OAuthManager(self.settings, self.store, self.oauth_changed)
+
+    async def oauth_changed(self) -> None:
+        if self.trader is not None:
+            await self.trader.settings_changed({"oauth": True})
+        self.changed("health", "engine", "inbox")
 
     @classmethod
     async def open(cls, settings: Settings, db: Database, *, build: str) -> Runtime:
         """Settle everything that must be known before any loop starts."""
-        db.redactor = RedactingLogFilter(settings.collect_secret_values())
+        secret = load_or_create_session_secret(settings.session_secret_path, settings.session_secret)
+        store = RuntimeStore(settings, db, secret)
+        await store.load()
         env_mode = settings.trading_mode.value
         saved = await db.get_runtime_setting("trading_mode")
         mode = "live" if env_mode == "live" and saved in (None, "live") else "paper"  # a restart never turns paper into live
@@ -220,13 +234,6 @@ class Runtime:
         elif saved != mode:
             await db.set_runtime_setting("trading_mode", mode)
         settings.trading_mode = TradingMode(mode)
-        mutable = settings.to_public_dict()["mutable"]
-        for key, value in (await db.get_runtime_setting("settings_overrides", {}) or {}).items():
-            try:
-                if key in mutable:
-                    apply_setting(settings, key, value)
-            except ValidationError:
-                log.warning("Ignoring saved setting %s: no longer valid", key)
         try:
             verifier = await asyncio.to_thread(
                 resolve_password_verifier, settings.dashboard_password_hash, settings.dashboard_password
@@ -234,11 +241,11 @@ class Runtime:
         except ValueError as exc:
             log.error("Dashboard sign-in is off: %s", exc)
             verifier = None
-        secret = load_or_create_session_secret(settings.session_secret_path, settings.session_secret)
         trusted = settings.trusted_proxies
-        return cls(
+        rt = cls(
             settings=settings,
             db=db,
+            store=store,
             sessions=SessionManager(
                 secret,
                 idle_ttl_seconds=settings.session_idle_ttl_seconds,
@@ -252,6 +259,10 @@ class Runtime:
             # Higher, so strangers guessing from many addresses can't easily lock you out of Stop.
             user_limiter=LoginRateLimiter(trusted_proxies=trusted, max_failures=30),
         )
+
+        active = {settings.ai_provider(slot).provider for slot in SLOTS if settings.ai_provider(slot).enabled}
+        await asyncio.gather(*(rt.oauth.status(name) for name in active if name in CLIS))
+        return rt
 
     @property
     def mode(self) -> str:
@@ -369,8 +380,8 @@ class Runtime:
             base = {"id": id_, "name": name, "state": state, "detail": detail, "ms": None, "at": None, "testable": testable}
             return self.probes.get(id_, base)
 
-        key = {"anthropic": s.anthropic_api_key, "gemini": s.gemini_api_key}.get(s.llm_provider.value, s.llm_primary_api_key)
-        ai_on = has(key) or not s.llm_base_url.startswith("https://api.")  # local models need no key
+        provider = s.ai_provider("primary")
+        ai_on = s.ai_configured()
         news = [name for name, on in (
             ("Google News", s.enable_rss_news), ("SearXNG", bool(s.searxng_base_url.strip())),
             ("Tavily", has(s.tavily_api_key)), ("Exa", has(s.exa_api_key)), ("Brave", has(s.brave_api_key)),
@@ -383,7 +394,7 @@ class Runtime:
             row("polygon_rpc", "Polygon RPC", "unknown", f"{rpc_hosts}. Not checked yet", True),
             row("polymarket", "Polymarket", "unknown", "Not checked yet", True),
             row("geoblock", "Region check", "unknown", "Not checked yet", True),
-            row("ai", "Main AI", "unknown" if ai_on else "off", f"{s.llm_provider.value}, {s.llm_model}" if ai_on else "Not set up"),
+            row("ai", "Main AI", "unknown" if ai_on else "off", f"{provider.provider.value}, {provider.model}" if ai_on else "Not set up"),
             row("news", "News", "unknown" if news else "off", ", ".join(news) or "No news source is on, so the AI would forecast blind"),
             row("telegram", "Telegram", "unknown" if telegram else "off", "Set up" if telegram else "Not set up"),
         ]
@@ -845,6 +856,34 @@ async def reject_withdrawal(wid: str, user: User, rt: RT) -> dict[str, Any]:
 # --- Wallet ------------------------------------------------------------------------------
 
 
+async def confirm_live(rt: Runtime, request: Request, user: SessionRecord, password: str) -> None:
+    if rt.mode == "live":
+        await rt.require_password(request, user.username, password)
+        if not rt.sessions.is_session_active(user.session_id):
+            raise HTTPException(401, "Sign in to continue.")
+
+
+@private.post("/wallet/init")
+async def init_wallet(rt: RT, request: Request, user: User, body: PasswordBody | None = None) -> dict[str, str]:
+    await confirm_live(rt, request, user, body.password if body else "")
+    settings = rt.settings
+    if settings.polymarket_private_key or settings.keystore_path.exists():
+        raise HTTPException(409, "A wallet already exists. Nothing changed.")
+    if rt.mode == "live":
+        raise HTTPException(409, "Switch to paper before creating a new wallet.")
+    try:
+        address = await asyncio.to_thread(initialize_wallet, settings)
+    except (OSError, ValueError):
+        raise HTTPException(409, "Could not create the wallet. Check private file paths and permissions.") from None
+    updates = {"wallet_password_file": settings.wallet_password_file or str(settings.keystore_path.with_name("wallet.password"))}
+    if not settings.polymarket_funder_address and settings.polymarket_wallet_type == "eoa":
+        updates["polymarket_funder_address"] = address
+    await rt.store.save(updates)
+    await rt.log("Created an encrypted wallet", actor=user.username)
+    rt.changed("wallet", "health", "engine", "inbox")
+    return {"address": address}
+
+
 @private.get("/wallet/qr.svg")
 async def wallet_qr(rt: RT, expected: str | None = Query(None, alias="for")) -> Response:
     live = await rt.trader.wallet() if rt.trader else None
@@ -884,33 +923,119 @@ class SettingsBody(BaseModel):
 
 @private.put("/settings")
 async def put_settings(body: SettingsBody, request: Request, user: User, rt: RT) -> dict[str, Any]:
-    current = rt.settings.to_public_dict()["mutable"]
-    locked = sorted(set(body.changes) - set(current))
-    if locked:
-        raise HTTPException(422, f"{', '.join(locked)} can't be changed here. Keys, addresses and URLs are read-only: edit .env and restart.")
-    trial = rt.settings.model_copy()
-    for key, value in body.changes.items():
+    changes = body.changes
+    if "enable_telegram_withdraw_confirm" in changes:
+        changes["enable_telegram_withdrawals"] = changes.pop("enable_telegram_withdraw_confirm")
+    try:
+        updates = changes_for(rt.settings, changes)
+    except ValidationError:
+        raise HTTPException(422, "Invalid setting. Check the model, reasoning effort and limits.") from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+    diff = []
+    confirm = False
+    for key, new in updates.items():
+        old = getattr(rt.settings, key)
+        if key in SECRET_FIELDS or key in SLOTS or isinstance(new, str):
+            diff.append({"key": key})
+            confirm = True
+            continue
+        diff.append({"key": key, "old": old, "new": new})
+        zero_disables = key in {"max_daily_llm_budget_usd", "max_daily_loss_pct", "max_position_usd"}
+        if (key in LOOSER_IF_HIGHER and (new > old or zero_disables and new == 0)) or (
+            key in LOOSER_IF_LOWER and new < old
+        ) or key not in LOOSER_IF_HIGHER | LOOSER_IF_LOWER:
+            confirm = True
+    if confirm:
+        await confirm_live(rt, request, user, body.password)
+    if updates:
         try:
-            apply_setting(trial, key, value)
-        except ValidationError as exc:
-            raise HTTPException(422, f"{key}: {exc.errors()[0]['msg']}") from None
-    diff = [{"key": k, "old": current[k], "new": getattr(trial, k)} for k in body.changes if getattr(trial, k) != current[k]]
-    looser = [
-        d for d in diff
-        if (d["key"] in LOOSER_IF_HIGHER and d["new"] > d["old"]) or (d["key"] in LOOSER_IF_LOWER and d["new"] < d["old"])
-    ]
-    if looser and rt.mode == "live":
-        await rt.require_password(request, user.username, body.password, wrong="Loosening a risk limit in live mode needs your password. Nothing was changed.")
-    if diff:
-        for d in diff:
-            setattr(rt.settings, d["key"], d["new"])
-        saved = await rt.db.get_runtime_setting("settings_overrides", {}) or {}
-        await rt.db.set_runtime_setting("settings_overrides", saved | {d["key"]: d["new"] for d in diff})
+            await rt.store.save(updates)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
         if rt.trader is not None:
-            await rt.trader.settings_changed({d["key"]: d["new"] for d in diff})
-        await rt.log("Changed settings: " + ", ".join(f"{d['key']} {d['old']} → {d['new']}" for d in diff), actor=user.username)
-        rt.changed("account", "exposure", "engine", "health")
+            await rt.trader.settings_changed(updates)
+        await rt.log("Changed settings: " + ", ".join(updates), actor=user.username)
+        rt.changed("account", "exposure", "engine", "health", "inbox", "wallet")
     return {"changed": diff, "settings": rt.settings.to_public_dict()}
+
+
+@private.get("/oauth/status")
+async def oauth_status(rt: RT) -> dict[str, Any]:
+    statuses = await asyncio.gather(*(rt.oauth.status(provider) for provider in CLIS))
+    return dict(zip(CLIS, statuses, strict=True))
+
+
+class OAuthBody(PasswordBody, extra="forbid"):
+    token: str = Field("", max_length=16384)
+    code_or_url: str = Field("", max_length=16384)
+
+
+@private.post("/oauth/{provider}/{action}")
+async def oauth_action(
+    provider: Literal["codex_oauth", "antigravity_oauth", "claude_oauth"],
+    action: Literal["start", "complete", "logout"],
+    rt: RT, request: Request, user: User, body: OAuthBody | None = None,
+) -> dict[str, Any]:
+    body = body or OAuthBody()
+    await confirm_live(rt, request, user, body.password)
+    try:
+        if action == "start":
+            result = await rt.oauth.start(provider)
+        elif action == "logout":
+            result = await rt.oauth.logout(provider)
+        else:
+            value = body.token if provider == "codex_oauth" else body.code_or_url
+            result = await rt.oauth.complete(provider, value)
+    except OAuthError as exc:
+        raise HTTPException(422, str(exc)) from None
+    await rt.log(f"{provider} sign-in action: {action}", actor=user.username)
+    return result
+
+
+class AITestBody(BaseModel):
+    slot: Literal["primary", "fallback"] = "primary"
+
+
+@router.post("/ai/test")
+async def test_ai(body: AITestBody, user: User, rt: RT) -> dict[str, Any]:
+    """A real, quota-counted forecast of a fixed question. Never creates a trade decision."""
+    if rt.ai_test_lock.locked():
+        raise HTTPException(409, "An AI test is running.")
+    async with rt.ai_test_lock:
+        slot = body.slot
+        if not rt.settings.ai_configured(slot):
+            raise HTTPException(409, "Save and connect this provider before testing.")
+        mode = rt.mode
+        live_router = getattr(rt.trader, "llm_router", None)
+        router = live_router or FallbackLLMRouter.from_settings(rt.settings, db=rt.db)
+        market = MarketCandidate(
+            market_id="test", condition_id="test", slug="test", question="Will a fair coin land heads?",
+            yes_token_id="yes", no_token_id="no", yes_price=0.5, no_price=0.5,
+        )
+        start = time.monotonic()
+        try:
+            await router.check_quota()
+            async with asyncio.timeout(rt.settings.llm_timeout_seconds):
+                result = await getattr(router, slot).forecast(market, ResearchBundle(query=market.question))
+        except LLMQuotaExceededError as exc:
+            raise HTTPException(429, str(exc)) from None
+        except (LLMError, httpx.HTTPError, TimeoutError, ValueError, RuntimeError):
+            raise HTTPException(502, "AI test failed. Check sign-in, model access, endpoint and timeout.") from None
+        finally:
+            if live_router is None:
+                await router.aclose()
+        latency = round((time.monotonic() - start) * 1000)
+        key = f"ai_tests:{mode}:{utc_now().date()}"
+        spend, calls = await rt.db.get_runtime_setting(key, [0.0, 0])
+        await rt.db.set_runtime_setting(key, [spend + result.estimated_cost_usd, calls + 1])
+        await rt.log(f"Tested {slot} AI in {latency} ms", actor=user.username)
+        rt.changed("health")
+        return {
+            "provider": result.provider_name, "model": result.model_name,
+            "probability_yes": result.raw_probability_yes, "latency_ms": latency,
+        }
 
 
 class ModeBody(BaseModel):

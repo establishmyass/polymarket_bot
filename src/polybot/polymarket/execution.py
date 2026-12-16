@@ -189,14 +189,13 @@ async def available_shares(db: Database, position: PositionRecord) -> Decimal:
 
 
 async def _buy_limit(
-    db: Database, settings: Settings, market: MarketCandidate, spend: Decimal, wrappable: Decimal
+    db: Database, settings: Settings, market: MarketCandidate, orders: list[OrderRecord], wrappable: Decimal
 ) -> str:
     """Recheck aggregate commitments while the transaction owns the ledger."""
     mode = settings.trading_mode
     if await db.is_market_blocked(market.market_id, mode):
         return "market_blocked"
-    if await db.daily_pnl_usd(mode) <= -settings.max_daily_loss_usd:
-        return "daily_loss_limit_reached"
+    spend = sum(decimal(o.reserved_usd) for o in orders)
     cash = decimal((await db.get_account(mode))["cash_usd"])
     if settings.can_auto_wrap:
         cash += max(Decimal(0), wrappable - await pending_cash(db, mode, "USDC.e"))
@@ -206,9 +205,17 @@ async def _buy_limit(
         decimal(p["shares"]) * decimal(p["current_bid"])
         for p in await db.list_positions(mode, status="open")
     )
+    if await db.daily_pnl_usd(mode) <= -settings.daily_loss_limit(float(equity)):
+        return "daily_loss_limit_reached"
     if spend > decimal(settings.max_trade_usd):
         return "max_trade_usd"
     rows = await db.exposure_rows(mode)
+    if settings.max_position_usd:
+        for token_id in {order.token_id for order in orders}:
+            committed = sum(decimal(r["cost_basis_usd"]) for r in rows if r["token_id"] == token_id)
+            reserved = sum(decimal(o.reserved_usd) for o in orders if o.token_id == token_id)
+            if committed + reserved > decimal(settings.max_position_usd):
+                return "max_position_usd"
     for reason, key, value, cap in (
         (
             "max_market_exposure_usd",
@@ -285,7 +292,7 @@ async def reserve_orders(
         reason = "engine_not_running"
     elif orders[0].side == OrderSide.BUY:
         reason = await _buy_limit(
-            db, settings, market, sum(decimal(o.reserved_usd) for o in orders), wrappable
+            db, settings, market, orders, wrappable
         )
     for order in orders:
         if order.side == "SELL":

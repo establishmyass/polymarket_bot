@@ -26,14 +26,6 @@ from polybot.models import (
 logger = logging.getLogger(__name__)
 
 
-def _secret_value(secret: Any) -> str:
-    if secret is None:
-        return ""
-    if hasattr(secret, "get_secret_value"):
-        return str(secret.get_secret_value()).strip()
-    return str(secret).strip()
-
-
 def build_llm_client(
     provider_kind: LLMProviderKind | str,
     *,
@@ -42,76 +34,26 @@ def build_llm_client(
     http_client: httpx.AsyncClient | None = None,
 ) -> LLMClient:
     """Instantiate an LLMClient for the requested provider from Settings."""
-    kind = str(provider_kind.value if hasattr(provider_kind, "value") else provider_kind).strip().lower()
+    slot = "fallback" if is_fallback else "primary"
+    config = settings.ai_provider(slot, str(provider_kind).strip().lower())
+    if config.auth_mode == "oauth":
+        from polybot.llm.cli_oauth_clients import CLI_CLIENTS
 
-    if kind == LLMProviderKind.ANTHROPIC.value:
-        api_key = (
-            _secret_value(settings.llm_fallback_api_key) or _secret_value(settings.anthropic_api_key)
-            if is_fallback
-            else _secret_value(settings.anthropic_api_key) or _secret_value(settings.llm_primary_api_key)
-        )
-        model = (
-            settings.llm_fallback_model.strip() or settings.anthropic_model
-            if is_fallback
-            else settings.anthropic_model
-        )
-        base_url = (
-            settings.llm_fallback_base_url.strip() or "https://api.anthropic.com"
-            if is_fallback
-            else "https://api.anthropic.com"
-        )
-        return AnthropicLLMClient(
-            api_key=api_key,
-            model=model,
-            base_url=base_url,
-            http_client=http_client,
+        return CLI_CLIENTS[config.provider](
+            settings=settings, model=config.model, effort=config.effort,
         )
 
-    if kind == LLMProviderKind.GEMINI.value:
-        api_key = (
-            _secret_value(settings.llm_fallback_api_key) or _secret_value(settings.gemini_api_key)
-            if is_fallback
-            else _secret_value(settings.gemini_api_key) or _secret_value(settings.llm_primary_api_key)
-        )
-        model = (
-            settings.llm_fallback_model.strip() or settings.gemini_model
-            if is_fallback
-            else settings.gemini_model
-        )
-        base_url = (
-            settings.llm_fallback_base_url.strip() or "https://generativelanguage.googleapis.com"
-            if is_fallback
-            else "https://generativelanguage.googleapis.com"
-        )
-        return GeminiLLMClient(
-            api_key=api_key,
-            model=model,
-            base_url=base_url,
-            http_client=http_client,
-        )
-
-    # Default: OpenAI-compatible (OpenAI, OpenRouter, DeepSeek, Groq, vLLM, Ollama, llama.cpp)
-    base_url = (
-        settings.llm_fallback_base_url.strip() or settings.llm_base_url
-        if is_fallback
-        else settings.llm_base_url
-    )
-    api_key = (
-        _secret_value(settings.llm_fallback_api_key)
-        if is_fallback
-        else _secret_value(settings.llm_primary_api_key)
-    )
-    model = (
-        settings.llm_fallback_model.strip() or settings.llm_model
-        if is_fallback
-        else settings.llm_model
-    )
-    return OpenAICompatLLMClient(
-        base_url=base_url,
-        api_key=api_key,
-        model=model,
-        http_client=http_client,
-    )
+    kwargs = {
+        "api_key": config.api_key.get_secret_value(), "model": config.model,
+        "timeout_seconds": settings.llm_timeout_seconds, "http_client": http_client,
+    }
+    if config.provider == LLMProviderKind.OPENAI_COMPAT:
+        return OpenAICompatLLMClient(base_url=config.base_url, allow_local=config.allow_local, **kwargs)
+    if is_fallback and settings.fallback is None and settings.llm_fallback_base_url:
+        kwargs["base_url"] = settings.llm_fallback_base_url
+    if config.provider == LLMProviderKind.ANTHROPIC:
+        return AnthropicLLMClient(**kwargs)
+    return GeminiLLMClient(**kwargs)
 
 
 class FallbackLLMRouter:
@@ -130,6 +72,7 @@ class FallbackLLMRouter:
         db: Database | None = None,
         open_position_reserve_ratio: float = 0.20,
     ) -> None:
+        self.configured = True
         self.primary = primary
         self.fallback = fallback
         self.settings = settings or Settings()
@@ -154,20 +97,22 @@ class FallbackLLMRouter:
         http_client: httpx.AsyncClient | None = None,
     ) -> FallbackLLMRouter:
         primary = build_llm_client(
-            settings.llm_provider,
+            settings.ai_provider('primary').provider,
             settings=settings,
             is_fallback=False,
             http_client=http_client,
         )
         fallback: LLMClient | None = None
-        if settings.llm_fallback_provider.strip():
+        if settings.ai_configured('fallback'):
             fallback = build_llm_client(
-                settings.llm_fallback_provider.strip(),
+                settings.ai_provider("fallback").provider,
                 settings=settings,
                 is_fallback=True,
                 http_client=http_client,
             )
-        return cls(primary=primary, fallback=fallback, settings=settings, db=db)
+        router = cls(primary=primary, fallback=fallback, settings=settings, db=db)
+        router.configured = settings.ai_configured()
+        return router
 
     async def aclose(self) -> None:
         await self.primary.aclose()
@@ -231,6 +176,8 @@ class FallbackLLMRouter:
         existing_position: PositionRecord | dict[str, Any] | None = None,
     ) -> ForecastResult:
         """Check quota and forecast using primary provider with automatic fallback failover."""
+        if not self.configured:
+            raise LLMError("Connect a primary AI provider first.")
         is_recheck = is_open_position or (existing_position is not None)
         await self.check_quota(is_open_position=is_recheck)
 

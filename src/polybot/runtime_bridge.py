@@ -36,6 +36,7 @@ from polybot.polymarket.execution import ACTIVE
 from polybot.polymarket.live import LivePolymarketAdapter
 from polybot.polymarket.paper import PaperPolymarketAdapter
 from polybot.research.aggregator import ResearchAggregator
+from polybot.runtime_settings import RESEARCH_FIELDS, TELEGRAM_FIELDS
 from polybot.strategy.engine import (
     BotEngine,
     CancelAllResult,
@@ -309,6 +310,10 @@ class BotTrader:
         self._auto_start_loops = auto_start_loops
         self._manual_scan_task: asyncio.Task[Any] | None = None
 
+        self._llm_http = llm_http_client
+        self._research_http = research_http_client
+        self._telegram_http = telegram_http_client
+        self._webhook_http = webhook_http_client
         self.llm_router = FallbackLLMRouter.from_settings(
             rt.settings,
             db=rt.db,
@@ -681,8 +686,33 @@ class BotTrader:
         self.engine.resumes_at = _parse_dt(state.get("resumes_at"))
 
     async def settings_changed(self, changes: dict[str, Any]) -> None:
-        self.researcher.clear_cache()
-        self.rt.changed("engine", "health")
+        settings = self.rt.settings
+        retiring = []
+        was_configured = self.llm_router.configured
+        if changes.keys() & {"primary", "fallback", "llm_timeout_seconds", "oauth"}:
+            retiring.append(self.llm_router)
+            self.llm_router = FallbackLLMRouter.from_settings(
+                settings, db=self.rt.db, http_client=self._llm_http,
+            )
+            self.engine.llm_router = self.health_diag.llm_router = self.llm_router
+        if changes.keys() & RESEARCH_FIELDS:
+            retiring.append(self.researcher)
+            self.researcher = ResearchAggregator.from_settings(settings, http_client=self._research_http)
+            self.engine.researcher = self.health_diag.researcher = self.researcher
+        if "webhook_url" in changes:
+            retiring.append(self.webhook)
+            self.webhook = WebhookNotifier.from_settings(settings, http_client=self._webhook_http)
+        if changes.keys() & TELEGRAM_FIELDS:
+            await self.telegram.aclose()
+            self.telegram = TelegramBotClient(
+                settings=settings, db=self.rt.db, engine=self.engine, inbox=self.inbox,
+                http_client=self._telegram_http,
+            )
+            await self.telegram.start_polling()
+        self.engine.refresh_timers(changes, activated=not was_configured and self.llm_router.configured)
+        for client in retiring:
+            await client.aclose()
+        self.rt.changed("engine", "health", "inbox")
 
     async def switch_mode(self, mode: str, *, actor: str) -> int:
         target = TradingMode(mode)

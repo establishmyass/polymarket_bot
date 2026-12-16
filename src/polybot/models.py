@@ -55,6 +55,9 @@ class LLMProviderKind(StrEnum):
     OPENAI_COMPAT = "openai_compat"
     ANTHROPIC = "anthropic"
     GEMINI = "gemini"
+    CODEX_OAUTH = "codex_oauth"
+    ANTIGRAVITY_OAUTH = "antigravity_oauth"
+    CLAUDE_OAUTH = "claude_oauth"
 
 
 class StrategyKind(StrEnum):

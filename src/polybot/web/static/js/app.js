@@ -33,6 +33,7 @@ function route() {
     if (v === name) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
+  if (name === "system") window.scrollTo(0, 0);
   $("#inbox").classList.toggle("compact", name !== "desk"); // one line per card off the Desk, on phones
   if (tab === "inbox" && id) wanted = focusCard(id) ? null : id;
   if (name === "decisions" && id) inspect(id);

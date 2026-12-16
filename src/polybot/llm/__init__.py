@@ -13,6 +13,11 @@ from polybot.llm.base import (
     clamp_probability,
     estimate_llm_cost_usd,
 )
+from polybot.llm.cli_oauth_clients import (
+    AntigravityOAuthLLMClient,
+    ClaudeOAuthLLMClient,
+    CodexOAuthLLMClient,
+)
 from polybot.llm.gemini_client import GeminiLLMClient
 from polybot.llm.openai_compat import OpenAICompatLLMClient
 from polybot.llm.parser import parse_forecast_payload, strip_thinking_and_fences
@@ -26,6 +31,9 @@ from polybot.llm.router import FallbackLLMRouter, build_llm_client
 
 __all__ = [
     "AnthropicLLMClient",
+    "AntigravityOAuthLLMClient",
+    "ClaudeOAuthLLMClient",
+    "CodexOAuthLLMClient",
     "FORECAST_JSON_SCHEMA",
     "FallbackLLMRouter",
     "GEMINI_FORECAST_SCHEMA",

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from polybot.config import sanitize_url
+from polybot.endpoints import EndpointTransport
 from polybot.models import ResearchSnippet
 from polybot.research.rss import (
     MAX_RSS_PAYLOAD_BYTES,
@@ -46,7 +47,7 @@ class SearxngSearchAdapter:
         self.base_url = base_url.rstrip("/")
         self._allowed_host = urlsplit(self.base_url).hostname or ""
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=timeout_seconds)
+        self._client = http_client or httpx.AsyncClient(timeout=timeout_seconds, transport=EndpointTransport(allow_local=True))
 
     async def aclose(self) -> None:
         if self._owns_client:

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "polymarket_bot"
-version = "0.1.1"
+version = "0.2.0"
 description = "24/7 AI-driven Polymarket trading, autonomous wallet manager, and Caddy HTTPS web dashboard for Podman."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -18,6 +18,7 @@ dependencies = [
     "pydantic>=2.9.0",
     "pydantic-settings>=2.6.0",
     "aiosqlite>=0.20.0",
+    "pycryptodome>=3.20.0",
     "feedparser>=6.0.11",
     "segno>=1.6.1",
     "orjson>=3.10.0",

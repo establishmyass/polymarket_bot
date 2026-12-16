@@ -7,7 +7,7 @@ umask 077
 die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
 
 bootstrap() {
-	local tool reply
+	local tool
 	local packages=() elevate=()
 	if [[ ! -r /etc/os-release ]] || ! grep -Eq '^ID="?(debian|ubuntu)"?$' /etc/os-release; then
 		die "This installer supports Debian and Ubuntu."
@@ -21,12 +21,7 @@ bootstrap() {
 	((${#packages[@]})) || return 0
 	if ((EUID != 0)); then
 		command -v sudo >/dev/null || die "Install these packages as root first: ${packages[*]}"
-		elevate=(sudo)
-		((NONINTERACTIVE)) && elevate+=(-n)
-	fi
-	if ((!NONINTERACTIVE)); then
-		read -r -p "Install ${packages[*]} using apt-get? [Y/n] " reply
-		[[ ${reply,,} =~ ^(y|yes)?$ ]] || die "Missing required packages."
+		elevate=(sudo -n)
 	fi
 	"${elevate[@]}" apt-get update
 	"${elevate[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y "${packages[@]}"
@@ -34,15 +29,11 @@ bootstrap() {
 
 install_bot() {
 	local repo=https://github.com/establishmyass/polymarket_bot.git
-	local dir reply origin
-	local secrets=(DASHBOARD_PASSWORD DASHBOARD_PASSWORD_HASH LLM_API_KEY ANTHROPIC_API_KEY GEMINI_API_KEY TELEGRAM_BOT_TOKEN)
+	local dir origin
+	local secrets=(DASHBOARD_PASSWORD DASHBOARD_PASSWORD_HASH)
 	export -n "${secrets[@]}"
 	if ((EUID == 0)); then dir=/opt/polymarket_bot; else dir=$HOME/polymarket_bot; fi
 	dir=${INSTALL_DIR:-$dir}
-	if ((!NONINTERACTIVE)); then
-		read -r -p "Install directory [$dir]: " reply
-		dir=${reply:-$dir}
-	fi
 	dir=${dir%/}
 	[[ $dir =~ ^/[a-zA-Z0-9._+/-]+$ && $(realpath -m -- "$dir") == "$dir" && ! -L $dir ]] ||
 		die "INSTALL_DIR must be an absolute directory without links, spaces or traversal."
@@ -61,36 +52,42 @@ install_bot() {
 		https://github.com/establishmyass/polymarket) git remote set-url origin "$repo" ;;
 		*) die "Unexpected origin. Choose a polymarket_bot checkout." ;;
 		esac
-		[[ $(git branch --show-current) == master && -z $(git status --porcelain --untracked-files=no) ]] ||
-			die "Use a clean master checkout. Save local changes before upgrading."
-		git pull --ff-only origin master
-		[[ $(git rev-parse HEAD) == "$(git rev-parse FETCH_HEAD)" ]] || die "Local commits are ahead of master."
+		git fetch origin master
+		# Never let a checkout or reset replace the operator's ignored secrets or ledger.
+		[[ -z $(git ls-files -- .env data) && -z $(git ls-tree --name-only origin/master -- .env data) ]] ||
+			die "Refusing to replace a tracked .env or data directory."
+		if git show-ref --verify --quiet refs/heads/master; then
+			[[ -z $(git ls-tree --name-only master -- .env data) ]] || die "Local master tracks private files."
+			git checkout -f master
+		else
+			git checkout -f -b master origin/master
+		fi
+		git reset --hard origin/master
 	else
 		git clone --branch master -- "$repo" "$dir"
 		cd "$dir"
 	fi
-	if ((NONINTERACTIVE)); then
-		export "${secrets[@]}"
-		./setup.sh --non-interactive </dev/null
-	else
-		./setup.sh </dev/tty
-	fi
+	export "${secrets[@]}" NONINTERACTIVE
+	./setup.sh "$@"
 }
 
 # Keep the entire bootstrap, including child processes, off the curl stream.
 main() {
-	(( $# <= 1 )) || die "Usage: install.sh [--non-interactive]"
-	case ${1:-} in
-	--non-interactive) NONINTERACTIVE=1 ;;
-	-h | --help) echo "Usage: install.sh [--non-interactive] (see README.md for environment variables)"; return ;;
-	"") NONINTERACTIVE=${NONINTERACTIVE:-0} ;;
-	*) die "Usage: install.sh [--non-interactive]" ;;
-	esac
+	local arg
+	NONINTERACTIVE=${NONINTERACTIVE:-0}
+	for arg in "$@"; do
+		case $arg in
+		--non-interactive) NONINTERACTIVE=1 ;;
+		--reconfigure) ;;
+		-h | --help) echo "Usage: install.sh [--non-interactive] [--reconfigure]"; return ;;
+		*) die "Usage: install.sh [--non-interactive] [--reconfigure]" ;;
+		esac
+	done
 	case $NONINTERACTIVE in
-	1) install_bot </dev/null ;;
+	1) install_bot "$@" </dev/null ;;
 	0)
-		(: </dev/tty) 2>/dev/null || die "No terminal. Use --non-interactive and supply dashboard credentials."
-		install_bot </dev/tty
+		(: </dev/tty) 2>/dev/null || die "No terminal. Use --non-interactive."
+		install_bot "$@" </dev/tty
 		;;
 	*) die "NONINTERACTIVE must be 0 or 1." ;;
 	esac

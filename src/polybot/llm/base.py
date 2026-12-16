@@ -7,6 +7,7 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from tenacity import (
@@ -17,6 +18,7 @@ from tenacity import (
 )
 
 from polybot.config import sanitize_url
+from polybot.endpoints import local_host
 from polybot.models import (
     ForecastResult,
     MarketCandidate,
@@ -141,8 +143,7 @@ def estimate_llm_cost_usd(
 
 def is_local_endpoint(base_url: str) -> bool:
     """Return True if ``base_url`` targets a local inference server (Ollama/vLLM/llama.cpp)."""
-    lower = base_url.strip().lower()
-    return any(host in lower for host in ("127.0.0.1", "localhost", "::1", "0.0.0.0", ":11434"))
+    return local_host(urlsplit(base_url).hostname or "")
 
 
 async def run_with_retries[T](

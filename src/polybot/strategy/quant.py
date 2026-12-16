@@ -52,7 +52,7 @@ def is_daily_loss_breached(
     max_daily_loss_pct: float | None = None,
 ) -> tuple[bool, float]:
     """Return ``(breached, effective_loss_limit_usd)`` for today's realized+unrealized PnL."""
-    limit_usd = float(settings.max_daily_loss_usd)
+    limit_usd = settings.daily_loss_limit(bankroll_usd or 0.0)
     if max_daily_loss_pct is not None and bankroll_usd is not None and bankroll_usd > 0:
         pct_limit = float(bankroll_usd) * float(max_daily_loss_pct)
         limit_usd = min(limit_usd, pct_limit)
@@ -429,6 +429,8 @@ def evaluate_directional_trade(
         ),
         ("AVAILABLE_CASH", max(0.0, cash_usd)),
     ]
+    if settings.max_position_usd:
+        cap_candidates.append(("MAX_POSITION_USD", settings.max_position_usd))
     if market.category.strip():
         cap_candidates.insert(
             3,

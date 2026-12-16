@@ -12,7 +12,6 @@ import asyncio
 import getpass
 import os
 import re
-import secrets
 import shutil
 import sqlite3
 import sys
@@ -26,7 +25,6 @@ from polybot.models import ComponentHealth, DoctorReport, TradingMode
 from polybot.security import (
     check_secret_path,
     hash_password,
-    read_secret_file,
     resolve_password_verifier,
 )
 
@@ -123,41 +121,14 @@ def cmd_hash_password(args: argparse.Namespace) -> int:
 # --- init-wallet -------------------------------------------------------------------------
 
 
-def _write_new(path: Path, text: str) -> None:
-    """Create a 0600 file; fails if anything (even a symlink) is already there."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-
-
 def cmd_init_wallet(settings: Settings, args: argparse.Namespace) -> int:
-    from polybot.polymarket.wallet_chain import create_keystore, load_wallet
+    from polybot.polymarket.wallet_chain import initialize_wallet, load_wallet
 
     keystore = Path(args.keystore) if args.keystore else settings.keystore_path
     password_file = Path(args.password_file or settings.wallet_password_file.strip() or keystore.with_name("wallet.password"))
-    check_secret_path(keystore)
-    check_secret_path(password_file)
-    if password_file.absolute() == keystore.absolute():
-        raise ValueError("Passphrase and keystore paths must be distinct")
-    if keystore.exists():
-        print(f"{keystore} already exists. Nothing was changed; move it away first if you really want a new wallet.", file=sys.stderr)
-        return 1
-    keystore.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if keystore.parent.stat().st_mode & 0o077:
-        raise PermissionError("Wallet directory must have mode 0700")
-    if password_file.exists():
-        passphrase = read_secret_file(password_file).rstrip("\r\n")
-        if len(passphrase) < 12:
-            print(f"{password_file} holds a passphrase shorter than 12 characters.", file=sys.stderr)
-            return 1
-    else:
-        password_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        passphrase = secrets.token_urlsafe(32)
-        _write_new(password_file, passphrase + "\n")
     settings.wallet_keystore_path = str(keystore)
-    address = create_keystore(settings, passphrase)
+    settings.wallet_password_file = str(password_file)
+    address = initialize_wallet(settings)
     groups = " ".join([address[:2], *re.findall(".{1,4}", address[2:])])
     print(f"Created {keystore} (mode 0600), encrypted with the passphrase in {password_file}.")
     print(f"Address: {address}")
@@ -166,7 +137,7 @@ def cmd_init_wallet(settings: Settings, args: argparse.Namespace) -> int:
     print(f"  WALLET_KEYSTORE_PATH={keystore}\n  WALLET_PASSWORD_FILE={password_file}\n  POLYMARKET_FUNDER_ADDRESS={address}")
     print("Back up both files. Anyone with both can spend from this wallet.")
     if args.print_private_key:
-        print(f"Private key (keep it offline): {load_wallet(settings, passphrase).key.hex()}")
+        print(f"Private key (keep it offline): {load_wallet(settings).key.hex()}")
     return 0
 
 

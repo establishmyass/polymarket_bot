@@ -15,8 +15,10 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import AsyncIterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -772,7 +774,8 @@ def installer(tmp_path: Path) -> dict[str, str]:
     tools.mkdir()
     for name in (
         "awk", "bash", "cat", "chmod", "cp", "dirname", "env", "find", "head", "ls", "mkdir",
-        "mktemp", "mv", "od", "python3", "readlink", "realpath", "rm", "sed", "stat", "tail", "tr",
+        "install", "mktemp", "mv", "od", "python3", "readlink", "realpath", "rm", "sed", "sort",
+        "stat", "tail", "tee", "test", "tr",
     ):
         (tools / name).symlink_to(shutil.which(name))
 
@@ -786,17 +789,20 @@ def installer(tmp_path: Path) -> dict[str, str]:
     stub("id", "echo 1000")
     stub("getent", "echo /usr/sbin/nologin")
     stub("chown", "exit 0")
-    stub("curl", '[[ $* == *"http://127.0.0.1:"*"/healthz" ]]')
+    stub("curl", '[[ $* == *"http://127.0.0.1:"*"/healthz" ]]; echo "${HEALTH_STATUS:-200}"')
+    stub("sudo", '[[ $1 == -n ]]; shift; exec "$@"')
+    stub("sleep", "exit 0")
+    stub("systemctl", 'echo "$*" >>"$HOME/services.log"')
     stub("git", """
         echo "$*" >>"$HOME/git.log"
         case "$1" in
             clone)
                 [[ $* == "clone --branch master -- https://github.com/establishmyass/polymarket_bot.git $INSTALL_DIR" ]]
                 mkdir -p "$INSTALL_DIR/.git"
-                cp -r "$SOURCE"/{setup.sh,.env.example,deploy} "$INSTALL_DIR/" ;;
+                cp -r "$SOURCE"/{setup.sh,.env.example,deploy} "$INSTALL_DIR/"
+                sed -i "s|/etc/caddy|$HOME/etc/caddy|g" "$INSTALL_DIR/setup.sh" ;;
             remote) echo https://github.com/establishmyass/polymarket_bot.git ;;
-            branch) echo master ;;
-            status|pull|rev-parse) ;;
+            fetch|ls-files|ls-tree|show-ref|checkout|reset) ;;
             *) exit 2 ;;
         esac
     """)
@@ -804,7 +810,9 @@ def installer(tmp_path: Path) -> dict[str, str]:
         echo "$*" >>"$HOME/docker.log"
         case "$1" in
             build|compose) ;;
-            run) exec "$PYTHON" -m polybot.cli hash-password --password-stdin ;;
+            run) if [[ $2 == -d ]]; then echo peer; else exec "$PYTHON" -m polybot.cli hash-password --password-stdin; fi ;;
+            port) echo "127.0.0.1:$PEER_PORT" ;;
+            rm) ;;
             *) exit 2 ;;
         esac
     """)
@@ -829,7 +837,7 @@ def test_piped_install_and_direct_update(installer: dict[str, str], tmp_path: Pa
     settings = cli.read_env(env)
     assert stat.S_IMODE(env.stat().st_mode) == 0o600
     assert settings["CADDY_MODE"] == "local" and settings["TRADING_MODE"] == "paper"
-    assert settings["GEMINI_MODEL"] == "gemini-2.5-pro" and settings["GEMINI_API_KEY"] == secret
+    assert not settings["GEMINI_API_KEY"] and settings["LLM_PROVIDER"] == "openai_compat"
     assert verify_password(PASSWORD, settings["DASHBOARD_PASSWORD_HASH"])
     assert PASSWORD not in env.read_text()
     for value in (PASSWORD, secret):
@@ -843,10 +851,11 @@ def test_piped_install_and_direct_update(installer: dict[str, str], tmp_path: Pa
         [ROOT / "install.sh"], cwd=tmp_path, check=True, timeout=30,
         env=installer | {"NONINTERACTIVE": "1"}, stdin=subprocess.DEVNULL,
     )
-    assert "pull --ff-only origin master" in (tmp_path / "git.log").read_text()
+    commands = (tmp_path / "git.log").read_text()
+    assert all(c in commands for c in ("fetch origin master", "checkout -f master", "reset --hard origin/master"))
     assert env.read_bytes() == before and ledger.read_text() == "keep"
     failed = subprocess.run(
-        [ROOT / "install.sh", "--non-interactive"], cwd=tmp_path, timeout=30,
+        [ROOT / "install.sh", "--non-interactive", "--reconfigure"], cwd=tmp_path, timeout=30,
         env=installer | {"DASHBOARD_PASSWORD": "short", "HOST_PORT": "9123"},
         capture_output=True, text=True,
     )
@@ -860,10 +869,6 @@ def test_piped_install_and_direct_update(installer: dict[str, str], tmp_path: Pa
     ("CADDY_DOMAIN", "bad..example.com"), ("CADDY_DOMAIN", "https://bad.example"),
     ("CADDY_DOMAIN", "bad-.example"), ("CADDY_DOMAIN", "a" * 64 + ".example"),
     ("HOST_PORT", "0"), ("HOST_PORT", "65536"), ("HOST_PORT", "80;echo"),
-    ("LLM_BASE_URL", "https://bad..example"), ("LLM_BASE_URL", "http://localhost:65536"),
-    ("LLM_API_KEY", "x\nTRADING_MODE=live"), ("TELEGRAM_BOT_TOKEN", "invalid"),
-    ("LLM_PROVIDER", "other"), ("DEFAULT_WITHDRAW_ADDRESS", "0x123"),
-    ("PAPER_STARTING_BALANCE_USD", "-4"), ("TRADING_MODE", "yes"),
 ])
 def test_install_rejects_bad_input(installer: dict[str, str], key: str, value: str) -> None:
     result = subprocess.run(
@@ -875,9 +880,10 @@ def test_install_rejects_bad_input(installer: dict[str, str], key: str, value: s
     assert not (Path(installer["INSTALL_DIR"]) / ".env").exists()
 
 
-def test_install_container_https(installer: dict[str, str], tmp_path: Path) -> None:
-    env = installer | {
-        "CADDY_DOMAIN": "bot.example.com", "CADDY_MODE": "container", "DASHBOARD_PASSWORD_HASH": VERIFIER,
+@pytest.mark.parametrize("mode", [{}, {"CADDY_MODE": "container"}])
+def test_install_container_https(installer: dict[str, str], tmp_path: Path, mode: dict[str, str]) -> None:
+    env = installer | mode | {
+        "CADDY_DOMAIN": "bot.example.com", "DASHBOARD_PASSWORD_HASH": VERIFIER,
         "LLM_PROVIDER": "anthropic", "ANTHROPIC_MODEL": "test-model", "DEFAULT_WITHDRAW_ADDRESS": FRIEND,
         "TELEGRAM_BOT_TOKEN": "123:example", "TELEGRAM_CHAT_ID": "123", "TELEGRAM_USER_ID": "123",
     }
@@ -886,9 +892,175 @@ def test_install_container_https(installer: dict[str, str], tmp_path: Path) -> N
     settings = cli.read_env(root / ".env")
     assert settings["PUBLIC_ORIGIN"] == "https://bot.example.com"
     assert settings["FORWARDED_ALLOW_IPS"] == "10.89.77.2"
-    assert settings["ANTHROPIC_MODEL"] == "test-model" and settings["TELEGRAM_USER_ID"] == "123"
+    assert settings["ANTHROPIC_MODEL"] != "test-model" and not settings["TELEGRAM_USER_ID"]
     assert "compose.caddy.yaml" in (tmp_path / "docker.log").read_text()
     assert "reverse_proxy 10.89.77.10:8080" in (root / "deploy/rendered/Caddyfile").read_text()
+
+
+def test_two_tty_prompts_only_and_generated_password(installer: dict[str, str], tmp_path: Path) -> None:
+    prompts = [
+        "HTTPS domain (e.g. bot.example.com, or leave blank for local SSH-only): ",
+        "Web panel admin password (leave blank to auto-generate a strong password): ",
+    ]
+    for script in ("install.sh", "setup.sh"):
+        for line in (ROOT / script).read_text().splitlines():
+            if re.search(r"\bread\b.*-p ", line):
+                assert any(text in line for text in prompts)
+    run = subprocess.run(
+        [shutil.which("script"), "-qec", 'cat "$SOURCE/install.sh" | bash', "/dev/null"],
+        env=installer | {"SHELL": "/bin/bash"}, cwd=tmp_path, input="\n\n", text=True,
+        capture_output=True, timeout=20,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert all(run.stdout.count(text) == 1 for text in prompts)
+    assert run.stdout.index(prompts[0]) < run.stdout.index(prompts[1])
+    password = re.search(r"Password: ([A-Za-z0-9]{20})\n", run.stdout)[1]
+    assert run.stdout.count(password) == 1 and "Username: admin" in run.stdout
+    assert "Next step: Sign in to the web panel -> System -> AI Providers" in run.stdout
+    env = Path(installer["INSTALL_DIR"]) / ".env"
+    assert password not in env.read_text()
+    verifier = cli.read_env(env)["DASHBOARD_PASSWORD_HASH"]
+    assert verifier.startswith("pbkdf2_sha256$600000$") and verify_password(password, verifier)
+
+
+def test_interrupted_upgrade_with_real_git_and_quadlet(installer: dict[str, str], tmp_path: Path) -> None:
+    repo = tmp_path / "upstream"
+    root = Path(installer["INSTALL_DIR"])
+    tools = Path(installer["PATH"])
+    git = shutil.which("git")
+    assert git is not None
+    repo.mkdir()
+
+    def command(*args: str, cwd: Path = repo) -> str:
+        return subprocess.check_output([git, *args], cwd=cwd, text=True, timeout=10).strip()
+
+    command("init", "-q", "-b", "master")
+    script = (ROOT / "setup.sh").read_text()
+    for directory in ("/etc/caddy", "/etc/containers/systemd", "/etc/systemd/system"):
+        script = script.replace(directory, str(tmp_path / directory.lstrip("/")))
+    # Use a local generator stand-in even on machines without Quadlet.
+    script = script.replace("/usr/libexec/podman/quadlet", str(tools / "quadlet"))
+    (repo / "setup.sh").write_text(script)
+    (repo / "setup.sh").chmod(0o700)
+    shutil.copytree(ROOT / "deploy", repo / "deploy", ignore=shutil.ignore_patterns("rendered"))
+    shutil.copy(ROOT / ".env.example", repo / ".env.example")
+    command("add", ".")
+    command("-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-qm", "old")
+    command("clone", "-q", str(repo), str(root))
+    (repo / "release").write_text("new")
+    command("add", "release")
+    command("-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-qm", "new")
+    (root / "release").write_text("untracked partial file")
+    (root / "setup.sh").write_text("exit 99")
+    (root / "data").mkdir()
+    (root / "data/ledger").write_text("preserve me")
+    env = root / ".env"
+    env.write_text(
+        "DASHBOARD_USERNAME=admin\nDASHBOARD_PASSWORD_HASH='" + VERIFIER + "'\n"
+        "CADDY_MODE=local\nPUBLIC_ORIGIN=http://127.0.0.1:8090\nHOST_PORT=8090\n"
+        "SESSION_SECRET=" + "a" * 64 + "\nTRADING_MODE=paper\nLLM_API_KEY=keep-me\n"
+    )
+    before = env.read_bytes()
+    stubs = {
+        "git": f'if [[ $1 == remote ]]; then echo https://github.com/establishmyass/polymarket_bot.git; else exec {git} "$@"; fi',
+        "podman": 'if [[ $1 == --version ]]; then echo "podman version 5.7.0"; else [[ $1 == build ]]; fi',
+        "quadlet": 'echo "polymarket-bot.service ExecStart="',
+        "loginctl": "exit 0",
+    }
+    for name, body in stubs.items():
+        path = tools / name
+        path.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
+        path.chmod(0o700)
+    run = subprocess.run(
+        [ROOT / "install.sh", "--non-interactive"], cwd=tmp_path, env=installer,
+        capture_output=True, text=True, timeout=20,
+    )
+    assert run.returncode == 0, run.stderr
+    assert "Podman 5.7.0: Quadlet unit" in run.stdout
+    assert "Password: (your password)" in run.stdout
+    assert command("rev-parse", "HEAD", cwd=root) == command("rev-parse", "HEAD")
+    assert (root / "release").read_text() == "new"
+    assert env.read_bytes() == before and (root / "data/ledger").read_text() == "preserve me"
+    calls = (tmp_path / "services.log").read_text()
+    assert calls.index("daemon-reload") < calls.index("restart polymarket-bot.service")
+
+
+def test_partial_install_recovers_and_checks_200(installer: dict[str, str], tmp_path: Path) -> None:
+    def run(**more: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [ROOT / "install.sh", "--non-interactive"], env=installer | more, cwd=tmp_path,
+            capture_output=True, text=True, timeout=20,
+        )
+    assert run(DASHBOARD_PASSWORD_HASH=VERIFIER).returncode == 0
+    root = Path(installer["INSTALL_DIR"])
+    env = root / ".env"
+    env.write_text("DASHBOARD_PASSWORD_HASH=invalid\nLLM_API_KEY=keep\n")
+    (root / "data" / "session.secret").write_text("9" * 64)
+    (root / "untracked.txt").write_text("untouched")
+    result = run()
+    assert result.returncode == 0, result.stderr
+    password = re.search(r"Password: ([A-Za-z0-9]{20})\n", result.stdout)[1]
+    values = cli.read_env(env)
+    assert verify_password(password, values["DASHBOARD_PASSWORD_HASH"])
+    assert values["LLM_API_KEY"] == "keep" and not values.get("SESSION_SECRET")
+    assert (root / "untracked.txt").read_text() == "untouched"
+    assert run(HEALTH_STATUS="302").returncode != 0
+
+
+def test_automatic_host_caddy_and_rollback(installer: dict[str, str], tmp_path: Path) -> None:
+    class Peer(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"10.0.1.2")
+
+    def stub(name: str, body: str) -> None:
+        target = tmp_path / "bin" / name
+        target.write_text('#!/bin/bash\nset -eu\necho "$0 $*" >>"$HOME/caddy.log"\n' + body + "\n")
+        target.chmod(0o700)
+
+    stub("apt-get", 'if [[ $1 == install ]]; then mv "$HOME/bin/caddy.pending" "$HOME/bin/caddy"; fi')
+    stub("caddy.pending", '[[ ${INVALID:-} != yes ]]')
+    stub("ufw", 'if [[ $1 == status ]]; then echo "Status: active"; fi')
+    caddy = tmp_path / "etc" / "caddy"
+    caddy.mkdir(parents=True)
+    original = "another.example.org {\n\trespond 200\n}\n"
+    config = caddy / "Caddyfile"
+    config.write_text(original)
+    site = caddy / "conf.d" / "polymarket_bot.caddy"
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Peer) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            def run(domain: str, **extra: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [ROOT / "install.sh", "--non-interactive"], cwd=tmp_path,
+                    env=installer | dict(PEER_PORT=str(server.server_port), CADDY_DOMAIN=domain,
+                                         DASHBOARD_PASSWORD_HASH=VERIFIER) | extra,
+                    capture_output=True, text=True, timeout=20,
+                )
+            assert run("a.example.com", INVALID="yes").returncode != 0
+            assert config.read_text() == original and not site.exists()
+            for prefix in ("a", "b"):
+                result = run(f"{prefix}.example.com")
+                assert result.returncode == 0, result.stderr
+                assert f"{prefix}.example.com {{" in site.read_text()
+                assert "reverse_proxy 127.0.0.1:8090" in site.read_text()
+                assert config.read_text().startswith(original)
+                assert config.read_text().count(f"import {caddy}/conf.d/*.caddy") == 1
+            assert any(p.read_text() == original for p in caddy.glob("Caddyfile.bak.*"))
+            commands = (tmp_path / "caddy.log").read_text()
+            assert "apt-get update" in commands and "apt-get install -y caddy" in commands
+            assert f"caddy validate --config {config} --adapter caddyfile" in commands
+            assert "ufw allow 80/tcp" in commands and "ufw allow 443/tcp" in commands
+            assert "enable --now caddy\nreload caddy" in (tmp_path / "services.log").read_text()
+            assert run("c.example.com", INVALID="yes").returncode != 0
+            assert "b.example.com {" in site.read_text()
+            assert run("").returncode == 0 and not site.exists()
+            site.write_text("unmanaged")
+            assert run("c.example.com").returncode != 0 and site.read_text() == "unmanaged"
+        finally:
+            server.shutdown()
 
 
 def test_render_deploy_matches_setup_sh(tmp_path: Path) -> None:

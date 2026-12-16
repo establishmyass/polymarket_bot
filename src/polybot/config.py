@@ -7,12 +7,13 @@ import logging
 import re
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, Field, SecretStr, field_validator
+from pydantic import AliasChoices, BaseModel, Field, PrivateAttr, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from polybot.endpoints import local_host
 from polybot.models import LLMProviderKind, TradingMode, WalletType
 
 _PRIVATE_KEY_RE = re.compile(r"(?i)\b0x[a-f0-9]{64,}\b")
@@ -69,6 +70,40 @@ def _secret_str_val(secret: SecretStr | None) -> str:
     return secret.get_secret_value().strip()
 
 
+SECRET_FIELDS = frozenset({"tavily_api_key", "exa_api_key", "brave_api_key", "telegram_bot_token", "webhook_url"})
+SLOTS = ("primary", "fallback")
+MODELS = {
+    "openai_compat": ["gpt-4o-mini", "gpt-5.4", "gpt-5-mini"],
+    "anthropic": ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
+    "gemini": ["gemini-2.5-pro", "gemini-2.5-flash"],
+    "codex_oauth": ["gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-5.4"],
+    "antigravity_oauth": ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "claude-opus-5-5", "claude-sonnet-5-5"],
+    "claude_oauth": ["claude-sonnet-5-5", "claude-opus-5-5", "claude-fable-5-2", "claude-haiku-5-5"],
+}
+
+
+def credential_status(secret: SecretStr | None) -> dict[str, Any]:
+    masked = mask_secret_value(secret)
+    return {"configured": bool(masked), "masked": masked}
+
+
+class AIProvider(BaseModel, extra="forbid", hide_input_in_errors=True):
+    enabled: bool = True
+    auth_mode: Literal["api_key", "oauth"] = "api_key"
+    provider: LLMProviderKind = LLMProviderKind.OPENAI_COMPAT
+    model: str = Field(max_length=160, pattern=r"^[a-zA-Z0-9_][a-zA-Z0-9_./:@+-]*$")
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    base_url: str = ""
+    allow_local: bool = False
+    api_key: SecretStr = SecretStr("")
+
+    def public(self) -> dict[str, Any]:
+        fields = self.model_dump(mode="json", exclude={"api_key"})
+        if self.base_url and ("@" in self.base_url or "?" in self.base_url):
+            fields["base_url"] = sanitize_url(self.base_url)
+        return {**fields, "api_key": credential_status(self.api_key)}
+
+
 class Settings(BaseSettings):
     """Typed environment settings for polybot with secret protection."""
 
@@ -121,6 +156,12 @@ class Settings(BaseSettings):
     default_withdraw_address: str = ""
 
     # --- AI Providers & Calibration ------------------------------------------
+    primary: AIProvider | None = None
+    fallback: AIProvider | None = None
+    claude_code_oauth_token: SecretStr | None = None
+    llm_timeout_seconds: float = Field(default=90, ge=1, le=600)
+    _signed_in: set[str] = PrivateAttr(default_factory=set)
+    _redactor: Any = PrivateAttr(default=None)
     llm_provider: LLMProviderKind = LLMProviderKind.OPENAI_COMPAT
     llm_base_url: str = "https://api.openai.com/v1"
     llm_primary_api_key: SecretStr | None = Field(
@@ -159,6 +200,8 @@ class Settings(BaseSettings):
     brave_api_key: SecretStr | None = None
 
     # --- Hybrid Strategy & Risk Guardrails -----------------------------------
+    max_position_usd: float = Field(default=0, ge=0.0)
+    max_daily_loss_pct: float = Field(default=0, ge=0.0, le=1.0)
     max_trade_usd: float = Field(default=25.0, gt=0.0)
     max_market_exposure_usd: float = Field(default=75.0, gt=0.0)
     max_event_exposure_usd: float = Field(default=120.0, gt=0.0)
@@ -271,6 +314,49 @@ class Settings(BaseSettings):
     def extra_rss_feed_list(self) -> list[str]:
         return [u.strip() for u in self.extra_rss_feeds.split(",") if u.strip()]
 
+    def ai_provider(self, slot: str, kind: str | None = None) -> AIProvider:
+        """Use the saved slot or derive it from older .env settings until the first save."""
+        saved = getattr(self, slot)
+        if saved and (kind is None or saved.provider == kind):
+            return saved
+        fallback = slot == "fallback"
+        name = kind or (self.llm_fallback_provider if fallback else self.llm_provider) or "openai_compat"
+        oauth = name.endswith("_oauth")
+        key = self.llm_fallback_api_key if fallback else self.llm_primary_api_key
+        model = self.llm_fallback_model if fallback else ""
+        base_url = ""
+        if name == "openai_compat":
+            base_url = (self.llm_fallback_base_url if fallback else "") or self.llm_base_url
+            model = model or self.llm_model
+        elif name in ("anthropic", "gemini"):
+            credential = getattr(self, f"{name}_api_key")
+            key = (key or credential) if fallback else (credential or key)
+            model = model or getattr(self, f"{name}_model")
+        elif oauth:
+            key = None
+        return AIProvider(
+            enabled=not fallback or bool(self.llm_fallback_provider),
+            auth_mode="oauth" if oauth else "api_key", provider=name,
+            model=model or MODELS[name][0], effort="high" if oauth else None,
+            base_url=base_url, allow_local=local_host(urlsplit(base_url).hostname or ""),
+            api_key=key or SecretStr(""),
+        )
+
+    def ai_configured(self, slot: str = "primary") -> bool:
+        config = self.ai_provider(slot)
+        if not config.enabled:
+            return False
+        if config.auth_mode == "oauth":
+            return config.provider in self._signed_in
+        return bool(_secret_str_val(config.api_key)) or (
+            config.allow_local and local_host(urlsplit(config.base_url).hostname or "")
+        )
+
+    def daily_loss_limit(self, equity: float) -> float:
+        if self.max_daily_loss_pct and equity > 0:
+            return min(self.max_daily_loss_usd, equity * self.max_daily_loss_pct)
+        return self.max_daily_loss_usd
+
     def collect_secret_values(self) -> list[str]:
         """Collect all non-empty raw secret strings for log scrubbing."""
         secret_fields: list[SecretStr | None] = [
@@ -287,6 +373,9 @@ class Settings(BaseSettings):
             self.brave_api_key,
             self.telegram_bot_token,
             self.webhook_url,
+            self.claude_code_oauth_token,
+            self.primary.api_key if self.primary else None,
+            self.fallback.api_key if self.fallback else None,
         ]
         values: list[str] = []
         for item in secret_fields:
@@ -298,7 +387,42 @@ class Settings(BaseSettings):
     def to_public_dict(self) -> dict[str, Any]:
         """Export masked settings safe for GET /api/settings responses."""
         return {
+            "providers": {
+                slot: self.ai_provider(slot).public() | {
+                    "configured": self.ai_configured(slot), "saved": getattr(self, slot) is not None,
+                }
+                for slot in SLOTS
+            },
+            "models": MODELS,
+            "secrets": {key: credential_status(getattr(self, key)) for key in SECRET_FIELDS},
             "mutable": {
+                "paper_starting_balance_usd": self.paper_starting_balance_usd,
+                "llm_timeout_seconds": self.llm_timeout_seconds,
+                "enable_rss_news": self.enable_rss_news,
+                "extra_rss_feeds": ", ".join(
+                    sanitize_url(url) if "@" in url or "?" in url else url for url in self.extra_rss_feed_list
+                ),
+                "searxng_base_url": sanitize_url(self.searxng_base_url)
+                if "@" in self.searxng_base_url or "?" in self.searxng_base_url else self.searxng_base_url,
+                "telegram_chat_id": self.telegram_chat_id,
+                "telegram_user_id": self.telegram_user_id,
+                "enable_telegram_withdrawals": self.enable_telegram_withdrawals,
+                "enable_telegram_withdraw_confirm": self.enable_telegram_withdrawals,
+                "default_withdraw_address": self.default_withdraw_address,
+                "polymarket_funder_address": self.polymarket_funder_address,
+                "polymarket_verified_eoa": self.polymarket_verified_eoa,
+                "polymarket_allow_approvals": self.polymarket_allow_approvals,
+                "polymarket_allow_operator_approvals": self.polymarket_allow_operator_approvals,
+                "max_position_usd": self.max_position_usd,
+                "max_daily_loss_pct": self.max_daily_loss_pct,
+                "max_book_age_ms": self.max_book_age_ms,
+                "max_pair_skew_ms": self.max_pair_skew_ms,
+                "max_unhedged_ms": self.max_unhedged_ms,
+                "max_unwind_loss_usd": self.max_unwind_loss_usd,
+                "max_fee_per_gas_gwei": self.max_fee_per_gas_gwei,
+                "max_priority_fee_gwei": self.max_priority_fee_gwei,
+                "max_tx_gas_pol": self.max_tx_gas_pol,
+                "cancel_open_orders_on_shutdown": self.cancel_open_orders_on_shutdown,
                 "max_trade_usd": self.max_trade_usd,
                 "max_market_exposure_usd": self.max_market_exposure_usd,
                 "max_event_exposure_usd": self.max_event_exposure_usd,
@@ -347,32 +471,8 @@ class Settings(BaseSettings):
                 "polygon_fallback_rpc_urls": [
                     sanitize_url(u) for u in self.rpc_urls[1:]
                 ],
-                "llm_provider": self.llm_provider.value,
-                "llm_base_url": sanitize_url(self.llm_base_url),
-                "llm_model": self.llm_model,
-                "llm_primary_api_key_masked": mask_secret_value(self.llm_primary_api_key),
-                "anthropic_model": self.anthropic_model,
-                "anthropic_api_key_masked": mask_secret_value(self.anthropic_api_key),
-                "gemini_model": self.gemini_model,
-                "gemini_api_key_masked": mask_secret_value(self.gemini_api_key),
-                "llm_fallback_provider": self.llm_fallback_provider,
-                "llm_fallback_base_url": sanitize_url(self.llm_fallback_base_url),
-                "llm_fallback_model": self.llm_fallback_model,
-                "llm_fallback_api_key_masked": mask_secret_value(self.llm_fallback_api_key),
-                "enable_rss_news": self.enable_rss_news,
-                "extra_rss_feeds": [sanitize_url(u) for u in self.extra_rss_feed_list],
-                "searxng_base_url": sanitize_url(self.searxng_base_url),
-                "tavily_configured": bool(_secret_str_val(self.tavily_api_key)),
-                "exa_configured": bool(_secret_str_val(self.exa_api_key)),
-                "brave_configured": bool(_secret_str_val(self.brave_api_key)),
-                "telegram_configured": bool(
-                    _secret_str_val(self.telegram_bot_token) and self.telegram_chat_id.strip()
-                ),
-                "enable_telegram_withdrawals": self.enable_telegram_withdrawals,
-                "webhook_url": sanitize_url(_secret_str_val(self.webhook_url)),
-                "max_fee_per_gas_gwei": self.max_fee_per_gas_gwei,
-                "max_priority_fee_gwei": self.max_priority_fee_gwei,
-                "max_tx_gas_pol": self.max_tx_gas_pol,
+                "has_wallet": bool(self.polymarket_private_key or self.keystore_path.exists()),
+                "llm_primary_api_key_masked": mask_secret_value(self.ai_provider("primary").api_key),
             },
         }
 
@@ -382,6 +482,9 @@ class RedactingLogFilter(logging.Filter):
 
     def __init__(self, secret_values: Sequence[str] = ()) -> None:
         super().__init__()
+        self.update(secret_values)
+
+    def update(self, secret_values: Sequence[str]) -> None:
         self._secrets: list[str] = sorted(
             {s for s in secret_values if len(s) >= 6},
             key=len,
@@ -449,7 +552,7 @@ def install_log_redaction(
     """Attach RedactingLogFilter to the root logger, its handlers, and named loggers."""
     if logger_names is None and not logging.getLogger().handlers:
         logging.basicConfig()
-    log_filter = RedactingLogFilter(settings.collect_secret_values())
+    log_filter = settings._redactor = RedactingLogFilter(settings.collect_secret_values())
     targets = list(logger_names) if logger_names is not None else [
         "",
         "polybot",

@@ -7,6 +7,7 @@ from typing import Any
 
 import httpx
 
+from polybot.endpoints import EndpointTransport
 from polybot.llm.base import (
     TRANSIENT_HTTP_STATUSES,
     LLMClient,
@@ -41,6 +42,7 @@ class OpenAICompatLLMClient(LLMClient):
         model: str = "gpt-4o-mini",
         provider_name: str = "openai_compat",
         timeout_seconds: float = 45.0,
+        allow_local: bool = False,
         max_retries: int = 3,
         retry_initial_seconds: float = 0.25,
         http_client: httpx.AsyncClient | None = None,
@@ -53,7 +55,7 @@ class OpenAICompatLLMClient(LLMClient):
         self.max_retries = max_retries
         self.retry_initial_seconds = retry_initial_seconds
         self._owns_client = http_client is None
-        self._client = http_client or httpx.AsyncClient(timeout=timeout_seconds)
+        self._client = http_client or httpx.AsyncClient(timeout=timeout_seconds, transport=EndpointTransport(allow_local=allow_local))
         self._is_local = is_local_endpoint(self.base_url)
 
     async def aclose(self) -> None:
@@ -75,7 +77,7 @@ class OpenAICompatLLMClient(LLMClient):
         url = self._endpoint()
 
         async def _attempt() -> dict[str, Any]:
-            resp = await self._client.post(url, headers=self._headers(), json=payload)
+            resp = await self._client.post(url, headers=self._headers(), json=payload, follow_redirects=False)
             if resp.status_code in TRANSIENT_HTTP_STATUSES:
                 log_sanitized_http_error(self.provider_name, url, resp.status_code)
                 raise LLMTransientError(f"Upstream transient HTTP {resp.status_code}")

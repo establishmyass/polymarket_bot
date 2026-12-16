@@ -7,7 +7,7 @@ const qs = (q) => new URLSearchParams(Object.entries(q).filter(([, v]) => v != n
 /** FastAPI sends a string for our errors and a list for validation errors. */
 const reason = (d) => (typeof d === "string" ? d : Array.isArray(d) ? d.map((e) => e.msg).join("; ") : null);
 
-async function call(method, path, body) {
+async function call(method, path, body, timeout = 30_000) {
   let res;
   try {
     res = await fetch(`/api${path}`, {
@@ -15,7 +15,7 @@ async function call(method, path, body) {
       credentials: "same-origin",
       headers: { "X-CSRF-Token": csrf, ...(body && { "Content-Type": "application/json" }) },
       body: body && JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(timeout),
     });
   } catch {
     throw new Error("The bot did not answer. Check your connection, then look at the page before trying again.");
@@ -48,3 +48,7 @@ export const saveSettings = (changes, password) => call("PUT", "/settings", { ch
 export const switchMode = (mode, password) => call("POST", "/mode", { mode, password });
 export const testConnection = (name) => call("POST", "/health/test", { name });
 export const log = (q) => call("GET", `/log?${qs(q)}`);
+export const oauthStatus = () => call("GET", "/oauth/status");
+export const oauth = (provider, action, body) => call("POST", `/oauth/${enc(provider)}/${enc(action)}`, body);
+export const testAI = (slot) => call("POST", "/ai/test", { slot }, 610_000);
+export const initWallet = () => call("POST", "/wallet/init");

@@ -1,7 +1,7 @@
-import { rejectWithdrawal, transactions } from "../api.js";
+import { initWallet, rejectWithdrawal, transactions } from "../api.js";
 import { now } from "../clock.js";
 import { openWithdraw, review } from "../components/withdraw.js";
-import { address, h, stamp, sync } from "../dom.js";
+import { address, closeSheet, h, sheet, stamp, sync } from "../dom.js";
 import { qty, when, words } from "../format.js";
 import { on } from "../state.js";
 
@@ -24,16 +24,35 @@ const STATUS = {
 export function wallet(root) {
   const balances = h("tbody"), synced = h("p.dim"), noBalances = h("p.dim");
   const sends = h("div.rows"), noSends = h("p.dim", {}, "No withdrawals yet.");
-  const deposit = h("div"), chain = h("div.rows"), noChain = h("p.dim"), chainError = h("p.error", { role: "alert" });
+  const setup = h("div"), deposit = h("div"), chain = h("div.rows"), noChain = h("p.dim"), chainError = h("p.error", { role: "alert" });
   root.append(
     h("section.wide", {}, h("h2", {}, "Balances"), noBalances, h("table", {}, balances), synced,
       h("div.actions", {}, h("button.primary", { type: "button", onclick: () => openWithdraw() }, "Send to a wallet…"))),
-    h("section", {}, h("h2", {}, "Add money"), deposit),
+    h("section", {}, h("h2", {}, "Wallet setup"), setup, deposit),
     h("section.wide", {}, h("h2", {}, "Withdrawals"), noSends, sends),
     h("section", {}, h("h2", {}, "On-chain transactions"), noChain, chainError, chain));
 
+  const created = h("p.dim.hint", { role: "status" });
+  const create = h("button.quiet", { type: "button", onclick: () => {
+    const error = h("p.error", { role: "alert" });
+    const confirm = h("button.primary", { type: "button", onclick: async () => {
+      confirm.disabled = true;
+      try {
+        await initWallet();
+        created.textContent = "Wallet created. Back up wallet.json and wallet.password securely. Keep both files private.";
+        create.hidden = true;
+        closeSheet();
+      } catch (err) { error.textContent = err.message; confirm.disabled = false; }
+    } }, "Create encrypted wallet");
+    sheet(h("h2", {}, "Create a wallet on this server?"),
+      h("p", {}, "The server will store the encrypted key and its password as private files. Anyone with both files can spend from the wallet. This does not enable live trading."),
+      error, h("div.actions", {}, confirm, h("button.quiet", { type: "button", onclick: closeSheet }, "Cancel")));
+  } }, "Create wallet");
+  setup.append(create, created);
   let shown;
   on("wallet", (w) => {
+    create.hidden = w.has_wallet || w.mode === "live";
+    if (w.has_wallet && !created.textContent) created.textContent = "A wallet is configured.";
     const b = w.balances;
     noBalances.hidden = !!b;
     noBalances.textContent = "Balances appear after the trading engine syncs the wallet.";

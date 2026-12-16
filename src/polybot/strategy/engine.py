@@ -206,6 +206,7 @@ class BotEngine:
 
         self._scan_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
+        self._wake = {name: asyncio.Event() for name in ("scan", "guardian", "wallet_sync")}
         self._tasks: list[asyncio.Task[Any]] = []
         self._pending_cancel_retry: dict[str, dict[str, Any]] = {}
         self._last_markets: list[MarketCandidate] = []
@@ -369,6 +370,17 @@ class BotEngine:
     # Loop 1: Discovery, Research, AI Forecast & Quant Execution
     # -----------------------------------------------------------------------
 
+    def refresh_timers(self, changes: dict[str, Any], *, activated: bool) -> None:
+        for name, event in self._wake.items():
+            if f"{name}_interval_seconds" in changes or (name == "scan" and activated):
+                event.set()
+
+    async def _next_tick(self, name: str) -> None:
+        event = self._wake[name]
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(event.wait(), timeout=getattr(self.settings, f"{name}_interval_seconds"))
+        event.clear()
+
     async def _scan_loop(self) -> None:
         while not self._stop_event.is_set():
             try:
@@ -381,11 +393,7 @@ class BotEngine:
                 seconds=self.settings.scan_interval_seconds
             )
             self._emit("engine")
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(
-                    self._stop_event.wait(),
-                    timeout=self.settings.scan_interval_seconds,
-                )
+            await self._next_tick("scan")
 
     async def _get_latest_market_decision(self, market_id: str) -> dict[str, Any] | None:
         async with self.db.conn.execute(
@@ -492,7 +500,7 @@ class BotEngine:
             bankroll_usd = max(0, cash_usd + positions_val)
             daily_pnl = await self.db.daily_pnl_usd(self.mode)
 
-            breached, loss_limit = is_daily_loss_breached(daily_pnl, self.settings)
+            breached, loss_limit = is_daily_loss_breached(daily_pnl, self.settings, bankroll_usd=bankroll_usd)
             if breached:
                 resumes = next_utc_midnight(ts_now)
                 await self.pause(
@@ -512,6 +520,10 @@ class BotEngine:
                     "steps": {},
                     "skips": {"daily_loss_limit_reached": 1},
                 }
+
+            if self.llm_router is None or not self.llm_router.configured:
+                self._emit("engine", "health", "inbox")
+                return {"skipped": True, "reason": "ai_unconfigured", "steps": {}, "skips": {}}
 
             scan_id = await self.db.start_scan_run(self.mode)
             steps: dict[str, int] = {
@@ -572,7 +584,10 @@ class BotEngine:
                         _bump_skip("book_unavailable")
                         continue
 
-                    research = await self.researcher.gather(market.question)
+                    router, researcher = self.llm_router, self.researcher
+                    if not router.configured:
+                        break
+                    research = await researcher.gather(market.question)
                     steps["researched"] += 1
 
                     last_decision = await self._get_latest_market_decision(market.market_id)
@@ -591,7 +606,9 @@ class BotEngine:
                         continue
 
                     try:
-                        forecast = await self.llm_router.forecast(
+                        if router is not self.llm_router or researcher is not self.researcher:
+                            break
+                        forecast = await router.forecast(
                             market,
                             research,
                             is_open_position=has_open,
@@ -630,6 +647,10 @@ class BotEngine:
                         created_at=ts_now,
                     )
 
+                    if router is not self.llm_router or researcher is not self.researcher:
+                        decision.skip_code = "settings_changed"
+                        await self.db.insert_ai_decision(decision)
+                        break
                     # Record paid forecasts even when Stop or stale books preclude a trade.
                     if self.state != EngineStateName.RUNNING:
                         decision.skip_code = "engine_not_running"
@@ -769,11 +790,7 @@ class BotEngine:
                 await self.run_guardian_once()
             except Exception:
                 logger.exception("Unhandled error in guardian_loop")
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(
-                    self._stop_event.wait(),
-                    timeout=self.settings.guardian_interval_seconds,
-                )
+            await self._next_tick("guardian")
 
     async def run_guardian_once(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Mark open positions to best_bid, retry halt cancels, sweep stale orders, run exits & arb."""
@@ -988,11 +1005,7 @@ class BotEngine:
                 await self.run_wallet_sync_once()
             except Exception:
                 logger.exception("Unhandled error in wallet_loop")
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(
-                    self._stop_event.wait(),
-                    timeout=self.settings.wallet_sync_interval_seconds,
-                )
+            await self._next_tick("wallet_sync")
 
     async def run_wallet_sync_once(self, *, now: datetime | None = None) -> dict[str, Any]:
         """Sync 4 wallet balances, snapshot equity, check gas, auto-redeem, and prompt profits."""
