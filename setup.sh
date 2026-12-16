@@ -374,7 +374,7 @@ configure_caddy() {
 	[[ -z $old_site ]] || as_root rm -f "$old_site"
 	[[ -z $old_legacy ]] || as_root rm -f "$old_legacy"
 	if ((host)); then
-		if command -v ufw >/dev/null && as_root env LC_ALL=C ufw status | grep -q '^Status: active'; then
+		if command -v ufw >/dev/null && as_root env LC_ALL=C ufw status | grep '^Status: active' >/dev/null; then
 			as_root ufw allow 80/tcp
 			as_root ufw allow 443/tcp
 		fi

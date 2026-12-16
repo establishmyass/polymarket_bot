@@ -23,6 +23,8 @@ const CHECKS = {
   volume: ["Traded in the last day", money],
   edge: ["Edge after costs", points],
   confidence: ["AI confidence", (v) => pct(v)],
+  cited_evidence_departure: ["Cited evidence", (v) => typeof v === "object" && v
+    ? `${pts(v.departure)} · ${v.citations} cited` : pts(v)],
   hours_to_end: ["Hours until it ends", qty],
   days_to_end: ["Days until it ends", qty],
   price: ["Price", cents],
@@ -159,7 +161,7 @@ function body(d, close) {
     ],
     votes.length > 0 && [
       h("h3", {}, "The AI panel"),
-      h("table", {}, h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Role"), h("th.num", { scope: "col" }, "YES"), h("th.num", { scope: "col" }, "Confidence"), h("th.num", { scope: "col" }, "Said"))),
+      h("table.votes", {}, h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Role"), h("th.num", { scope: "col" }, "YES"), h("th.num", { scope: "col" }, "Confidence"), h("th.num", { scope: "col" }, "Said"))),
         h("tbody", {}, votes.map((v) => h("tr", {}, h("th", { scope: "row" }, words(v.role), h("span.dim", {}, ` ${[v.provider, v.model].filter(Boolean).join(", ")}`)),
           h("td.num", {}, pct(v.p_raw, 1)), h("td.num", {}, pct(v.confidence)),
           h("td.num", {}, words(v.recommended_action), v.rule_veto && [" ", h("span.failed", {}, "Rule veto")]))))),
@@ -190,7 +192,7 @@ function body(d, close) {
       h("h3", {}, "Every check"),
       h("table", {}, h("thead", {}, h("tr", {}, h("th", { scope: "col" }, "Check"), h("th.num", { scope: "col" }, "Value"), h("th.num", { scope: "col" }, "Your limit"))),
         h("tbody", {}, d.checks.map((c) => {
-          const [label, fmt] = CHECKS[c.id] ?? [c.label ?? words(c.id), (v) => (typeof v === "number" ? qty(v, 4) : String(v ?? "—"))];
+          const [label, fmt] = CHECKS[c.id] ?? [c.label ?? words(c.id), (v) => (typeof v === "number" ? qty(v, 4) : Array.isArray(v) ? v.join(" – ") : String(v ?? "—"))];
           return h("tr", {}, h("th", { scope: "row" }, label, c.ok === false && [" ", h("span.failed", {}, "Failed")]),
             h("td.num", {}, fmt(c.value)), h("td.num", {}, fmt(c.limit)));
         }))),

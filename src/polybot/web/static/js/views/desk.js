@@ -74,6 +74,7 @@ export function desk(root) {
     noPositions.textContent = `No open positions.${e?.state === "running" && e.next_scan_at ? ` Next scan in ${mmss(e.next_scan_at - now())}.` : ""}`;
   };
   on("positions", empty);
+  on("engine", empty);
   setInterval(empty, 1000);
 
   on("orders", (rows) => {

@@ -1,6 +1,6 @@
 """FastAPI application: public shell and assets, security headers, lifecycle.
 
-Public: ``/healthz``, ``/``, ``/static/<build>/...`` and ``POST /api/auth/login``. None of
+Public: ``/healthz``, ``/``, ``/static/<build>/...``, ``GET /api/auth/session`` and ``POST /api/auth/login``. None of
 them holds user or trading data, so alert links opened from Telegram or webmail (which
 arrive without the ``SameSite=Strict`` cookie) still load the page. Everything else under
 ``/api`` needs the session (see ``api.guard``).
@@ -94,7 +94,9 @@ class SecurityHeaders:
             await send(message)
 
         # Check access before FastAPI attempts to decode even a malformed request body.
-        if api and (scope["method"], scope["path"]) != ("POST", "/api/auth/login"):
+        if api and (scope["method"], scope["path"]) not in {
+            ("POST", "/api/auth/login"), ("GET", "/api/auth/session"),
+        }:
             request = Request(scope)
             try:
                 request.state.session = await guard(request, request.app.state.rt)

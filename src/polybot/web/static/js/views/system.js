@@ -184,14 +184,14 @@ export function system(root) {
   function drawMode() {
     const e = state.engine, hl = state.health;
     if (!e || !hl) return;
-    const [name, , about] = MODES[e.mode] ?? MODES.paper, ready = gate ? gate.can_arm : hl.golive.every((c) => c.ok);
+    const [name, , about] = MODES[e.mode] ?? MODES.paper, ready = !!gate?.can_arm;
     modeText.replaceChildren(h("b", {}, `${name}. `), about);
     // A restart never raises the risk above TRADING_MODE in .env (startup_mode on the server).
     envNote.hidden = !(RISK[e.mode] > RISK[e.env_mode]);
     envNote.textContent = `TRADING_MODE in .env is ${e.env_mode}, so a restart returns to paper.`;
     for (const [m, b] of Object.entries(to)) {
       b.hidden = m === e.mode;
-      b.disabled = real(m) && !ready;
+      b.disabled = m === "live" ? !gate?.can_go_live : m === "canary" && !ready;
     }
     notReady.hidden = real(e.mode) || ready;
   }
@@ -225,8 +225,19 @@ export function system(root) {
       { name: "Lost today", used: Math.max(0, -n.daily_pnl), cap: n.loss_cap },
       { name: "Peak drawdown", used: n.drawdown, cap: n.drawdown_cap },
     ], (m) => m.name, meter);
-    const blocked = [...r.blocking_reasons, ...gate.golive.filter((c) => !c.ok).map((c) => c.label)];
+    const reasons = {
+      insufficient_resolved_clusters: "More independent events must resolve.",
+      insufficient_shadow_days: "Run Shadow on more days.",
+      paired_brier_not_significant: "The model has yet to beat the market with 95% confidence.",
+      shadow_net_pnl_non_positive: "Shadow needs a profit after trading and model costs.",
+      account_cannot_buy: "The account cannot open trades.",
+      account_cannot_sell: "The account cannot close trades.",
+      adverse_60s_markout: "Fills show excessive adverse price movement after 60 seconds.",
+    };
+    const blocked = [...r.blocking_reasons.map((s) => reasons[s.split(":")[0]] ?? words(s)),
+      ...gate.golive.filter((c) => !c.ok).map((c) => c.label)];
     gateChecks.replaceChildren(...(blocked.length ? blocked.map((t) => h("li.warn", {}, t)) : [h("li.ok", {}, "Nothing. The canary can be armed.")]));
+    if (gate.can_arm && !gate.can_go_live) gateChecks.append(h("li.warn", {}, "Live needs a completed, profitable Canary record."));
     arm.hidden = real(gate.mode);
     arm.disabled = !gate.can_arm;
   }
@@ -244,7 +255,7 @@ export function system(root) {
     connections(ensemble, s, "Ensemble", {
       enable_ensemble_panel: "Ask all three models and blend them (blind forecaster, rule lawyer, supervisor)",
       market_blend_weight_ai: "Weight of the AI in the blend with the market price (0 to 1)",
-      enable_endgame_data_bonds: "Trade near-certain endgame markets backed by official data",
+      enable_endgame_data_bonds: "Scan for near-resolution markets backed by official data",
       enable_structural_scanner: "Scan for structural mispricing across related markets",
     });
     connections(research, s, "Research", {

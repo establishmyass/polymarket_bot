@@ -353,7 +353,7 @@ class BotEngine:
                 f"Cancelled {cancelled_count} resting entry order(s): {reason}",
                 data={"market_id": market_id, "reason": reason, "count": cancelled_count},
             )
-            self._emit("orders", "log")
+            self._emit("orders", "exposure", "decisions", "log")
         return cancelled_count
 
     async def load_state(self) -> EngineStatus:
@@ -531,7 +531,7 @@ class BotEngine:
             actor=actor,
             data={"reason": reason, "cancelled": cancelled, "not_cancelled": not_cancelled},
         )
-        self._emit("engine", "orders", "log")
+        self._emit("engine", "orders", "exposure", "decisions", "log")
         return {
             "state": EngineStateName.STOPPED.value,
             "cancelled": cancelled,
@@ -1274,7 +1274,7 @@ class BotEngine:
 
         if self.state == EngineStateName.STOPPED:
             if summary["retried_cancels"] > 0:
-                self._emit("orders", "engine", "log")
+                self._emit("orders", "engine", "exposure", "decisions", "log")
             return summary
 
         summary["resolutions_synced"] = await self._maybe_sync_resolutions()
@@ -1703,7 +1703,7 @@ class BotEngine:
             self._pending_cancel_retry.pop(order_id, None)
             self._last_order_mid.pop(order_id, None)
             await self.db.log_event("INFO", "orders", f"Cancelled order {order_id}", actor=actor)
-            self._emit("orders", "log")
+            self._emit("orders", "exposure", "decisions", "log")
         else:
             await self.db.log_event(
                 "WARNING",

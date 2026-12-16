@@ -28,6 +28,7 @@ async function call(method, path, body, timeout = 30_000) {
 }
 
 export const me = () => call("GET", "/auth/me");
+export const session = () => call("GET", "/auth/session");
 export const login = (username, password) => call("POST", "/auth/login", { username, password });
 export const logout = () => call("POST", "/auth/logout").then(() => onSignedOut());
 export const control = (verb, body) => call("POST", `/control/${verb}`, body);

@@ -88,7 +88,8 @@ $("#login").addEventListener("submit", async (e) => {
   button.disabled = false;
 });
 
-api.me().then(start, () => {
+function showLogin() {
   $("#login").hidden = false;
   $("#username").focus();
-});
+}
+api.session().then((s) => s.signed_in ? api.me().then(start) : showLogin()).catch(showLogin);

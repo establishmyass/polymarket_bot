@@ -53,6 +53,8 @@ FUNNEL = (
     ("open", "Open markets"),
     ("passed_filters", "Passed your filters"),
     ("researched", "Researched by AI"),
+    ("llm_evaluated", "Evaluated by AI"),
+    ("had_edge", "Edge after costs"),
     ("edge", "Edge after costs"),
     ("traded", "Traded"),
 )

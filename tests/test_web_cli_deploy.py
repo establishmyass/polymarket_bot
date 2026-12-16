@@ -216,6 +216,11 @@ async def test_public_shell_and_static_assets(tmp_path: Path) -> None:
 
 
 PRIVATE = [
+    ("POST", "/api/engine/resume"), ("POST", "/api/promotion/arm-canary"), ("GET", "/api/promotion/status"),
+    ("GET", "/api/account"), ("POST", "/api/account/session-signer"), ("POST", "/api/account/verify"),
+    ("POST", "/api/account/authorize-session"), ("POST", "/api/account/provision"),
+    ("GET", "/api/account/bridge/assets"), ("POST", "/api/account/bridge/deposit"),
+    ("POST", "/api/wallet/withdraw"), ("POST", "/api/wallet/init"), ("POST", "/api/ai/test"),
     ("GET", "/api/auth/me"), ("POST", "/api/auth/logout"), ("GET", "/api/events"), ("GET", "/api/overview"),
     ("POST", "/api/control/pause"), ("POST", "/api/control/resume"), ("POST", "/api/control/halt"), ("POST", "/api/control/scan"),
     ("GET", "/api/positions/p1/close-quote"), ("POST", "/api/positions/p1/close"), ("POST", "/api/positions/p1/merge"),
@@ -260,12 +265,14 @@ async def test_all_mutations_require_current_session_csrf_after_rotation(tmp_pat
 
 async def test_login_csrf_and_overview(tmp_path: Path) -> None:
     async with running(make_settings(tmp_path)) as (_, client):
+        assert (await client.get("/api/auth/session")).json() == {"signed_in": False}
         assert (await client.post("/api/auth/login", json={"username": "admin", "password": "nope"})).status_code == 401
         r = await client.post("/api/auth/login", json={"username": "admin", "password": PASSWORD})
         cookie = r.headers["set-cookie"].lower()
         assert "httponly" in cookie and "samesite=strict" in cookie and "path=/" in cookie and "secure" not in cookie
         csrf = {"X-CSRF-Token": r.json()["csrf_token"]}
         assert (await client.get("/api/auth/me")).json()["username"] == "admin"
+        assert (await client.get("/api/auth/session")).json() == {"signed_in": True}
 
         overview = (await client.get("/api/overview")).json()
         assert set(overview) == SLICES
@@ -277,6 +284,7 @@ async def test_login_csrf_and_overview(tmp_path: Path) -> None:
         assert (await client.post("/api/control/pause", headers=csrf)).json()["state"] == "paused"
 
         assert (await client.post("/api/auth/logout", headers=csrf)).status_code == 200
+        assert (await client.get("/api/auth/session")).json() == {"signed_in": False}
         assert (await client.get("/api/overview")).status_code == 401
 
 
@@ -1040,7 +1048,7 @@ def test_automatic_host_caddy_and_rollback(installer: dict[str, str], tmp_path: 
 
     stub("apt-get", 'if [[ $1 == install ]]; then mv "$HOME/bin/caddy.pending" "$HOME/bin/caddy"; fi')
     stub("caddy.pending", '[[ ${INVALID:-} != yes ]]')
-    stub("ufw", 'if [[ $1 == status ]]; then echo "Status: active"; fi')
+    stub("ufw", 'if [[ $1 == status ]]; then echo "Status: active"; printf "%262144s\\n" rules; fi')
     caddy = tmp_path / "etc" / "caddy"
     caddy.mkdir(parents=True)
     original = "another.example.org {\n\trespond 200\n}\n"

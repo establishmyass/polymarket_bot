@@ -274,7 +274,7 @@ class Runtime:
     action_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def __post_init__(self) -> None:
-        self.hub = Hub(Board(self).readers(), build=self.build, refresh=("engine", "inbox"))
+        self.hub = Hub(Board(self).readers(), build=self.build, refresh=("engine", "inbox", "orders", "exposure"))
         self.inbox = InboxService(db=self.db, settings=self.settings, hub=self.hub)
         self.oauth = OAuthManager(self.settings, self.store, self.oauth_changed)
 
@@ -585,6 +585,12 @@ async def me(user: User, rt: RT) -> dict[str, Any]:
     return {"ok": True, "username": user.username, "csrf_token": rt.sessions.generate_csrf_token(user.session_id), "mode": rt.mode}
 
 
+@router.get("/auth/session")
+async def session_status(request: Request, rt: RT) -> dict[str, bool]:
+    session = rt.sessions.verify_session_cookie(request.cookies.get(rt.sessions.cookie_name), touch=False)
+    return {"signed_in": session is not None}
+
+
 @private.post("/auth/logout")
 async def logout(request: Request, response: Response, user: User, rt: RT) -> dict[str, Any]:
     rt.sessions.revoke_session(user.session_id)
@@ -693,7 +699,7 @@ async def halt(user: User, rt: RT) -> dict[str, Any]:
         f"Stopped trading: {cancelled} open order(s) cancelled, {len(left)} not",
         actor=user.username, level="warning" if left else "info", not_cancelled=left,
     )
-    rt.changed("engine", "orders", "decisions")
+    rt.changed("engine", "orders", "exposure", "decisions")
     return {"state": "stopped", "cancelled": cancelled, "not_cancelled": left}
 
 
@@ -761,7 +767,7 @@ async def cancel_order(oid: str, user: User, rt: RT) -> dict[str, Any]:
     if left:
         raise HTTPException(409, f"Not cancelled: {left[0]['reason']}.")
     await rt.log("Cancelled an order", actor=user.username, order=oid)
-    rt.changed("orders", "engine", "decisions")
+    rt.changed("orders", "engine", "exposure", "decisions")
     return {"ok": True, "id": oid}
 
 
@@ -1488,6 +1494,8 @@ async def promotion_status(rt: RT) -> dict[str, Any]:
     report = await rt.promotion_report()
     nav = await rt.db.get_daily_nav_risk_metrics(rt.mode)
     golive = await rt.golive()
+    can_arm = report.eligible_for_canary and all(c.get("ok") for c in golive)
+    can_go_live = can_arm and (await rt.promotion_report(target_mode="live")).eligible_for_canary
     return {
         "mode": rt.mode,
         "report": report.model_dump(mode="json"),
@@ -1500,7 +1508,7 @@ async def promotion_status(rt: RT) -> dict[str, Any]:
         },
         "canary": {"bankroll": s.canary_max_bankroll_usd, "order_risk": s.canary_max_order_risk_usd},
         "golive": golive,
-        "can_arm": report.eligible_for_canary and all(c.get("ok") for c in golive),
+        "can_arm": can_arm, "can_go_live": can_go_live,
     }
 
 

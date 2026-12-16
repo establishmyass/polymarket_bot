@@ -1133,6 +1133,7 @@ async def test_e2e_shadow_to_canary_promotion_gate_and_5usd_cap(tmp_path: Path) 
         assert status["report"]["paired_brier_upper_95"] < 0.0
         assert status["report"]["brier_skill_score"] > 0.0
         assert status["can_arm"] is True
+        assert status["can_go_live"] is False
 
         # 3. Direct jump to full LIVE is STILL blocked until completed positive Canary cycles exist!
         blocked_live = await client.post(

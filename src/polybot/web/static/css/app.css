@@ -63,7 +63,7 @@ label { display: block; margin: 1rem 0 .375rem; font-weight: 700; }
 #system .settings { grid-template-columns: minmax(0, 1fr); }
 #system .settings label.check, #system .settings .actions { grid-column: 1 / -1; }
 #system .provider .actions { gap: .5rem; }
-#system :is(input, button, select, summary) { scroll-margin-block: 10rem 5rem; }
+main :is(input, button, select, summary, a) { scroll-margin-block: 10rem 5rem; }
 @media (min-width: 23rem) {
   .model-row:has(> :last-child:not([hidden])) { grid-template-columns: minmax(0, 1.6fr) minmax(9rem, 1fr); }
 }
@@ -176,6 +176,12 @@ main { max-width: 84rem; margin: 0 auto; padding: 1.25rem var(--gutter) 6rem; }
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; font-weight: 400; padding: .4rem 0; border-bottom: 1px solid var(--line); }
 td.num { text-align: right; }
+#inspector .num { padding-inline-start: .625rem; }
+@media (max-width: 40rem) {
+  #inspector table { font-size: var(--t-s); }
+  #inspector table:not(.votes) .num { white-space: normal; overflow-wrap: anywhere; }
+  #inspector .votes th:first-child { overflow-wrap: anywhere; }
+}
 .sum th, .sum td { font-weight: 700; border-bottom-color: var(--edge); }
 
 /* dialogs: full-height sheet on phones */

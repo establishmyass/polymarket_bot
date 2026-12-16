@@ -1001,7 +1001,7 @@ async def test_inspection_is_public_and_only_confirmed_provision_omits_wallet(
     assert isinstance(factory.await_args.kwargs["api_key"], BuilderApiKey)
 
 
-@pytest.mark.parametrize(("country", "closed_only"), [("US", False), ("DE", False), ("NL", True)])
+@pytest.mark.parametrize(("country", "closed_only"), [("US", False), ("DE", False), ("GB", False), ("FR", False), ("NL", True)])
 async def test_close_only_cancels_entries_preserves_reductions(
     db, monkeypatch, region, country, closed_only
 ):

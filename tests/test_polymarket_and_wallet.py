@@ -1255,28 +1255,51 @@ async def test_live_boot_cannot_claim_ledger_or_buy_before_promotion(live_settin
         assert await db.get_runtime_setting("live_holder") is None
         assert (await db.get_engine_state())["state"] == "paused"
         assert not raw.risk_enabled and raw._poll and not raw._poll.done()
-        assert (await trader.engine.resume(actor="telegram:1")).state == "paused"
+        live_settings.telegram_user_id, live_settings.telegram_chat_id = "123", "456"
+        result = await trader.telegram.handle_update({
+            "update_id": 314, "message": {"text": "/resume", "date": int(time()),
+                "chat": {"type": "private", "id": 456}, "from": {"id": 123}},
+        })
+        assert result["handled"] and "RESUMED" not in result["reply"]
+        assert (await db.get_engine_state())["state"] == "paused"
         assert not venue.submissions
     finally:
         await trader.stop()
 
 
-async def test_live_gate_rechecked_after_signing(live_settings, db, chain, venue):
+@pytest.mark.parametrize("mode", ["live", "canary"])
+async def test_live_gate_rechecked_after_signing(live_settings, db, chain, venue, mode):
+    from tests.test_v030_web_cli import seed_shadow_record
+
+    await seed_shadow_record(db)
+    chain[1].allowances[PUSD, EXCHANGES[SettlementRoute.V1_STANDARD]] = MAX_UINT256
+    live_settings.enforce_shadow_promotion_gate = True
+    live_settings.trading_mode = TradingMode(mode)
+    if mode == "canary":
+        venue.mode = "canary"
+        chain = WalletChain(live_settings, db, InertAccount(), providers=[chain[1]]), chain[1]
+    else:
+        await db.upsert_position(PositionRecord(
+            id="canary-paid", mode="canary", market_id="settled", condition_id=CONDITION,
+            market_slug="settled", question="Settled?", outcome="YES", token_id=YES,
+            status="redeemed", realized_pnl_usd=1, closed_at=utc_now(),
+        ))
     raw = new_live(live_settings, db, chain, venue)
     await raw.connect()
     sign = venue.create_limit_order
 
     async def lose_eligibility(**kwargs):
         signed = await sign(**kwargs)
-        live_settings.enforce_shadow_promotion_gate = True
+        live_settings.promotion_min_resolved_clusters = 41
         return signed
 
     venue.create_limit_order = lose_eligibility
     try:
+        assert raw.risk_enabled and await db.get_runtime_setting("live_holder") == HOLDER
         with pytest.raises(PermissionError, match="insufficient_resolved_clusters"):
             await raw.place_order(map_market(sdk_market()), "YES", "BUY", 5, 0.40, post_only=True)
         assert not venue.submissions
-        (order,) = await db.list_orders("live")
+        (order,) = await db.list_orders(mode)
         assert order["status"] == "rejected" and not order["reserved_usd"]
     finally:
         await raw.close()

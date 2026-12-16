@@ -278,7 +278,12 @@ class TelegramBotClient:
 
         if cmd == "/resume":
             status = await self.engine.resume(actor=actor)
-            reply = "Trading RESUMED." if status.state == "running" else "Use the dashboard to resume stopped live trading."
+            if status.state == "running":
+                reply = "Trading RESUMED."
+            elif status.state == "stopped":
+                reply = "Use the dashboard to resume stopped real-money trading."
+            else:
+                reply = "Trading remains paused. Review the promotion and account checks on the dashboard."
             await self.send_message(reply, chat_id=str(chat_id))
             return {"handled": True, "command": "/resume", "reply": reply}
 
