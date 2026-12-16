@@ -3,7 +3,7 @@ import { now } from "../clock.js";
 import { address, h } from "../dom.js";
 import { mmss } from "../format.js";
 import { state } from "../state.js";
-import { modeBand } from "./header.js";
+import { modeBand, real } from "./header.js";
 
 const dialog = document.querySelector("#withdraw");
 const show = (...kids) => { dialog.replaceChildren(...kids.filter(Boolean)); if (!dialog.open) dialog.showModal(); };
@@ -11,7 +11,7 @@ const cancel = (label = "Cancel") => h("button.quiet", { type: "button", onclick
 
 /** Two steps: the server checks the draft, then you approve exactly what it read back. */
 export function openWithdraw({ amount = null, action_id = null } = {}) {
-  const live = state.engine?.mode === "live";
+  const live = real(state.engine?.mode);
   const error = h("p.error", { role: "alert" });
   const to = h("input.mono", { id: "to", name: "to", required: true, autocomplete: "off", autocapitalize: "off", spellcheck: "false", placeholder: "0x…", value: state.wallet?.default_to ?? "" });
   const sum = h("input", { id: "amount", name: "amount", required: true, inputmode: "decimal", value: amount == null ? "" : Number(amount).toFixed(2) });
@@ -21,7 +21,7 @@ export function openWithdraw({ amount = null, action_id = null } = {}) {
     error.textContent = "";
     next.disabled = true;
     try { review(await prepareWithdrawal({ to: to.value.trim(), amount: sum.value.trim(), action_id })); } catch (err) { error.textContent = err.message; next.disabled = false; }
-  } }, h("p.band", {}, ...modeBand(live)), h("h2", {}, live ? "Send money to a wallet" : "Practise sending to a wallet"),
+  } }, h("p.band", {}, ...modeBand(state.engine?.mode)), h("h2", {}, live ? "Send money to a wallet" : "Practise sending to a wallet"),
     h("label", { for: "to" }, "Polygon address"), to,
     h("label", { for: "amount" }, live ? "Amount in USDC.e" : "Simulated amount in pUSD"), sum,
     live && h("p.dim", {}, "Arrives as USDC.e on Polygon. If this is an exchange address, check that it accepts USDC.e on Polygon."),
@@ -30,7 +30,7 @@ export function openWithdraw({ amount = null, action_id = null } = {}) {
 
 /** The review card: full address in groups of four, the checks, a countdown, and the password in live. */
 export function review(w) {
-  const live = w.mode === "live";
+  const live = real(w.mode);
   const error = h("p.error", { role: "alert" }), left = h("span");
   const pw = live && h("input", { id: "pw", type: "password", required: true, autocomplete: "current-password" });
   const send = h("button.primary", { type: "submit" }, `${live ? "Send" : "Simulate sending"} ${w.amount} ${w.token}`);
@@ -47,7 +47,7 @@ export function review(w) {
     send.disabled = true;
     error.textContent = "";
     try { done(await confirmWithdrawal(w.id, pw ? pw.value : "")); } catch (err) { error.textContent = err.message; send.disabled = now() > w.expires_at; }
-  } }, h("p.band", {}, ...modeBand(live)), h("h2", {}, `Send ${w.amount} ${w.token}?`),
+  } }, h("p.band", {}, ...modeBand(w.mode)), h("h2", {}, `Send ${w.amount} ${w.token}?`),
     h("p", {}, "To this Polygon address. Compare every group with your wallet; transfers cannot be undone."),
     address(w.to),
     h("ul.checks", {}, w.checks.map((c) => h(`li.${c.ok ? "ok" : "warn"}`, {}, c.text))),
@@ -68,7 +68,7 @@ const OUTCOME = {
 
 function done(w) {
   const paper = w.mode === "paper";
-  show(h("p.band", {}, ...modeBand(!paper)),
+  show(h("p.band", {}, ...modeBand(w.mode)),
     h("h2", {}, w.status === "failed" ? "Not sent" : `${w.amount} ${w.token} ${paper ? "sent (simulated)" : w.status}`),
     h("p", {}, paper && w.status === "confirmed" ? "The simulated balance went down. No real money moved." : OUTCOME[w.status] ?? w.status),
     w.error && h("p.error", {}, w.error),

@@ -6,6 +6,12 @@ const NAMES = {
   api_key: { openai_compat: "OpenAI-compatible", anthropic: "Anthropic", gemini: "Gemini" },
 };
 const BUSY = ["installing", "starting", "awaiting_browser", "awaiting_code", "finishing"];
+/** The ensemble roles. The secondary slot is also the fallback when the panel is off. */
+const ROLES = {
+  primary: ["Primary — Blind Forecaster", "Enable forecasting"],
+  fallback: ["Secondary — Rule Lawyer & Skeptic", "Use as the second panel member, and as the fallback if the primary fails"],
+  tertiary: ["Tertiary — Disagreement Supervisor", "Use as the third panel member"],
+};
 const PHASE = {
   installing: "Installing the official CLI…", starting: "Starting sign-in…",
   finishing: "Verifying sign-in…", awaiting_browser: "Waiting for approval", awaiting_code: "Waiting for code",
@@ -36,7 +42,7 @@ export function providers(root, data, confirm) {
   }
 
   function editor(slot) {
-    const primary = slot === "primary", title = primary ? "Primary AI Provider" : "Fallback AI Provider";
+    const primary = slot === "primary", [title, use] = ROLES[slot];
     let saved = data.providers[slot];
     const fresh = primary && !saved.saved && !saved.api_key.configured && saved.auth_mode === "api_key"
       && !saved.allow_local && saved.model === "gpt-4o-mini" && saved.enabled;
@@ -75,7 +81,7 @@ export function providers(root, data, confirm) {
     });
     const form = h("form.provider", { id: `${slot}-ai`, "aria-label": title },
       h("div.provider-head", {}, h("h3", {}, title), pill),
-      h("label.check", {}, enabled, primary ? "Enable forecasting" : "Use fallback if the primary fails"),
+      h("label.check", {}, enabled, use),
       tabs, field("Provider", provider), oauthFields, apiFields,
       h("div.model-row", {}, field("Model", model), effortField), customField,
       h("div.actions", {}, save, test), problem, message);
@@ -231,7 +237,7 @@ export function providers(root, data, confirm) {
     changeMode(mode);
     return form;
   }
-  root.replaceChildren(editor("primary"), editor("fallback"), error);
+  root.replaceChildren(...Object.keys(ROLES).map(editor), error);
   const enter = () => { if (location.hash === "#/system") poll(); };
   addEventListener("hashchange", enter);
   enter();

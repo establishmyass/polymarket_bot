@@ -13,6 +13,10 @@ Contract for the trading side (Stage 3), so the views below can explain it:
   ``model{...}`` and ``min_edge``. ``book`` and ``prob`` are for ``side``, the outcome the
   bot would buy. ``rationale_json`` may carry ``verdict``, ``why_bullets``, ``key_risks``
   and ``invalidation_triggers``.
+- v0.3 decisions add ``trace.llm_action`` (the forecaster's own action before any engine
+  check) and, when ``market_rule_versions`` has no row for the decision's ``rules_hash``,
+  ``trace.rules`` (a ``CompiledMarketRules``). Probabilities in the ``p_*`` columns and in
+  ``ensemble_json`` are for YES; the inspector turns them to the side bought.
 - Open orders have a status in ``OPEN_ORDER_STATUSES``.
 """
 
@@ -27,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 from polybot.notify.sse import DATA_SLICE_NAMES, SliceReader
 from polybot.notify.sse import Hub as Hub
 from polybot.polymarket.execution import CANCELLABLE
+from polybot.web.account import SPONSORED, signer_address, wallet_type
 
 if TYPE_CHECKING:
     from polybot.web.api import Runtime
@@ -135,11 +140,14 @@ def decision_summary(row: dict[str, Any]) -> dict[str, Any]:
         if edge_chk is not None:
             min_edge = edge_chk.get("limit")
     why = rationale.get("verdict") if isinstance(rationale, dict) else None
+    abstain = row.get("abstain_code") or ""
     if not why:
         failed = next((c for c in trace.get("checks") or [] if not c.get("ok", True)), None)
         code = row["skip_code"]
         if failed and failed.get("text") and not traded:
             why = failed["text"]
+        elif abstain and not traded:
+            why = f"The AI panel abstained: {words(abstain).lower()}."
         elif code and code != "edge_below_min":  # name the real reason, not the edge
             why = f"{words(code)}."
         elif row["net_edge"] is not None and min_edge is not None:
@@ -165,6 +173,7 @@ def decision_summary(row: dict[str, Any]) -> dict[str, Any]:
         "min": min_edge,
         "edge": row["net_edge"],
         "stake": row["kelly_stake_usd"],
+        "abstain": abstain,
     }
 
 
@@ -369,14 +378,19 @@ class Board:
         live = await rt.trader.wallet() if rt.trader else None
         if live is not None:
             balances = {k: live.get(k) for k in ("pusd", "usdce", "usdc", "pol")}
-        elif rt.mode == "paper":
-            balances = {"pusd": (await rt.db.get_account("paper"))["cash_usd"], "usdce": 0.0, "usdc": 0.0, "pol": None}
+        elif rt.mode in ("paper", "shadow"):
+            balances = {"pusd": (await rt.db.get_account(rt.mode))["cash_usd"], "usdce": 0.0, "usdc": 0.0, "pol": None}
         else:
             balances = None
+        kind = (live or {}).get("wallet_type") or (wallet_type(s) or s.polymarket_wallet_type).value
         return {
             "mode": rt.mode,
-            "address": rt.funding_address(live),
-            "wallet_type": (live or {}).get("wallet_type") or s.polymarket_wallet_type.value,
+            "address": await rt.deposit_address(live),
+            "wallet_type": kind,
+            "gas_sponsored": kind in SPONSORED,
+            "connection_mode": s.connection_mode.value,
+            "signer": signer_address(s) or None,  # public address only, shown so it is never funded
+            "withdraw_blocked": rt.withdraw_block(),
             "connected": live is not None,
             "balances": balances,
             "updated_at": (live or {}).get("updated_at"),
