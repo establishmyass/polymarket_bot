@@ -601,7 +601,7 @@ async def logout(request: Request, response: Response, user: User, rt: RT) -> di
 async def events(user: User, rt: RT):
     sid = user.session_id
     async for message in rt.hub.stream(lambda: rt.sessions.is_session_active(sid)):
-        yield message
+        yield rt.db.redactor.scrub_public(message)
 
 
 @private.get("/overview")

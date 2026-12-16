@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import math
+import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -23,6 +24,7 @@ _TELEGRAM_TOKEN_RE = re.compile(r"\bbot\d{6,}:[A-Za-z0-9_-]{20,}\b")
 _URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 _CREDENTIAL_RE = re.compile(
     r"""(?i)(\b(?:session_private_key|relayer_api_key|builder_api_(?:key|secret|passphrase)|tertiary_llm_api_key|"""
+    r"""wallet_(?:keystore_)?password|(?:admin|dashboard)_password_hash|owner_credential|"""
     r"""password|private[_-]?key|(?:x-)?api[_-]?key|x-csrf-token|poly_signature|"""
     r"""poly_api_key|poly_passphrase|signature|raw_signed_hex|polybot_session)\b['"]?\s*[:=]\s*['"]?)[^\s'",;}]+"""
 )
@@ -447,7 +449,12 @@ class Settings(BaseSettings):
         """Collect all non-empty raw secret strings for log scrubbing."""
         secrets = [value for value in vars(self).values() if isinstance(value, SecretStr)]
         secrets.extend(value.api_key for value in vars(self).values() if isinstance(value, AIProvider))
-        return [raw for item in secrets if (raw := _secret_str_val(item))]
+        values = [raw for item in secrets if (raw := _secret_str_val(item))]
+        for key in (self.session_private_key, self.polymarket_private_key):
+            if raw := _secret_str_val(key):
+                values.append(raw.removeprefix("0x"))
+        values.extend(os.getenv(k, "") for k in ("WALLET_PASSWORD", "WALLET_KEYSTORE_PASSWORD", "ADMIN_PASSWORD_HASH"))
+        return [v for v in values if v]
 
     def to_public_dict(self) -> dict[str, Any]:
         """Export masked settings safe for GET /api/settings responses."""
@@ -580,6 +587,19 @@ class RedactingLogFilter(logging.Filter):
             key=len,
             reverse=True,
         )
+
+    def scrub_public(self, value: Any) -> Any:
+        """Remove credentials echoed by external services without changing public URLs or IDs."""
+        if isinstance(value, dict):
+            return {k: self.scrub_public(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self.scrub_public(v) for v in value]
+        if isinstance(value, str):
+            for secret in self._secrets:
+                if value == secret or (len(secret) >= 8 and secret in value):
+                    value = value.replace(secret, "[REDACTED]")
+            return _CREDENTIAL_RE.sub(r"\1[REDACTED]", value)
+        return value
 
     def scrub_text(self, text: str) -> str:
         if not text:

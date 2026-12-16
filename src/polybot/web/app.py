@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path, PurePosixPath
 
+import orjson
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -69,8 +70,10 @@ class SecurityHeaders:
             await self.app(scope, receive, send)
             return
         api = scope["path"].startswith("/api/")
+        json_start = None
 
         async def send_with_headers(message: Message) -> None:
+            nonlocal json_start
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
                 headers["Content-Security-Policy"] = CSP
@@ -78,6 +81,16 @@ class SecurityHeaders:
                 headers["Referrer-Policy"] = "no-referrer"
                 if api:
                     headers["Cache-Control"] = "no-store"
+                    if headers.get("content-type", "").startswith("application/json"):
+                        json_start = message
+                        return
+            elif json_start is not None:
+                # JSON responses are single bodies. Redact decoded strings, including escaped keys.
+                redact = scope["app"].state.rt.db.redactor.scrub_public
+                message["body"] = orjson.dumps(redact(orjson.loads(message["body"])))
+                MutableHeaders(scope=json_start)["content-length"] = str(len(message["body"]))
+                await send(json_start)
+                json_start = None
             await send(message)
 
         # Check access before FastAPI attempts to decode even a malformed request body.

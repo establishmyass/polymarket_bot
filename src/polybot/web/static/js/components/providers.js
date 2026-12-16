@@ -221,6 +221,7 @@ export function providers(root, data, confirm) {
         config.allow_local = local.checked;
       }
       if (mode === "api_key" && (key.value || clear.checked)) config.api_key = clear.checked ? "" : key.value.trim();
+      key.value = "";
       problem.textContent = message.textContent = "";
       confirm("Save AI provider?", problem, async (password) => {
         save.disabled = true;

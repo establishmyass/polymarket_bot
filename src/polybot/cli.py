@@ -121,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
                 return cmd_account_status(settings, offline=args.offline, as_json=args.json)
             return cmd_evaluate(settings, as_json=args.json, require=args.require_canary_eligible)
         except (RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
-            print(f"{command} failed: {exc}", file=sys.stderr)
+            print(f"{command} failed: {settings._redactor.scrub_text(str(exc))}", file=sys.stderr)
             return 1
     from polybot.main import serve
 
@@ -288,6 +288,8 @@ def cmd_account_status(settings: Settings, *, offline: bool, as_json: bool) -> i
     from polybot.web.account import REGION_WORDS
 
     r = asyncio.run(_account_status(settings, offline=offline))
+    if settings._redactor:
+        r = AccountReadiness.model_validate(settings._redactor.scrub_public(r.model_dump()))
     if as_json:
         print(json.dumps({"mode": settings.trading_mode.value, "region": REGION_WORDS[r.geoblock_mode]} | r.model_dump(mode="json"), indent=2))
         return 0
@@ -581,6 +583,8 @@ def run_doctor(settings: Settings, *, offline: bool) -> DoctorReport:
 
 def cmd_doctor(settings: Settings, *, offline: bool, as_json: bool) -> int:
     report = run_doctor(settings, offline=offline)
+    if settings._redactor:
+        report = DoctorReport.model_validate(settings._redactor.scrub_public(report.model_dump()))
     if as_json:
         print(report.model_dump_json(indent=2))
     else:

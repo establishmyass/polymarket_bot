@@ -1769,7 +1769,7 @@ class Database:
                 """INSERT INTO event_log (mode, at, level, source, actor, message, data_json)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (mode, _utc_iso(at), level.upper(), scrub(source), scrub(actor), scrub(message),
-                 scrub(_json_dumps(data or {}))),
+                 scrub(_json_dumps(self.redactor.scrub_public(data or {})))),
             )
             return int(cur.lastrowid or 0)
 

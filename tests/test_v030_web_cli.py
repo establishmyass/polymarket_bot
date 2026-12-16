@@ -22,7 +22,7 @@ from eth_utils import to_checksum_address
 from polymarket._internal.environment import PRODUCTION_CONFIG
 from polymarket._internal.wallet import derive_beacon_deposit_wallet_address
 
-from polybot.config import Settings
+from polybot.config import RedactingLogFilter, Settings
 from polybot.db import Database
 from polybot.models import (
     ConnectionMode,
@@ -41,7 +41,7 @@ from polybot.web.account import (
     region,
     signer_address,
 )
-from polybot.web.api import startup_mode
+from polybot.web.api import TradeRefused, startup_mode
 from polybot.web.app import STATIC, create_app
 from polybot.web.promotion import evaluate_gate
 from tests.test_web_cli_deploy import (
@@ -114,6 +114,47 @@ async def assert_no_leak(app: Any, client: httpx.AsyncClient, secrets: list[str]
     bodies = [json.dumps(event), *[(await client.get(p)).text for p in paths]]
     for secret in secrets:
         assert all(secret not in body for body in bodies), "a secret reached the browser"
+
+
+async def test_provider_echoes_are_scrubbed_in_error_decisions_sse_and_logs(tmp_path: Path, monkeypatch) -> None:
+    secrets = {
+        "session_private_key": SIGNER_KEY, "relayer_api_key": "dummy-relay-1111",
+        "builder_api_key": "dummy-builder-2222", "builder_api_secret": 'dummy-"secret-3333',
+        "builder_api_passphrase": "dummy-pass-4444", "tertiary_llm_api_key": "dummy-third-5555",
+    }
+    monkeypatch.setenv("WALLET_KEYSTORE_PASSWORD", "dummy-wallet-6666")
+    monkeypatch.setenv("ADMIN_PASSWORD_HASH", "dummy-admin-7777")
+    settings = make_settings(tmp_path, **secrets)
+    values = [*secrets.values(), SIGNER_KEY[2:], "dummy-wallet-6666", "dummy-admin-7777",
+              settings.dashboard_password_hash.get_secret_value()]
+    echo = "external provider echoed " + " ".join(values)
+    async with serve(settings, FakeTrader) as (app, client):
+        csrf = await sign_in(client)
+        rt = app.state.rt
+        did = await rt.db.insert_ai_decision({
+            "mode": "paper", "market_id": "m1", "question": echo, "market_price_yes": 0.5,
+            "rationale": {"why_bullets": [{"text": echo, "sources": []}]},
+        })
+        await rt.db.log_event("ERROR", "fixture", echo, data={"error": echo})
+        async def refused(_name):
+            raise TradeRefused(echo)
+        rt.trader.test_connection = refused
+        err = await client.post("/api/health/test", headers=csrf, json={"name": "fixture"})
+        assert err.status_code == 409
+        detail = (await client.get(f"/api/decisions/{did}")).json()
+        _, event = await first_event(app, client.cookies["polybot_session"])
+        for result in (detail, event, err.json(), await rt.db.list_events()):
+            for value in values:
+                assert value not in str(result), "credential echoed in client response or event log"
+        await assert_no_leak(app, client, values)
+    for name in ("wallet_keystore_password", "admin_password_hash", "dashboard_password_hash", "owner_credential"):
+        assert "must-stay-private" not in RedactingLogFilter().scrub_text(f"{name}=must-stay-private")
+    env = {k.upper(): v for k, v in secrets.items()}
+    env.update(DATA_DIR=str(tmp_path / "data"), DASHBOARD_PASSWORD_HASH=values[-1])
+    for cmd in ("account-status", "doctor"):
+        run = run_cli(cmd, "--offline", "--json", cwd=tmp_path, env=env)
+        assert run.returncode == 0
+        assert all(s not in str(json.loads(run.stdout)) + run.stderr for s in values)
 
 
 async def seed_shadow_record(db: Database, clusters: int = 40, *, profit: float = 100.0) -> None:
