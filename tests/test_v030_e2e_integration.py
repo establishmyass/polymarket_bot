@@ -8,6 +8,7 @@ through all four v0.3.0 release verification scenarios using deterministic offli
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
@@ -48,11 +49,13 @@ from polybot.models import (
 from polybot.polymarket.account import save_session_grant
 from polybot.polymarket.execution import canary_entry_issue
 from polybot.polymarket.live import LivePolymarketAdapter
+from polybot.research.rules import compile_market_rules, persist_rule_snapshot
 from polybot.runtime_bridge import BotTrader, build_trader_factory
 from polybot.security import hash_password
 from polybot.web.account import SESSION_ONLY
 from polybot.web.api import NotSent
 from polybot.web.app import create_app
+from tests.test_v030_polymarket_v2 import token_ref
 
 PASSWORD = "V030-E2E-Password!"
 OWNER_KEY = "0x" + "aa" * 32
@@ -497,6 +500,47 @@ async def test_relayer_funding_requires_the_derived_and_deployed_holder(tmp_path
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(("action", "prob", "sources", "other"), [
+    ("SKIP", 0.78, [], False), ("HOLD", 0.78, [], False), ("EXIT", 0.78, [], False),
+    ("HOLD", 0.78, [1], False), ("EXIT", 0.78, [1], False),
+    ("BUY_YES", 61, [1], False), ("BUY_YES", float("nan"), [1], False),
+    ("BUY_YES", 0.999, [1], False), ("BUY_YES", 0.78, [1.5], False),
+    ("SKIP", 0.78, [], True), ("BUY_YES", 61, [], True),
+])
+async def test_adversarial_blind_panel_cannot_open_orders(tmp_path: Path, action, prob, sources, other):
+    market = make_sdk_market(market_id="m1", condition_id=COND_TRADE, yes_token=YES_TRADE,
+                             no_token=NO_TRADE, question="Will the central bank cut rates?", event_id="event")
+    public = FakePublicClient([market], {
+        YES_TRADE: make_sdk_book(COND_TRADE, YES_TRADE, bids=(("0.47", "100"),), asks=(("0.49", "100"),)),
+        NO_TRADE: make_sdk_book(COND_TRADE, NO_TRADE, bids=(("0.51", "100"),), asks=(("0.53", "100"),)),
+    })
+    slots = [AIProvider(model=f"slot-{i}", base_url="https://llm.example.org/v1", api_key="mock-panel-key") for i in range(3)]
+    settings = make_settings(tmp_path, trading_mode="shadow", primary=slots[0], fallback=slots[1],
+                             tertiary=slots[2], market_blend_weight_ai=0.70)
+    calls = []
+    def forecast(req):
+        payload = json.loads(req.content)
+        calls.append(payload["model"])
+        assert "market_pricing" not in str(payload["messages"]) and "yes_price" not in str(payload["messages"])
+        bullish = other and payload["model"] != "slot-0"
+        body = {"recommended_action": "BUY_YES" if bullish else action,
+                "raw_probability_yes": 0.78 if bullish else prob, "confidence": 0.95,
+                "why_bullets": [{"text": "Memo", "sources": [1] if bullish else sources}]}
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(body)}}]})
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(forecast)) as llm,
+        make_rss_client() as rss,
+        running_app(settings, public_client=public, llm_http_client=llm,
+                    research_http_client=rss) as (_, rt, _client),
+    ):
+        summary = await rt.trader.engine.run_scan_once()
+        assert not summary["error"] and summary["steps"]["llm_evaluated"] == 1, summary
+        assert set(calls) == {"slot-0", "slot-1", "slot-2"}
+        assert not await rt.db.list_orders("shadow")
+        (decision,) = await rt.db.list_ai_decisions("shadow")
+        assert decision["skip_code"] and not decision["kelly_stake_usd"]
+
+
 async def test_e2e_three_model_ensemble_skip_post_only_maker_and_resolution_bss(
     tmp_path: Path,
 ) -> None:
@@ -721,6 +765,11 @@ async def test_e2e_three_model_ensemble_skip_post_only_maker_and_resolution_bss(
         assert orders[0]["status"] == "open"
         # Maker quote must not cross best ask (0.49)
         assert orders[0]["price"] < 0.49
+        assert orders[0]["id"] in trader.engine._last_order_mid
+        detail = (await client.get(f"/api/decisions/{orders[0]['decision_id']}")).json()
+        assert detail["waterfall"]["quote"] == orders[0]["price"]
+        assert len(detail["votes"]) == 3 and detail["llm_action"] == "BUY_YES"
+        assert (await rt.db.get_daily_llm_spend_and_calls("shadow"))[1] == len(llm_calls) == 6
 
         # Automated resolution labeling via sync_resolutions() populates resolved_yes & BSS!
         labeled = await trader.adapter.sync_resolutions()
@@ -743,6 +792,145 @@ async def test_e2e_three_model_ensemble_skip_post_only_maker_and_resolution_bss(
     await llm_http.aclose()
     await res_http.aclose()
     await rss_http.aclose()
+
+
+async def test_resolution_rounds_label_fills_and_skips_but_only_binary_payouts_score(tmp_path):
+    rounds, refs, markets, books = {}, [], [], {}
+    for index, payout in enumerate((0, 1, 0.5, None), start=1):
+        cid = f"0x{index:064x}"
+        yes, no = str(int(YES_TRADE) + index), str(int(NO_TRADE) + index)
+        markets.append(make_sdk_market(market_id=str(index), condition_id=cid, yes_token=yes,
+                                       no_token=no, question=f"Will event {index} happen?", event_id=f"e{index}"))
+        books[yes] = make_sdk_book(cid, yes, bids=(("0.47", "100"),), asks=(("0.49", "100"),))
+        row = {"condition_id": cid, "uma": {"state": "disputed", "cycle": 2}, "status": "active"}
+        if payout is not None:
+            row.update(status="resolved", payouts=[int((1-payout)*1e6), int(payout*1e6)],
+                       uma={"state": "settled", "cycle": 2})
+            for side, final in enumerate((1-payout, payout)):
+                refs.append(token_ref(cid, side, final).model_copy(
+                    update={"asset_id": (no, yes)[side], "opposite_asset_id": (yes, no)[side]}
+                ))
+        rounds[cid] = row
+
+    def resolve(req):
+        assert req.url.path == "/v2/resolutions"
+        return httpx.Response(200, json={"data": [rounds[c] for c in req.url.params["condition"].split(",")]})
+
+    public = FakePublicClient(markets, books, token_refs=refs)
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(resolve)) as http,
+        running_app(make_settings(tmp_path, trading_mode="shadow"), public_client=public,
+                    resolution_http_client=http) as (_, rt, client),
+    ):
+        adapter = rt.trader.adapter
+        discovered = await adapter.discover_markets()
+        assert len(discovered) == 4
+        for market in discovered:
+            for action in ("BUY_YES", "SKIP"):
+                did = await rt.db.insert_ai_decision({
+                    "mode": "shadow", "market_id": market.market_id, "condition_id": market.condition_id,
+                    "event_id": market.event_id, "question": market.question, "market_price_yes": 0.5,
+                    "p_blended": 0.20 if market.market_id == "1" else 0.80, "recommended_action": action,
+                })
+                if action == "BUY_YES":
+                    order = await adapter.raw.place_order(market, "YES", "BUY", 5, 0.49, decision_id=did)
+                    assert order.status == "filled"
+        assert await adapter.sync_resolutions() == 6
+        assert await adapter.sync_resolutions() == 0
+        decisions = await rt.db.list_ai_decisions("shadow")
+        assert len(decisions) == 8
+        for row in decisions:
+            won = {"1": 0, "2": 1}.get(row["market_id"])
+            assert row["resolved_yes"] == won
+            if row["market_id"] == "4":
+                assert row["uma_state"] == "disputed" and row["resolved_at"] is None
+            else:
+                assert row["payout_ratio"] == (0.5 if won is None else won) and row["resolved_at"]
+        await sign_in(client)
+        for outcome in ("traded", "skipped"):
+            assert len((await client.get(f"/api/decisions?outcome={outcome}")).json()) == 4
+        gate = await rt.trader.evaluate_promotion_gate()
+        assert gate.resolved_clusters == 2 and gate.model_brier == pytest.approx(0.04)
+        assert gate.market_brier == pytest.approx(0.25)
+
+
+async def test_streams_refresh_and_drain_across_modes_and_an_offline_subscription(tmp_path):
+    market = make_sdk_market(market_id="m1", condition_id=COND_TRADE, yes_token=YES_TRADE,
+                             no_token=NO_TRADE, question="Rate cut?", event_id="event")
+    public = FakePublicClient([market], {})
+    subscriptions = asyncio.Queue()
+    detached = []
+
+    class Subscription:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            detached.append(self)
+
+        async def __aiter__(self):
+            await asyncio.Event().wait()
+            yield
+
+    async def subscribe(spec):
+        await subscriptions.put(spec.asset_ids)
+        if spec.asset_ids == (YES_SKIP,):
+            raise OSError("offline fixture")
+        return Subscription()
+
+    public.subscribe = subscribe
+    async with asyncio.timeout(5):
+        async with running_app(make_settings(tmp_path), public_client=public) as (_, rt, _client):
+            trader = rt.trader
+            first = trader.adapter.raw
+            assert first._book_task and first._labels
+            await trader.adapter.discover_markets()
+            assert await subscriptions.get() == (YES_TRADE, NO_TRADE)
+            await trader.adapter.update_watch_set([YES_SKIP])
+            assert await subscriptions.get() == (YES_SKIP,)
+            assert len(detached) == 1
+            await trader.switch_mode("shadow", actor="admin")
+            assert first._book_task is first._labels is None
+            second = trader.adapter.raw
+            await trader.adapter.discover_markets()
+            assert await subscriptions.get() == (YES_TRADE, NO_TRADE)
+        assert second._book_task is second._labels is None
+        assert not second._markouts and len(detached) == 2
+
+
+@pytest.mark.parametrize("cause", ["rules", "disputed"])
+async def test_guardian_checks_latest_rules_and_uma_before_shadow_fill(tmp_path, cause):
+    raw = make_sdk_market(market_id="m1", condition_id=COND_TRADE, yes_token=YES_TRADE,
+                          no_token=NO_TRADE, question="Will the central bank cut rates?", event_id="event")
+    public = FakePublicClient([raw], {
+        YES_TRADE: make_sdk_book(COND_TRADE, YES_TRADE, bids=(("0.47", "100"),), asks=(("0.49", "100"),)),
+    })
+    rows = [{"condition_id": COND_TRADE, "status": "active", "uma": {"state": "disputed"}}]
+    async with (
+        httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(
+            200, json={"data": rows if cause == "disputed" else []}
+        ))) as http,
+        running_app(make_settings(tmp_path, trading_mode="shadow"), public_client=public,
+                    resolution_http_client=http) as (_, rt, _client),
+    ):
+        trader = rt.trader
+        (market,) = await trader.adapter.discover_markets()
+        trader.engine._markets_by_id["m1"] = market
+        await persist_rule_snapshot(rt.db, market, compile_market_rules(market))
+        did = await rt.db.insert_ai_decision({
+            "mode": "shadow", "condition_id": COND_TRADE, "market_id": "m1",
+            "market_price_yes": 0.48, "question": market.question, "recommended_action": "BUY_YES",
+        })
+        order = await trader.adapter.raw.place_order(market, "YES", "BUY", 5, 0.48, post_only=True, decision_id=did)
+        assert order.status == "open"
+        if cause == "rules":
+            public._markets["m1"] = raw.model_copy(update={"description": "Different agency and cutoff."})
+        public._books[YES_TRADE] = make_sdk_book(
+            COND_TRADE, YES_TRADE, bids=(("0.46", "100"),), asks=(("0.47", "100"),),
+        )
+        assert (await trader.engine.run_guardian_once())["reflex_cancelled"] == 1
+        assert not await rt.db.list_positions("shadow")
+        assert (await rt.db.list_orders("shadow"))[0]["status"] == "cancelled"
 
 
 # ---------------------------------------------------------------------------

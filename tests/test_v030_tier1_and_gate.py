@@ -444,6 +444,9 @@ async def test_rule_compiler_dispute_hazards_db_versioning_and_retrigger(tmp_pat
             db, edited, c_edited, observed_at=NOW + timedelta(minutes=5)
         )
         assert changed2 is True and prev2 == c_data.rules_hash
+        reverted, _ = await persist_rule_snapshot(db, data_mkt, c_data, observed_at=NOW + timedelta(minutes=6))
+        unchanged, latest = await persist_rule_snapshot(db, data_mkt, c_data, observed_at=NOW + timedelta(minutes=7))
+        assert reverted and not unchanged and latest == c_data.rules_hash
 
         gate = evaluate_pre_llm_trigger_gate(
             edited,
@@ -841,6 +844,12 @@ async def test_maker_quoter_queue_preservation_factor_cap_and_cancel_reflexes(tm
     assert plan.ev_make > plan.ev_take
     assert plan.reward_eligible is True
     assert plan.shares * plan.price <= settings.max_trade_usd + 1e-6
+    taker = compute_maker_vs_taker_plan(
+        market, book, OutcomeSide.YES, fair_prob=0.70, stake_usd=200.0,
+        settings=settings, markout_toxicity_bps=-1000,
+    )
+    assert taker.mode == "taker" and not taker.post_only
+    assert taker.shares * taker.price <= settings.max_trade_usd + 1e-6
 
     # 2. FIFO queue preservation: minor drift (< 2 ticks and < 20% size) skips cancel-replace
     resting_order = OrderRecord(
@@ -1069,6 +1078,7 @@ def test_endgame_data_bonds_barrier_implications_and_negrisk_baskets() -> None:
     assert bonds[0].market_ids == ["bond-data"]
     assert bonds[0].legs[0]["post_only"] is True
     assert bonds[0].rules_verified is True
+    assert not scan_endgame_data_bonds([good_bond.model_copy(update={"end_date": None})], books, settings, now=NOW)
 
     # 2. Barrier implication: BTC dip to <= $40k implies BTC dip to <= $42k -> P(40k) <= P(42k)
     # Violation: ask(NO_40k) = 0.45 + ask(YES_42k) = 0.48 -> combined 0.93 < $1.00 guaranteed payout!
@@ -1117,6 +1127,8 @@ def test_endgame_data_bonds_barrier_implications_and_negrisk_baskets() -> None:
     assert sig.market_ids == ["btc-40k", "btc-42k"]
     assert sig.rules_verified is True
     assert sig.net_edge_usd > 0.0
+    later = btc_42k.model_copy(update={"end_date": end_dt + timedelta(minutes=1)})
+    assert not scan_barrier_implications([btc_40k, later], barrier_books, settings)
 
     # 3. Non-augmented NegRisk basket: complete 3-outcome YES sum = 0.30 + 0.30 + 0.32 = 0.92 < 1.00
     nr_siblings = [
@@ -1125,6 +1137,7 @@ def test_endgame_data_bonds_barrier_implications_and_negrisk_baskets() -> None:
             event_id="evt-nr",
             neg_risk=True,
             neg_risk_market_id="nr-group-1",
+            neg_risk_outcome_count=3,
             neg_risk_augmented=False,
             fee_schedule=FeeScheduleModel(rate=0.0, exponent=1, taker_only=True),
         )
@@ -1146,6 +1159,7 @@ def test_endgame_data_bonds_barrier_implications_and_negrisk_baskets() -> None:
     assert nr_signals[0].kind == "negrisk_sum"
     assert nr_signals[0].net_edge_usd > 0.0
 
+    assert not scan_negrisk_baskets(nr_siblings[:2], nr_books, settings)
     # Augmented NegRisk basket MUST be rejected!
     aug_siblings = [m.model_copy(update={"neg_risk_augmented": True}) for m in nr_siblings]
     assert scan_negrisk_baskets(aug_siblings, nr_books, settings) == []

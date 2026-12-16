@@ -53,7 +53,7 @@ from polybot.polymarket.account import (
     sponsorship_key,
 )
 from polybot.polymarket.book import decimal, fee_usd, is_fresh, quantize_price
-from polybot.polymarket.bridge import PolymarketBridgeClient
+from polybot.polymarket.bridge import PolymarketBridgeClient, _family
 from polybot.polymarket.client import PolymarketAdapter
 from polybot.polymarket.discovery import asset_id
 from polybot.polymarket.execution import ACTIVE
@@ -153,7 +153,7 @@ class PolymarketEngineAdapter:
         self.settings = settings
         self.db = db
         self._readiness_provider = readiness_provider
-        self._resolution_http = resolution_http_client
+        self.raw.resolution_http = resolution_http_client
         self._markets_by_id: dict[str, MarketCandidate] = {}
 
     @property
@@ -201,8 +201,6 @@ class PolymarketEngineAdapter:
         await self.refresh_rewards(markets)
         for m in markets:
             self._markets_by_id[m.market_id] = m
-        if hasattr(self.raw.public, "subscribe"):
-            await self.start_streams(markets)
         return markets
 
     async def get_market(self, market_id: str) -> MarketCandidate:
@@ -224,11 +222,11 @@ class PolymarketEngineAdapter:
     async def sync_resolutions(self) -> int:
         """Label resolved/disputed decisions via raw /v2/resolutions and refresh maker scoring."""
         labeled = 0
-        if hasattr(self.raw.public, "get_token_references") or self._resolution_http is not None:
+        if hasattr(self.raw.public, "get_token_references") or self.raw.resolution_http is not None:
             labeled = await label_decisions(
                 self.db,
                 self.raw.public,
-                http=self._resolution_http,
+                http=self.raw.resolution_http,
             )
         if isinstance(self.raw, LivePolymarketAdapter) and self.raw._client is not None:
             try:
@@ -236,6 +234,10 @@ class PolymarketEngineAdapter:
                 if scores:
                     async with self.db.write_tx() as conn:
                         for ex_id, is_scoring in scores.items():
+                            await conn.execute(
+                                "UPDATE orders SET is_scoring=? WHERE mode=? AND exchange_order_id=?",
+                                (int(is_scoring), self.mode.value, ex_id),
+                            )
                             await conn.execute(
                                 """UPDATE order_markouts SET is_scoring = ?
                                    WHERE order_id IN (
@@ -308,6 +310,7 @@ class PolymarketEngineAdapter:
             decision_id=order.decision_id,
         )
         return OrderExecutionResult(
+            order_id=placed.id,
             accepted=placed.status in ("filled", "open", "partial"),
             status=placed.status,
             exchange_order_id=placed.exchange_order_id,
@@ -933,11 +936,14 @@ class BotTrader:
                 else max(1, math.ceil(max(1.0, asset.min_checkout_usd)))
             )
             base_units = str(max(1, quote_tokens * (10**asset.decimals)))
-            return await client.deposit(
+            instructions = await client.deposit(
                 from_chain_id=chain_id,
                 from_token_address=token_address,
                 from_amount_base_unit=base_units,
             )
+            family = _family(asset)
+            instructions.addresses = {family: instructions.addresses[family]}
+            return instructions
         except (PermissionError, ValueError) as exc:
             raise TradeRefused(str(exc)) from None
         except httpx.HTTPError as exc:

@@ -16,10 +16,10 @@ from polybot.models import (
     OutcomeSide,
     StructuralSignal,
 )
+from polybot.polymarket.resolution import PROVISIONAL
 from polybot.research.rules import compile_market_rules
 
 _DATA_ORACLE_KINDS = frozenset({"data_oracle", "chainlink_twap"})
-_DISPUTED_OR_PROPOSED_UMA = frozenset({"proposed", "challenged", "disputed", "arbitration"})
 
 _DIP_BARRIER_RE = re.compile(
     r"\b(?:dip|drop|fall|touch\s+below|below|under|<=?)\s*(?:to\s*)?\$?([0-9][0-9,]*(?:\.[0-9]+)?)\s*([kmb])?\b",
@@ -71,7 +71,7 @@ def parse_barrier_spec(market: MarketCandidate) -> tuple[str, float, str] | None
         if market.end_date.tzinfo is not None
         else market.end_date.replace(tzinfo=UTC)
     )
-    deadline_key = end_dt.strftime("%Y-%m-%dT%H")
+    deadline_key = end_dt.isoformat()
     return direction, strike, deadline_key
 
 
@@ -115,7 +115,7 @@ def scan_endgame_data_bonds(
             continue
         if market.is_augmented_placeholder or market.is_other_or_placeholder:
             continue
-        if (market.uma_state or "").strip().lower() in _DISPUTED_OR_PROPOSED_UMA:
+        if (market.uma_state or "").strip().lower() in PROVISIONAL or not market.end_date:
             continue
 
         compiled = _compiled_for(market, compiled_rules_by_id)
@@ -124,15 +124,10 @@ def scan_endgame_data_bonds(
         if compiled.oracle_kind not in _DATA_ORACLE_KINDS:
             continue
 
-        if market.end_date is not None:
-            end_dt = (
-                market.end_date.astimezone(UTC)
-                if market.end_date.tzinfo is not None
-                else market.end_date.replace(tzinfo=UTC)
-            )
-            hours_left = (end_dt - ts_now).total_seconds() / 3600.0
-            if hours_left < 0.0 or hours_left > max_hours_to_resolution:
-                continue
+        end_dt = market.end_date if market.end_date.tzinfo else market.end_date.replace(tzinfo=UTC)
+        hours_left = (end_dt - ts_now).total_seconds() / 3600.0
+        if not 0 < hours_left <= max_hours_to_resolution:
+            continue
 
         # Check YES or NO side inside [min_price, max_bond_price]
         side_candidates: list[tuple[OutcomeSide, str, float]] = [
@@ -221,7 +216,7 @@ def scan_barrier_implications(
             continue
         if market.is_augmented_placeholder or market.is_other_or_placeholder:
             continue
-        if (market.uma_state or "").strip().lower() in _DISPUTED_OR_PROPOSED_UMA:
+        if (market.uma_state or "").strip().lower() in PROVISIONAL:
             continue
         factor = (market.risk_factor or "").strip().lower()
         if not factor or factor == "uncategorized":
@@ -375,17 +370,18 @@ def scan_negrisk_baskets(
     min_edge_per_share = max(0.005, settings.min_net_arb_edge_per_share)
 
     for group_key, siblings in by_group.items():
-        if len(siblings) < 2:
+        if len(siblings) < 2 or len({m.market_id for m in siblings}) != len(siblings):
             continue
         # Reject entire basket if augmented, placeholder, closed, disputed, or rules unverified
         if any(
-            m.neg_risk_augmented
+            m.neg_risk_outcome_count != len(siblings)
+            or m.neg_risk_augmented
             or m.is_augmented_placeholder
             or m.is_other_or_placeholder
             or not m.active
             or m.closed
             or not m.accepting_orders
-            or (m.uma_state or "").strip().lower() in _DISPUTED_OR_PROPOSED_UMA
+            or (m.uma_state or "").strip().lower() in PROVISIONAL
             for m in siblings
         ):
             continue

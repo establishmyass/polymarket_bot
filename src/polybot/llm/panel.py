@@ -151,7 +151,7 @@ class EnsemblePanel:
         is_open_position: bool,
     ) -> tuple[str, ForecastResult]:
         reserved = False
-        if self._reserve_quota_fn is not None:
+        if role == "supervisor" and self._reserve_quota_fn is not None:
             await self._reserve_quota_fn(1, 0.0, is_open_position)
             reserved = True
         try:
@@ -274,15 +274,15 @@ class EnsemblePanel:
         valid_probs: list[float] = []
         valid_confidences: list[float] = []
         rule_vetoed = False
-        first_abstain = ""
+        first_abstain = "incomplete_panel" if errors else ""
 
         for role, res in role_results:
             cited = collect_valid_cited_ids(res)
             is_veto = res.abstain_code == "rule_veto"
             if is_veto:
                 rule_vetoed = True
-            if res.abstain_code and not first_abstain:
-                first_abstain = res.abstain_code
+            if not first_abstain and (res.abstain_code or res.recommended_action not in ("BUY_YES", "BUY_NO")):
+                first_abstain = res.abstain_code or f"model_{res.recommended_action.lower()}"
 
             vote = EnsembleRoleVote(
                 role=role,
@@ -313,14 +313,11 @@ class EnsemblePanel:
         # Run Disagreement Supervisor when votes disagree materially (and not already rule-vetoed)
         supervisor_overrode = False
         all_results = [r for _, r in role_results]
-        actions_set = {v.recommended_action for v in role_votes}
         need_supervisor = (
             not rule_vetoed
+            and not first_abstain
             and len(role_votes) >= 2
-            and (
-                std_logit >= self.disagreement_trigger_logit
-                or ("SKIP" in actions_set and len(actions_set) > 1)
-            )
+            and std_logit >= self.disagreement_trigger_logit
         )
         if need_supervisor:
             supervisor_client = self.clients[2] if len(self.clients) >= 3 else self.clients[0]
@@ -362,10 +359,10 @@ class EnsemblePanel:
                 )
                 if sup_res.abstain_code == "rule_veto":
                     rule_vetoed = True
+                elif sup_res.abstain_code or sup_res.recommended_action not in ("BUY_YES", "BUY_NO"):
+                    first_abstain = sup_res.abstain_code or "supervisor_abstained"
                 elif (
-                    sup_res.abstain_code == ""
-                    and sup_res.recommended_action in ("BUY_YES", "BUY_NO")
-                    and sup_res.confidence >= SUPERVISOR_OVERRIDE_MIN_CONFIDENCE
+                    sup_res.confidence >= SUPERVISOR_OVERRIDE_MIN_CONFIDENCE
                     and len(sup_cited) > 0
                 ):
                     # High cited confidence: supervisor overrides Halawi trimmed mean
@@ -406,28 +403,20 @@ class EnsemblePanel:
             recommended_action = "SKIP"
             recommended_side = None
             abstain_code = "rule_veto"
-        elif not valid_probs:
+        elif first_abstain or not valid_probs:
             recommended_action = "SKIP"
             recommended_side = None
             abstain_code = first_abstain or "invalid_probability"
+        elif p_blended > p_mkt_mid + 1e-6:
+            recommended_action = "BUY_YES"
+            recommended_side = OutcomeSide.YES
+        elif p_blended < p_mkt_mid - 1e-6:
+            recommended_action = "BUY_NO"
+            recommended_side = OutcomeSide.NO
         else:
-            non_veto_actions = [
-                v.recommended_action for v in role_votes if v.role != "supervisor"
-            ]
-            if all(a == "SKIP" for a in non_veto_actions) and not supervisor_overrode:
-                recommended_action = "SKIP"
-                recommended_side = None
-                abstain_code = first_abstain or "model_skip"
-            elif p_blended > p_mkt_mid + 1e-6:
-                recommended_action = "BUY_YES"
-                recommended_side = OutcomeSide.YES
-            elif p_blended < p_mkt_mid - 1e-6:
-                recommended_action = "BUY_NO"
-                recommended_side = OutcomeSide.NO
-            else:
-                recommended_action = "SKIP"
-                recommended_side = None
-                abstain_code = "no_directional_edge"
+            recommended_action = "SKIP"
+            recommended_side = None
+            abstain_code = "no_directional_edge"
 
         total_prompt_tokens = sum(r.prompt_tokens for r in all_results)
         total_completion_tokens = sum(r.completion_tokens for r in all_results)

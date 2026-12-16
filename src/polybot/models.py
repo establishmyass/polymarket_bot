@@ -609,6 +609,7 @@ class MarketCandidate(BasePolyModel):
     itode_enabled: bool = False
     game_start_at: datetime | None = None
     neg_risk_market_id: str = ""
+    neg_risk_outcome_count: int = Field(default=0, ge=0)
     onchain_event_id: str = ""
     neg_risk_augmented: bool = False
     is_other_or_placeholder: bool = False

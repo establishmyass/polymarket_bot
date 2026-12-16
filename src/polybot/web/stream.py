@@ -120,6 +120,7 @@ def decision_summary(row: dict[str, Any]) -> dict[str, Any]:
 
     book, prob, costs = trace.get("book") or {}, trace.get("prob") or {}, trace.get("costs") or {}
     bid, ask = book.get("bid"), book.get("ask")
+    quote = trace.get("quote") or {}
     traded = bool(row["traded"])
     status = row["order_status"]
     action = "Skipped"
@@ -165,6 +166,7 @@ def decision_summary(row: dict[str, Any]) -> dict[str, Any]:
         "side": side,
         "bid": bid,
         "ask": ask,
+        "maker_price": quote.get("price") if quote.get("post_only") else None,
         "mid": (bid + ask) / 2 if bid is not None and ask is not None else own(row["market_price_yes"]),
         "ai": prob.get("used", own(row["calibrated_ai_prob_yes"])),
         "raw": prob.get("raw", own(row["raw_ai_prob_yes"])),
@@ -405,9 +407,9 @@ class Board:
             rt.mode, datetime.now(UTC).strftime("%Y-%m-%dT00:00:00"),
         ))[0]
         scored = await self.rt.rows(
-            "SELECT calibrated_ai_prob_yes AS ai, market_price_yes AS mkt, resolved_yes AS won "
-            "FROM ai_decisions WHERE mode = 'paper' AND resolved_yes IS NOT NULL "
-            "AND calibrated_ai_prob_yes IS NOT NULL",
+            "SELECT COALESCE(p_blended,calibrated_ai_prob_yes) AS ai, market_price_yes AS mkt, resolved_yes AS won "
+            "FROM ai_decisions WHERE mode = 'paper' AND resolved_yes IN (0,1) "
+            "AND COALESCE(p_blended,calibrated_ai_prob_yes) IS NOT NULL",
         )
         paper = [p for p in await rt.db.list_positions("paper") if p["status"] != "open"]
         n = len(scored)

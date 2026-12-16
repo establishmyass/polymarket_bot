@@ -807,8 +807,9 @@ async def decision(did: int, rt: RT) -> dict[str, Any]:
     )
     rules = rules[0] if rules else trace.get("rules") or {}
     scoring = await rt.rows(
-        "SELECT k.is_scoring FROM order_markouts k JOIN orders o ON o.id = k.order_id "
-        "WHERE o.decision_id = ? AND o.mode = ? AND k.is_scoring IS NOT NULL ORDER BY k.recorded_at DESC LIMIT 1",
+        "SELECT COALESCE(o.is_scoring,k.is_scoring) AS is_scoring FROM orders o LEFT JOIN order_markouts k ON o.id=k.order_id "
+        "WHERE o.decision_id = ? AND o.mode = ? AND COALESCE(o.is_scoring,k.is_scoring) IS NOT NULL "
+        "ORDER BY o.created_at DESC, k.recorded_at DESC LIMIT 1",
         did, rt.mode,
     )
 
@@ -836,7 +837,7 @@ async def decision(did: int, rt: RT) -> dict[str, Any]:
         # All for the side the bot would buy, like the rest of the inspector.
         "waterfall": {
             "mid": summary["mid"] if mid is None else own(mid), "extremized": own(row["p_extremized"]),
-            "blended": own(row["p_blended"]), "quote": summary["ask"],
+            "blended": own(row["p_blended"]), "quote": (trace.get("quote") or {}).get("price", summary["ask"]),
         },
         "llm_action": trace.get("llm_action") or (votes[0].get("recommended_action") if votes else None),
         "engine_action": row["recommended_action"],

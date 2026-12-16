@@ -28,7 +28,6 @@ from polybot.models import (
 )
 
 MATERIAL_DEPARTURE_CITATION_THRESHOLD = 0.08
-_NON_ENTRY_ACTIONS = frozenset({"SKIP", "HOLD", "EXIT", "ABSTAIN", "NO_BET"})
 
 
 @dataclass(slots=True)
@@ -366,7 +365,7 @@ def evaluate_directional_trade(
     # P0 Abstention, citation, and plausibility checks
     model_action = (forecast.recommended_action or "SKIP").strip().upper()
     abstain_code = (forecast.abstain_code or "").strip()
-    model_allows_entry = (not abstain_code) and (model_action not in _NON_ENTRY_ACTIONS)
+    model_allows_entry = not abstain_code and model_action == f"BUY_{side.value}"
     checks.append(
         {
             "id": "model_abstention_gate",
@@ -481,7 +480,7 @@ def evaluate_directional_trade(
     # Enforce P0 abstention, citation, and plausibility guards BEFORE any sizing
     if abstain_code:
         return _reject(abstain_code)
-    if model_action in _NON_ENTRY_ACTIONS:
+    if not model_allows_entry:
         return _reject(f"model_{model_action.lower()}")
     if not citations_ok:
         return _reject("uncited_material_departure")

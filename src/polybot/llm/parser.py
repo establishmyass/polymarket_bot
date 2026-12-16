@@ -130,7 +130,7 @@ def _parse_why_bullets(raw_bullets: Any, valid_ids: set[int]) -> list[WhyBullet]
         filtered_sources: list[int] = []
         if isinstance(raw_sources, list):
             for src in raw_sources:
-                if isinstance(src, bool):
+                if isinstance(src, bool) or not isinstance(src, (int, str)):
                     continue
                 try:
                     sid = int(src)

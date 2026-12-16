@@ -268,12 +268,15 @@ class FallbackLLMRouter:
             and len(self.active_clients) >= 2
             and existing_position is None
         ):
+            panel_size = len(self.active_clients)
             panel = EnsemblePanel(
                 self.active_clients,
                 settings=self.settings,
                 reserve_quota_fn=self.reserve_quota,
                 release_quota_fn=self.release_quota,
             )
+            # Acquire all blind votes together and hold them through an optional supervisor call.
+            await self.reserve_quota(calls=panel_size, is_open_position=is_recheck)
             try:
                 result = await panel.forecast(
                     market,
@@ -290,6 +293,8 @@ class FallbackLLMRouter:
             except LLMError as exc:
                 self._record_failure(type(exc).__name__)
                 raise
+            finally:
+                await self.release_quota(calls=panel_size)
 
         await self.reserve_quota(calls=1, estimated_cost_usd=0.0, is_open_position=is_recheck)
         shrinkage = (

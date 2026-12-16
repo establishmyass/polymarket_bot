@@ -341,6 +341,7 @@ async def candidate(
 ) -> MarketCandidate:
     """Gamma's nested event omits the augmented flag and legacy group ID."""
     group = None
+    siblings = set()
     if raw.state.neg_risk and raw.events:
         event_id = raw.events[0].id
         if event_id not in events:
@@ -349,6 +350,7 @@ async def candidate(
         if getattr(event, "id", event_id) != event_id:
             raise ValueError("wrong_event")
         group = event.trading
+        siblings = {m.id for m in getattr(event, "markets", ())}
     if clarifications is None:
         clarifications = (await market_clarifications(client, [raw.id]))[raw.id]
     # SDK 0.24 drops cbos and itode. Use the same public transport as order metadata.
@@ -358,13 +360,16 @@ async def candidate(
         clob = await client._ctx.clob.get_json(f"/clob-markets/{key}")
         if not isinstance(clob, dict):
             raise ValueError("invalid_clob_metadata")
-    return map_market(
+    market = map_market(
         raw,
         augmented=bool(group and group.neg_risk_augmented),
         neg_risk_market_id=getattr(group, "neg_risk_market_id", None) or "",
         clarifications=clarifications,
         clob=clob,
     )
+    if market.market_id in siblings:
+        market.neg_risk_outcome_count = len(siblings)
+    return market
 
 
 async def discover_markets(client: AsyncPublicClient, limit: int) -> list[MarketCandidate]:

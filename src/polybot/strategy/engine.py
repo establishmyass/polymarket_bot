@@ -83,6 +83,7 @@ class OrderExecutionResult:
     fee_usd: float = 0.0
     slippage_bps: float = 0.0
     reason: str = ""
+    order_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -632,9 +633,9 @@ class BotEngine:
             cash += self.latest_balances.usdce
         return cash
 
-    async def _resolve_market_for_id(self, market_id: str) -> MarketCandidate | None:
+    async def _resolve_market_for_id(self, market_id: str, *, refresh: bool = False) -> MarketCandidate | None:
         cached = self._markets_by_id.get(market_id)
-        if cached is not None:
+        if cached is not None and not refresh:
             return cached
         getter = getattr(self.adapter, "get_market", None)
         if callable(getter):
@@ -647,7 +648,7 @@ class BotEngine:
                     return res
             except Exception:
                 return None
-        return None
+        return cached
 
     async def _check_nav_circuit_breaker(
         self,
@@ -786,6 +787,12 @@ class BotEngine:
 
             def _bump_skip(code: str) -> None:
                 skips[code] = skips.get(code, 0) + 1
+
+            async def skip_quote(decision: DecisionRecord, code: str) -> None:
+                decision.recommended_action, decision.kelly_stake_usd = "SKIP", 0
+                decision.skip_code = code
+                await self.db.insert_ai_decision(decision)
+                _bump_skip(code)
 
             try:
                 raw_markets = await self.adapter.discover_markets(limit=100)
@@ -942,7 +949,7 @@ class BotEngine:
                         condition_id=market.condition_id,
                         event_id=market.event_id,
                         question=market.question,
-                        market_price_yes=market.yes_price,
+                        market_price_yes=yes_book.mid_price if yes_book.mid_price is not None else market.yes_price,
                         raw_ai_prob_yes=forecast.raw_probability_yes,
                         calibrated_ai_prob_yes=forecast.calibrated_probability_yes,
                         confidence=forecast.confidence,
@@ -1053,10 +1060,9 @@ class BotEngine:
                     decision.skip_code = evaluation.skip_code
                     decision.p_extremized = evaluation.p_extremized
                     decision.p_blended = evaluation.p_blended
-                    decision.trace = evaluation.trace
-                    decision_id = await self.db.insert_ai_decision(decision)
-
+                    decision.trace = evaluation.trace | {"llm_action": forecast.recommended_action}
                     if not evaluation.sizing.feasible or evaluation.sizing.side is None:
+                        await self.db.insert_ai_decision(decision)
                         _bump_skip(evaluation.skip_code or "sizing_rejected")
                         continue
 
@@ -1087,7 +1093,7 @@ class BotEngine:
                             uncertainty_band=forecast.uncertainty_band,
                         )
                         if qplan.mode == "skip":
-                            _bump_skip(qplan.reason or "negative_quote_ev")
+                            await skip_quote(decision, qplan.reason or "negative_quote_ev")
                             continue
                         order_price = qplan.price
                         order_shares = qplan.shares
@@ -1111,14 +1117,29 @@ class BotEngine:
                                 target_shares=order_shares,
                                 tick_size=market.tick_size,
                             ):
-                                _bump_skip("queue_preserved")
+                                await skip_quote(decision, "queue_preserved")
                                 continue
                             for old_ord in same_token_resting:
-                                await self.adapter.cancel_order(
+                                cancelled, _ = await self.adapter.cancel_order(
                                     str(old_ord["id"]),
                                     old_ord.get("exchange_order_id"),
                                 )
+                                if not cancelled:
+                                    decision.skip_code = "cancel_unconfirmed"
+                                    break
+                            if decision.skip_code:
+                                await skip_quote(decision, decision.skip_code)
+                                continue
 
+                    if abs(fair_side - order_price) > self.settings.max_plausible_edge:
+                        await skip_quote(decision, "implausible_edge")
+                        continue
+                    if post_only:
+                        fee = market.fee_schedule.maker_fee_per_share(order_price)
+                        decision.trace["costs"].update(fee=fee, slippage=0)
+                        decision.net_edge = fair_side - order_price - fee
+                    decision.trace["quote"] = {"price": order_price, "post_only": post_only}
+                    decision_id = await self.db.insert_ai_decision(decision)
                     order = OrderRecord(
                         id=f"ord_{uuid.uuid4().hex[:12]}",
                         client_intent_id=f"intent_{uuid.uuid4().hex[:16]}",
@@ -1157,8 +1178,8 @@ class BotEngine:
                         _bump_skip("order_preflight")
                         continue
                     if exec_res.accepted:
-                        if chosen_book.mid_price is not None:
-                            self._last_order_mid[order.id] = chosen_book.mid_price
+                        if post_only and chosen_book.mid_price is not None:
+                            self._last_order_mid[exec_res.order_id or order.id] = chosen_book.mid_price
                         if exec_res.filled_size:
                             steps["traded"] += 1
                             open_positions = await self.db.list_positions(self.mode, status="open")
@@ -1256,7 +1277,6 @@ class BotEngine:
                 self._emit("orders", "engine", "log")
             return summary
 
-        await self.adapter.reconcile_resting()
         summary["resolutions_synced"] = await self._maybe_sync_resolutions()
 
         # 1. Sweep stale resting post_only orders & jump/rule/dispute cancel reflexes
@@ -1277,23 +1297,26 @@ class BotEngine:
                 self._last_order_mid.pop(str(stale["id"]), None)
 
         # Jump / rule-change / dispute / stale-book cancel reflexes on remaining BUY resting orders
+        rule_checks = {}
         for order in open_orders:
             oid = str(order["id"])
             if oid in stale_ids or str(order.get("side", "")).upper() != OrderSide.BUY.value:
                 continue
             mkt_id = str(order.get("market_id", ""))
             tok_id = str(order.get("token_id", ""))
-            market = await self._resolve_market_for_id(mkt_id)
-
-            rules_changed = False
-            if market is not None:
-                compiled = compile_market_rules(market)
-                rules_changed, _ = await persist_rule_snapshot(
-                    self.db, market, compiled, observed_at=ts_now
-                )
-                market = apply_compiled_rules_to_market(market, compiled)
-                self._markets_by_id[market.market_id] = market
-                self._compiled_rules_by_id[market.market_id] = compiled
+            if mkt_id not in rule_checks:
+                market = await self._resolve_market_for_id(mkt_id, refresh=True)
+                rules_changed = market is None
+                if market is not None:
+                    compiled = compile_market_rules(market)
+                    rules_changed, _ = await persist_rule_snapshot(
+                        self.db, market, compiled, observed_at=ts_now
+                    )
+                    market = apply_compiled_rules_to_market(market, compiled)
+                    self._markets_by_id[market.market_id] = market
+                    self._compiled_rules_by_id[market.market_id] = compiled
+                rule_checks[mkt_id] = market, rules_changed
+            market, rules_changed = rule_checks[mkt_id]
 
             book: OrderBookSnapshot | None = None
             try:
@@ -1322,6 +1345,9 @@ class BotEngine:
                     )
             elif book is not None and book.mid_price is not None and ref_mid is None:
                 self._last_order_mid[oid] = book.mid_price
+
+        # Never award a simulated fill on a quote invalidated by a rule change or dispute.
+        await self.adapter.reconcile_resting()
 
         # 2. Mark ALL open positions to best_bid & evaluate automatic exits (with latest forecast!)
         open_positions = await self.db.list_positions(self.mode, status="open")

@@ -5,6 +5,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from uuid import uuid4
 
+import httpx
 from polymarket import AsyncPublicClient
 
 from polybot.config import Settings
@@ -43,6 +44,7 @@ class PolymarketAdapter(ABC):
         self._lock = asyncio.Lock()
         self._book_task: asyncio.Task | None = None
         self._labels: asyncio.Task | None = None
+        self.resolution_http: httpx.AsyncClient | None = None
         self._closing = False
 
     def _assert_mode(self) -> None:
@@ -60,7 +62,7 @@ class PolymarketAdapter(ABC):
     async def _label_loop(self) -> None:
         while not self._closing:
             try:
-                await label_decisions(self.db, self.public)
+                await label_decisions(self.db, self.public, http=self.resolution_http)
             except Exception:
                 await self.db.log_event(
                     "WARNING", "polymarket", "Could not refresh resolution labels.", mode=self.mode

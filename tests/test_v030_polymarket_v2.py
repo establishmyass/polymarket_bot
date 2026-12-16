@@ -857,6 +857,8 @@ async def test_fake_sdk_session_classification_and_missing_authority_do_not_auth
 async def test_sponsors_bind_existing_holder_with_zero_pol_and_wait_for_transfer(
     db, monkeypatch, region, mode, holder, kind
 ):
+    from polybot.runtime_bridge import PolymarketEngineAdapter
+
     settings, wallet, venue = smart_profile(db, monkeypatch, mode, holder=holder, kind=kind)
     settings.builder_code = BUILDER_CODE
     adapter = LivePolymarketAdapter(settings, db, public_client=PublicData(), wallet_chain=wallet)
@@ -882,6 +884,8 @@ async def test_sponsors_bind_existing_holder_with_zero_pol_and_wait_for_transfer
         assert venue.submissions[0][0].builder == BUILDER_CODE
         venue.get_order_scoring = AsyncMock(return_value=True)
         assert await adapter.maker_scoring() == {order.exchange_order_id: True}
+        await PolymarketEngineAdapter(adapter, settings=settings, db=db).sync_resolutions()
+        assert (await db.list_orders("live"))[0]["is_scoring"] == 1
         wd = await adapter.request_withdrawal(1, DEST, actor="test")
         assert await db.claim_pending_withdrawal(wd.id, "live")
         await adapter.send_claimed_withdrawal(wd.id)

@@ -94,7 +94,7 @@ function row(d) {
 const pts = (x) => (x == null ? "—" : `${(x * 100).toFixed(1)} pts`); // a spread, so no sign
 const plus = (...xs) => (xs.some((x) => x == null) ? null : xs.reduce((a, b) => a + b, 0));
 /** All-in price: the ask plus fee and slippage per share, all for the side the bot would buy. */
-const allIn = (d) => plus(d.ask, d.fee ?? 0, d.slip ?? 0);
+const allIn = (d) => plus(d.maker_price ?? d.ask, d.fee ?? 0, d.slip ?? 0);
 
 function scale(d) {
   const cost = allIn(d), need = plus(cost, d.min);
@@ -171,7 +171,7 @@ function body(d, close) {
     table(
       calibrated && line("AI estimate, before calibration", pct(d.raw, 1)),
       line(calibrated ? "AI estimate, after calibration" : "AI estimate", pct(d.ai, 1)),
-      line(`Best price to buy ${d.side} at`, cents(d.ask)),
+      line(d.maker_price == null ? `Best price to buy ${d.side} at` : `Maker bid for ${d.side}`, cents(d.maker_price ?? d.ask)),
       line("Trading fee", cents(d.fee)),
       line("Slippage at this size", cents(d.slip)),
       line("Edge after costs", points(d.edge), "sum"),

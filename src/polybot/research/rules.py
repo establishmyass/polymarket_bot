@@ -312,9 +312,6 @@ async def persist_rule_snapshot(
     ``rules_changed`` is ``True`` only when a *different* prior ``rules_hash`` already existed
     for ``market.market_id``.
     """
-    previous_hash = await get_latest_rule_hash(db, market.market_id)
-    rules_changed = previous_hash is not None and previous_hash != compiled.rules_hash
-
     ts = (observed_at or datetime.now(UTC)).astimezone(UTC).isoformat()
     clarifications_payload: list[str] = (
         [line.strip() for line in market.clarifications_text.splitlines() if line.strip()]
@@ -324,12 +321,16 @@ async def persist_rule_snapshot(
     clarifications_json = json.dumps(clarifications_payload, separators=(",", ":"))
 
     async with db.write_tx() as conn:
+        previous_hash = await get_latest_rule_hash(db, market.market_id)
+        rules_changed = previous_hash is not None and previous_hash != compiled.rules_hash
         await conn.execute(
             """
-            INSERT OR IGNORE INTO market_rule_versions (
+            INSERT INTO market_rule_versions (
                 market_id, rules_hash, description, clarifications_json,
                 oracle_kind, dispute_hazard, observed_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(market_id, rules_hash) DO UPDATE SET observed_at=excluded.observed_at
+            WHERE excluded.observed_at > observed_at
             """,
             (
                 market.market_id,

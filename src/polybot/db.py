@@ -370,7 +370,7 @@ _ADDITIVE_COLUMNS = {
     # Historical events have no trustworthy mode. Keep them outside mode-scoped views.
     "event_log": {"mode": "TEXT"},
     "positions": {"risk_factor": "TEXT NOT NULL DEFAULT 'uncategorized'"},
-    "orders": {"risk_factor": "TEXT NOT NULL DEFAULT 'uncategorized'"},
+    "orders": {"risk_factor": "TEXT NOT NULL DEFAULT 'uncategorized'", "is_scoring": "INTEGER"},
     "ai_decisions": {
         "condition_id": "TEXT NOT NULL DEFAULT ''",
         "rules_hash": "TEXT NOT NULL DEFAULT ''",
@@ -1168,24 +1168,17 @@ class Database:
         day_prefix = day_utc or datetime.now(UTC).strftime("%Y-%m-%d")
         start_iso = f"{day_prefix}T00:00:00"
         end_iso = f"{day_prefix}T23:59:59.999999+00:00"
+        sql = """
+            SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS spend,
+                   COALESCE(SUM(MAX(1, COALESCE(CASE WHEN json_valid(ensemble_json)
+                       THEN json_array_length(ensemble_json, '$.role_votes') END, 0))), 0) AS calls
+            FROM ai_decisions WHERE created_at >= ? AND created_at <= ?
+              AND (provider_name != '' OR prompt_tokens > 0 OR estimated_cost_usd > 0)
+        """
+        params = (start_iso, end_iso)
         if mode is not None:
-            sql = """
-                SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS spend,
-                       COUNT(*) AS calls
-                FROM ai_decisions
-                WHERE mode = ? AND created_at >= ? AND created_at <= ?
-                  AND (provider_name != '' OR prompt_tokens > 0 OR estimated_cost_usd > 0)
-            """
-            params: tuple[Any, ...] = (_enum_str(mode), start_iso, end_iso)
-        else:
-            sql = """
-                SELECT COALESCE(SUM(estimated_cost_usd), 0.0) AS spend,
-                       COUNT(*) AS calls
-                FROM ai_decisions
-                WHERE created_at >= ? AND created_at <= ?
-                  AND (provider_name != '' OR prompt_tokens > 0 OR estimated_cost_usd > 0)
-            """
-            params = (start_iso, end_iso)
+            sql += " AND mode=?"
+            params += (_enum_str(mode),)
         async with self.conn.execute(sql, params) as cur:
             row = await cur.fetchone()
         if row is None:

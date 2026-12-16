@@ -9,8 +9,7 @@ from typing import Any
 
 from polybot.config import Settings
 from polybot.models import MarketCandidate, OrderBookSnapshot, OrderRecord, OutcomeSide
-
-_DISPUTED_UMA_STATES = frozenset({"challenged", "disputed", "arbitration"})
+from polybot.polymarket.resolution import PROVISIONAL
 
 
 @dataclass(slots=True)
@@ -90,6 +89,7 @@ def compute_maker_vs_taker_plan(
     and ``EV_make >= EV_take`` (or ``EV_take <= 0 < EV_make``). Never inflates trade risk above
     ``stake_usd`` / ``settings.max_trade_usd`` to chase liquidity rewards.
     """
+    stake_usd = min(stake_usd, settings.max_trade_usd)
     if stake_usd <= 0.0 or not book.asks or book.best_ask is None:
         return QuotePlan(
             mode="skip",
@@ -161,8 +161,8 @@ def compute_maker_vs_taker_plan(
         take_shares = 0.0
 
     min_size = max(market.min_order_size, book.min_order_size)
-    maker_viable = maker_price is not None and maker_shares >= min_size and ev_make > 0.0
-    taker_viable = take_quote.feasible and take_shares >= min_size and ev_take > 0.0
+    maker_viable = maker_price is not None and maker_shares >= min_size and ev_make >= settings.min_edge
+    taker_viable = take_quote.feasible and take_shares >= min_size and ev_take >= settings.min_edge
 
     if settings.prefer_maker_post_only:
         if maker_viable and (ev_make >= ev_take or not taker_viable):
@@ -279,8 +279,10 @@ def check_quote_cancel_triggers(
         if market.clear_book_on_start:
             return True, "clear_book_on_start"
         uma = (market.uma_state or "").strip().lower()
-        if uma in _DISPUTED_UMA_STATES:
+        if uma in PROVISIONAL:
             return True, f"uma_disputed:{uma}"
+        if not market.active or market.closed or not market.accepting_orders or market.resolution_status in PROVISIONAL | {"resolved", "settled"}:
+            return True, "market_unavailable"
 
     if book is None:
         return True, "book_unavailable"
