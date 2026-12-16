@@ -7,6 +7,8 @@ import ipaddress
 import logging
 import re
 import socket
+from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from html import unescape
 from typing import Any
 from urllib.parse import quote_plus, urljoin, urlsplit
@@ -22,11 +24,109 @@ logger = logging.getLogger(__name__)
 
 MAX_RSS_PAYLOAD_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_REDIRECT_HOPS = 3
+MAX_FUTURE_SKEW_SECONDS = 900  # 15 minutes clock-skew tolerance
+FRESH_CATALYST_MAX_HOURS = 48.0
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
 _QUESTION_PREFIX_RE = re.compile(r"^(?:will|does|do|is|are|can|has|have|did)\s+", re.IGNORECASE)
+_RELATIVE_AGE_RE = re.compile(
+    r"^\s*(?:about\s+)?(\d+)\s*(sec(?:ond)?s?|min(?:ute)?s?|hr?s?|hours?|days?|weeks?|months?)\s+ago\s*$",
+    re.IGNORECASE,
+)
 _DISALLOWED_HOSTS = frozenset({"localhost", "localhost.localdomain", "metadata.google.internal"})
+
+
+def parse_timestamp_utc(
+    raw: str | datetime | None,
+    *,
+    now: datetime | None = None,
+) -> datetime | None:
+    """Parse ISO-8601, RFC-2822, or relative-age timestamp strings into timezone-aware UTC."""
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return (raw if raw.tzinfo is not None else raw.replace(tzinfo=UTC)).astimezone(UTC)
+
+    text = str(raw).strip()
+    if not text:
+        return None
+
+    ref_now = (now or datetime.now(UTC)).astimezone(UTC)
+    rel = _RELATIVE_AGE_RE.match(text)
+    if rel:
+        qty = int(rel.group(1))
+        unit = rel.group(2).lower()
+        if unit.startswith("sec"):
+            return ref_now - timedelta(seconds=qty)
+        if unit.startswith("min"):
+            return ref_now - timedelta(minutes=qty)
+        if unit.startswith("h"):
+            return ref_now - timedelta(hours=qty)
+        if unit.startswith("day"):
+            return ref_now - timedelta(days=qty)
+        if unit.startswith("week"):
+            return ref_now - timedelta(weeks=qty)
+        if unit.startswith("month"):
+            return ref_now - timedelta(days=30 * qty)
+
+    iso_candidate = text.replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(iso_candidate)
+        return (dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)).astimezone(UTC)
+    except ValueError:
+        pass
+
+    try:
+        dt = parsedate_to_datetime(text)
+        return (dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)).astimezone(UTC)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def normalize_published_at(
+    raw: str | datetime | None,
+    *,
+    now: datetime | None = None,
+    max_future_skew_seconds: int = MAX_FUTURE_SKEW_SECONDS,
+) -> tuple[str | None, bool]:
+    """Normalize a raw publication timestamp to UTC ISO-8601 and detect future-dated entries.
+
+    Returns ``(normalized_utc_iso_or_none, is_future)``.
+    """
+    dt = parse_timestamp_utc(raw, now=now)
+    if dt is None:
+        return None, False
+    ref_now = (now or datetime.now(UTC)).astimezone(UTC)
+    if (dt - ref_now).total_seconds() > max_future_skew_seconds:
+        return None, True
+    return dt.isoformat(), False
+
+
+def classify_snippet_freshness(
+    published_at: str | datetime | None,
+    *,
+    now: datetime | None = None,
+    fresh_hours: float = FRESH_CATALYST_MAX_HOURS,
+) -> dict[str, Any]:
+    """Classify a snippet timestamp as ``fresh_catalyst``, ``historical_context``, or ``undated``."""
+    dt = parse_timestamp_utc(published_at, now=now)
+    if dt is None:
+        return {
+            "age_hours": None,
+            "freshness_tag": "undated",
+            "is_fresh_catalyst": False,
+            "is_historical_context": False,
+        }
+    ref_now = (now or datetime.now(UTC)).astimezone(UTC)
+    age_hours = max(0.0, (ref_now - dt).total_seconds() / 3600.0)
+    is_fresh = age_hours <= fresh_hours
+    return {
+        "age_hours": round(age_hours, 2),
+        "freshness_tag": "fresh_catalyst" if is_fresh else "historical_context",
+        "is_fresh_catalyst": is_fresh,
+        "is_historical_context": not is_fresh,
+    }
 
 
 class ResearchSafetyError(ValueError):
@@ -158,6 +258,7 @@ def parse_rss_entries(
     default_source: str = "rss",
     max_items: int = 8,
     filter_terms: list[str] | None = None,
+    now: datetime | None = None,
 ) -> list[ResearchSnippet]:
     """Parse RSS/Atom XML into safe ResearchSnippet objects (http/https links only)."""
     # FeedParser also accepts paths and URLs. Feed bodies must always be treated as data.
@@ -193,7 +294,10 @@ def parse_rss_entries(
         raw_published = entry.get("published")
         if not raw_published and "updated" in entry:
             raw_published = entry.get("updated")
-        published = str(raw_published or "").strip() or None
+        raw_pub_str = str(raw_published or "").strip() or None
+        published, is_future = normalize_published_at(raw_pub_str, now=now)
+        if is_future:
+            continue
 
         snippets.append(
             ResearchSnippet(
@@ -238,20 +342,27 @@ class RssNewsAdapter:
 
     async def search(self, query: str, *, max_results: int = 8) -> list[ResearchSnippet]:
         results: list[ResearchSnippet] = []
+        google_exc: Exception | None = None
 
         if self.enable_google_news:
             url = build_google_news_rss_url(query)
-            resp = await safe_http_get(self._client, url)
-            resp.raise_for_status()
-            results.extend(
-                parse_rss_entries(resp.content, default_source="Google News", max_items=max_results)
-            )
+            try:
+                resp = await safe_http_get(self._client, url)
+                resp.raise_for_status()
+                results.extend(
+                    parse_rss_entries(resp.content, default_source="Google News", max_items=max_results)
+                )
+            except Exception as exc:
+                google_exc = exc
+                logger.warning("Google News RSS failed: %s", type(exc).__name__)
 
         filter_terms = build_search_query(query).split()
+        extra_succeeded = False
         for feed_url in self.extra_feeds:
             try:
                 resp = await safe_http_get(self._client, feed_url)
                 resp.raise_for_status()
+                extra_succeeded = True
                 results.extend(
                     parse_rss_entries(
                         resp.content,
@@ -262,5 +373,8 @@ class RssNewsAdapter:
                 )
             except Exception as exc:
                 logger.warning("Extra RSS feed failed (%s): %s", sanitize_url(feed_url), type(exc).__name__)
+
+        if google_exc is not None and not results and not extra_succeeded:
+            raise google_exc
 
         return results[:max_results]

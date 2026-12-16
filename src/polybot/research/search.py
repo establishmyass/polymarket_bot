@@ -13,9 +13,11 @@ from polybot.endpoints import EndpointTransport
 from polybot.models import ResearchSnippet
 from polybot.research.rss import (
     MAX_RSS_PAYLOAD_BYTES,
+    ResearchSafetyError,
     build_search_query,
     clean_html_text,
     is_safe_research_url,
+    normalize_published_at,
     safe_http_get,
 )
 
@@ -78,13 +80,18 @@ class SearxngSearchAdapter:
             title = clean_html_text(str(item.get("title", "")))
             if not title or not link or not is_safe_research_url(link):
                 continue
+            published, is_future = normalize_published_at(
+                str(item.get("publishedDate") or "").strip() or None
+            )
+            if is_future:
+                continue
             snippets.append(
                 ResearchSnippet(
                     id=len(snippets) + 1,
                     title=title[:240],
                     url=link,
                     source=str(item.get("engine") or "SearXNG")[:80],
-                    published_at=str(item.get("publishedDate") or "").strip() or None,
+                    published_at=published,
                     summary=clean_html_text(str(item.get("content", "")))[:400],
                 )
             )
@@ -129,6 +136,8 @@ class TavilySearchAdapter:
         if resp.status_code >= 400:
             logger.warning("Tavily HTTP %d (%s)", resp.status_code, sanitize_url(self.endpoint))
             resp.raise_for_status()
+        if len(resp.content) > MAX_RSS_PAYLOAD_BYTES:
+            raise ResearchSafetyError("Tavily payload exceeded limit")
         payload = resp.json()
         raw_results = payload.get("results", []) if isinstance(payload, dict) else []
 
@@ -140,13 +149,18 @@ class TavilySearchAdapter:
             title = clean_html_text(str(item.get("title", "")))
             if not title or not link or not is_safe_research_url(link):
                 continue
+            published, is_future = normalize_published_at(
+                str(item.get("published_date") or "").strip() or None
+            )
+            if is_future:
+                continue
             snippets.append(
                 ResearchSnippet(
                     id=len(snippets) + 1,
                     title=title[:240],
                     url=link,
                     source="Tavily",
-                    published_at=str(item.get("published_date") or "").strip() or None,
+                    published_at=published,
                     summary=clean_html_text(str(item.get("content", "")))[:400],
                 )
             )
@@ -190,6 +204,8 @@ class ExaSearchAdapter:
         if resp.status_code >= 400:
             logger.warning("Exa HTTP %d (%s)", resp.status_code, sanitize_url(self.endpoint))
             resp.raise_for_status()
+        if len(resp.content) > MAX_RSS_PAYLOAD_BYTES:
+            raise ResearchSafetyError("Exa payload exceeded limit")
         payload = resp.json()
         raw_results = payload.get("results", []) if isinstance(payload, dict) else []
 
@@ -201,13 +217,18 @@ class ExaSearchAdapter:
             title = clean_html_text(str(item.get("title", "")))
             if not title or not link or not is_safe_research_url(link):
                 continue
+            published, is_future = normalize_published_at(
+                str(item.get("publishedDate") or "").strip() or None
+            )
+            if is_future:
+                continue
             snippets.append(
                 ResearchSnippet(
                     id=len(snippets) + 1,
                     title=title[:240],
                     url=link,
                     source="Exa",
-                    published_at=str(item.get("publishedDate") or "").strip() or None,
+                    published_at=published,
                     summary=clean_html_text(str(item.get("text", item.get("summary", ""))))[:400],
                 )
             )
@@ -270,13 +291,18 @@ class BraveSearchAdapter:
             title = clean_html_text(str(item.get("title", "")))
             if not title or not link or not is_safe_research_url(link):
                 continue
+            published, is_future = normalize_published_at(
+                str(item.get("page_age") or item.get("age") or "").strip() or None
+            )
+            if is_future:
+                continue
             snippets.append(
                 ResearchSnippet(
                     id=len(snippets) + 1,
                     title=title[:240],
                     url=link,
                     source="Brave",
-                    published_at=str(item.get("age") or item.get("page_age") or "").strip() or None,
+                    published_at=published,
                     summary=clean_html_text(str(item.get("description", "")))[:400],
                 )
             )

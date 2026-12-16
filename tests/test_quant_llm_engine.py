@@ -47,6 +47,7 @@ from polybot.models import (
     TradingMode,
     WalletBalances,
     WalletType,
+    WhyBullet,
 )
 from polybot.notify import (
     ALL_SLICE_NAMES,
@@ -307,7 +308,8 @@ class FakeTradingAdapter:
 
 
 async def test_llm_parser_strips_think_fences_filters_invalid_sources_and_clamps() -> None:
-    raw = """<think>
+    # Out-of-range probability (1.25) MUST NOT silently clamp into an actionable BUY; it abstains cleanly
+    raw_bad_prob = """<think>
 Let's check base rates and snippets carefully.
 Even if there's {braces} inside think, strip it!
 </think>
@@ -315,7 +317,38 @@ Here is the structured output:
 ```json
 {
   "raw_probability_yes": 1.25,
-  "confidence": 1.4,
+  "confidence": 0.9,
+  "recommended_side": "YES",
+  "recommended_action": "BUY_YES",
+  "why_bullets": [
+    {"text": "Supported point", "sources": [1, 99, -2, 2, 1]},
+    {"text": "Unsupported point", "sources": [42]}
+  ],
+  "key_risks": ["Unexpected CPI print"],
+  "invalidation_triggers": ["Fed governor rules out June cut"]
+}
+```"""
+    bad = parse_forecast_payload(
+        raw_bad_prob,
+        market_price_yes=0.50,
+        valid_snippet_ids=[1, 2],
+        prior_shrinkage=0.35,
+        provider_name="openai_compat",
+        model_name="deepseek-reasoner",
+    )
+    assert bad.abstain_code == "invalid_probability"
+    assert bad.recommended_action == "SKIP"
+    assert bad.recommended_side is None
+    assert bad.confidence == 0.0
+    assert bad.why_bullets[0].sources == [1, 2]
+    assert bad.why_bullets[1].sources == []
+
+    # Valid probability inside [0, 1] strips think/fences and filters invalid source IDs
+    raw_valid = """<think>reasoning {braces}</think>
+```json
+{
+  "raw_probability_yes": 0.82,
+  "confidence": 0.88,
   "recommended_side": "YES",
   "recommended_action": "BUY_YES",
   "why_bullets": [
@@ -327,18 +360,19 @@ Here is the structured output:
 }
 ```"""
     result = parse_forecast_payload(
-        raw,
+        raw_valid,
         market_price_yes=0.50,
         valid_snippet_ids=[1, 2],
         prior_shrinkage=0.35,
         provider_name="openai_compat",
         model_name="deepseek-reasoner",
     )
-    assert result.raw_probability_yes == pytest.approx(0.999)
-    assert 0.50 < result.calibrated_probability_yes < 0.999
-    assert result.confidence == pytest.approx(1.0)
+    assert result.raw_probability_yes == pytest.approx(0.82)
+    assert 0.50 < result.calibrated_probability_yes < 0.82
+    assert result.confidence == pytest.approx(0.88)
     assert result.recommended_side == OutcomeSide.YES
     assert result.recommended_action == "BUY_YES"
+    assert result.abstain_code == ""
     assert len(result.why_bullets) == 2
     assert result.why_bullets[0].sources == [1, 2]  # invalid 99/-2 dropped, duplicate 1 deduped
     assert result.why_bullets[1].sources == []  # invalid 42 dropped
@@ -782,6 +816,7 @@ def test_log_odds_shrinkage_kelly_correlation_haircut_hurdle_and_trace_json() ->
         confidence=0.82,
         recommended_side=OutcomeSide.YES,
         recommended_action="BUY_YES",
+        why_bullets=[WhyBullet(text="Cited macro catalyst", sources=[1])],
         provider_name="openai_compat",
         model_name="gpt-4o-mini",
         prompt_tokens=1200,
@@ -859,12 +894,15 @@ def test_log_odds_shrinkage_kelly_correlation_haircut_hurdle_and_trace_json() ->
     assert ev_evt_cap.sizing.capped_by == "MAX_EVENT_EXPOSURE_USD"
     assert ev_evt_cap.sizing.stake_usd <= 10.01
 
-    # Capital-velocity hurdle rejects marginal long-horizon trade
+    # Capital-velocity hurdle scales with committed capital (annual_hurdle * (days/365) * cost_per_share)
     long_market = make_market(yes_price=0.50, best_bid=0.49, best_ask=0.51, days_out=180.0)
     marginal_forecast = ForecastResult(
-        raw_probability_yes=0.66,
-        calibrated_probability_yes=apply_log_odds_shrinkage(0.66, 0.50, 0.35),
+        raw_probability_yes=0.70,
+        calibrated_probability_yes=apply_log_odds_shrinkage(0.70, 0.50, 0.35),
         confidence=0.80,
+        recommended_side=OutcomeSide.YES,
+        recommended_action="BUY_YES",
+        why_bullets=[WhyBullet(text="Long-horizon marginal thesis", sources=[1])],
     )
     ev_long = evaluate_directional_trade(
         long_market,
@@ -875,7 +913,8 @@ def test_log_odds_shrinkage_kelly_correlation_haircut_hurdle_and_trace_json() ->
     )
     assert ev_long.sizing.feasible is False
     assert ev_long.skip_code == "insufficient_edge"
-    assert ev_long.hurdle_cost > 0.12
+    expected_hurdle = 0.25 * (180.0 / 365.0) * 0.51
+    assert ev_long.hurdle_cost == pytest.approx(expected_hurdle, rel=0.02)
 
     # Rolling Brier score comparison
     brier = compute_brier_scores(
@@ -1140,7 +1179,7 @@ async def test_bot_engine_persistent_stop_halt_not_cancelled_and_daily_loss_paus
                                         "confidence": 0.85,
                                         "recommended_side": "YES",
                                         "recommended_action": "BUY_YES",
-                                        "why_bullets": [{"text": "Strong catalyst", "sources": []}],
+                                        "why_bullets": [{"text": "Strong catalyst", "sources": [1]}],
                                         "key_risks": ["Reversal"],
                                         "invalidation_triggers": ["News retraction"],
                                     }
@@ -1159,8 +1198,26 @@ async def test_bot_engine_persistent_stop_halt_not_cancelled_and_daily_loss_paus
                 max_retries=1,
                 http_client=llm_http,
             )
+            class _StubNewsProvider:
+                name = "stub_rss"
+
+                async def search(self, query: str, *, max_results: int = 8) -> list[ResearchSnippet]:
+                    return [
+                        ResearchSnippet(
+                            id=1,
+                            title="Fed catalyst headline",
+                            url="https://news.example.com/fed-catalyst",
+                            source="Reuters",
+                            published_at=datetime.now(UTC).isoformat(),
+                            summary="Fresh official commentary supports rate move.",
+                        )
+                    ]
+
+                async def aclose(self) -> None:
+                    return None
+
             router = FallbackLLMRouter(primary=llm_client, settings=settings, db=db)
-            researcher = ResearchAggregator([])
+            researcher = ResearchAggregator([_StubNewsProvider()])
             inbox = InboxService(db=db, settings=settings)
 
             changed_slices: list[str] = []
@@ -1238,6 +1295,7 @@ async def test_bot_engine_persistent_stop_halt_not_cancelled_and_daily_loss_paus
             assert positions[0]["settlement_route"] == SettlementRoute.V1_STANDARD.value
 
             # Simulate daily-loss breach -> auto-pauses until next UTC midnight
+            now_mid = datetime(2026, 6, 15, 14, 30, tzinfo=UTC)
             await db.upsert_position(
                 PositionRecord(
                     id="pos-loss",
@@ -1254,10 +1312,9 @@ async def test_bot_engine_persistent_stop_halt_not_cancelled_and_daily_loss_paus
                     current_bid=0.0,
                     cost_basis_usd=60.0,
                     realized_pnl_usd=-60.0,
-                    closed_at=datetime.now(UTC),
+                    closed_at=now_mid,
                 )
             )
-            now_mid = datetime(2026, 6, 15, 14, 30, tzinfo=UTC)
             scan_loss = await engine.run_scan_once(now=now_mid)
             assert scan_loss["skipped"] is True
             assert scan_loss["reason"] == "daily_loss_limit_reached"

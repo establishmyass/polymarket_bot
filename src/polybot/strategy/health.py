@@ -13,8 +13,16 @@ from eth_utils import is_checksum_address
 from polybot.config import Settings, sanitize_url
 from polybot.db import Database
 from polybot.llm.router import FallbackLLMRouter
-from polybot.models import ComponentHealth, DoctorReport, TradingMode, WalletBalances
+from polybot.models import (
+    AccountReadiness,
+    ComponentHealth,
+    DoctorReport,
+    PromotionGateReport,
+    TradingMode,
+    WalletBalances,
+)
 from polybot.research.aggregator import ResearchAggregator
+from polybot.strategy.promotion import evaluate_promotion_gate
 from polybot.strategy.quant import compute_brier_scores
 
 logger = logging.getLogger(__name__)
@@ -493,6 +501,51 @@ class HealthDiagnostics:
             metadata={"closed_trades": closed_count, **brier},
         )
 
+    async def check_promotion_gate(
+        self,
+        *,
+        target_mode: TradingMode | str = TradingMode.CANARY,
+        account_readiness: AccountReadiness | None = None,
+        source_mode: TradingMode | str = TradingMode.SHADOW,
+        persist: bool = False,
+    ) -> ComponentHealth:
+        """Evaluate the unified Shadow -> Canary (or Live) promotion gate."""
+        if self.db is None:
+            report = PromotionGateReport(
+                eligible_for_canary=False,
+                blocking_reasons=["database_disconnected"],
+            )
+            return ComponentHealth(
+                name="promotion_gate",
+                ok=False,
+                status="disconnected",
+                detail="Database handle not attached",
+                metadata=report.model_dump(mode="json"),
+            )
+        report = await evaluate_promotion_gate(
+            self.db,
+            self.settings,
+            target_mode=target_mode,
+            account_readiness=account_readiness,
+            source_mode=source_mode,
+            persist=persist,
+        )
+        ok = report.eligible_for_canary
+        detail = (
+            f"Eligible for {TradingMode(target_mode).value} "
+            f"(clusters={report.resolved_clusters}, days={report.cohort_days}, "
+            f"upper95={report.paired_brier_upper_95}, pnl=${report.shadow_net_pnl_usd:+.2f})"
+            if ok
+            else f"Blocked: {', '.join(report.blocking_reasons[:3])}"
+        )
+        return ComponentHealth(
+            name="promotion_gate",
+            ok=ok,
+            status="ok" if ok else "blocked",
+            detail=detail,
+            metadata=report.model_dump(mode="json"),
+        )
+
     async def test_connection(self, target: str) -> ComponentHealth:
         """Run a targeted health check for POST /api/health/test."""
         name = target.strip().lower()
@@ -524,8 +577,11 @@ class HealthDiagnostics:
         approvals_complete: bool | None = None,
         closed_only: bool | None = None,
         geoblock_ok: bool | None = None,
+        target_mode: TradingMode | str | None = None,
+        account_readiness: AccountReadiness | None = None,
+        include_promotion_gate: bool = False,
     ) -> dict[str, Any]:
-        """Evaluate server-enforced Go-Live readiness checklist for POST /api/mode."""
+        """Evaluate server-enforced Go-Live / Canary readiness checklist."""
         if geoblock_ok is None and self._last_geoblock is not None:
             geoblock_ok = self._last_geoblock.ok
 
@@ -582,13 +638,40 @@ class HealthDiagnostics:
             },
         ]
 
+        gate_meta: dict[str, Any] | None = None
+        enforce_gate = (
+            include_promotion_gate
+            or target_mode is not None
+            or account_readiness is not None
+        )
+        if self.db is not None:
+            resolved_target = TradingMode(target_mode) if target_mode is not None else TradingMode.CANARY
+            gate_health = await self.check_promotion_gate(
+                target_mode=resolved_target,
+                account_readiness=account_readiness,
+                persist=False,
+            )
+            gate_meta = gate_health.metadata
+            if enforce_gate:
+                checks.append(
+                    {
+                        "id": "promotion_gate",
+                        "label": f"Shadow -> {resolved_target.value} statistical promotion gate",
+                        "ok": gate_health.ok,
+                        "detail": gate_health.detail,
+                    }
+                )
+
         blocking = [c["id"] for c in checks if not c["ok"]]
-        return {
+        result: dict[str, Any] = {
             "ready": len(blocking) == 0,
             "checks": checks,
             "blocking_reasons": blocking,
             "paper_record": paper_cal.metadata,
         }
+        if gate_meta is not None:
+            result["promotion_gate"] = gate_meta
+        return result
 
     async def run_doctor(
         self,

@@ -1,4 +1,4 @@
-"""Multi-provider calibrated LLM forecaster package."""
+"""Multi-provider calibrated LLM forecaster & 3-model ensemble panel package."""
 
 from polybot.llm.anthropic_client import AnthropicLLMClient
 from polybot.llm.base import (
@@ -9,9 +9,16 @@ from polybot.llm.base import (
     LLMRequestRejectedError,
     LLMTransientError,
     apply_log_odds_shrinkage,
+    blend_with_market_prior,
     clamp_confidence,
     clamp_probability,
+    effective_market_blend_weight,
     estimate_llm_cost_usd,
+    logit,
+    platt_extremize,
+    sigmoid,
+    validate_confidence,
+    validate_probability,
 )
 from polybot.llm.cli_oauth_clients import (
     AntigravityOAuthLLMClient,
@@ -20,20 +27,35 @@ from polybot.llm.cli_oauth_clients import (
 )
 from polybot.llm.gemini_client import GeminiLLMClient
 from polybot.llm.openai_compat import OpenAICompatLLMClient
-from polybot.llm.parser import parse_forecast_payload, strip_thinking_and_fences
+from polybot.llm.panel import EnsemblePanel, halawi_trimmed_log_odds_mean
+from polybot.llm.parser import (
+    collect_valid_cited_ids,
+    parse_forecast_payload,
+    strip_thinking_and_fences,
+)
 from polybot.llm.prompts import (
+    BLIND_FORECASTER_SYSTEM_PROMPT,
     FORECAST_JSON_SCHEMA,
     GEMINI_FORECAST_SCHEMA,
+    PROMPT_INJECTION_GUARD,
+    RULE_LAWYER_JSON_SCHEMA,
+    RULE_LAWYER_SYSTEM_PROMPT,
+    SUPERVISOR_SYSTEM_PROMPT,
     SYSTEM_PROMPT,
+    build_blind_forecaster_messages,
     build_forecast_messages,
+    build_rule_lawyer_messages,
+    build_supervisor_messages,
 )
 from polybot.llm.router import FallbackLLMRouter, build_llm_client
 
 __all__ = [
     "AnthropicLLMClient",
     "AntigravityOAuthLLMClient",
+    "BLIND_FORECASTER_SYSTEM_PROMPT",
     "ClaudeOAuthLLMClient",
     "CodexOAuthLLMClient",
+    "EnsemblePanel",
     "FORECAST_JSON_SCHEMA",
     "FallbackLLMRouter",
     "GEMINI_FORECAST_SCHEMA",
@@ -45,13 +67,29 @@ __all__ = [
     "LLMRequestRejectedError",
     "LLMTransientError",
     "OpenAICompatLLMClient",
+    "PROMPT_INJECTION_GUARD",
+    "RULE_LAWYER_JSON_SCHEMA",
+    "RULE_LAWYER_SYSTEM_PROMPT",
+    "SUPERVISOR_SYSTEM_PROMPT",
     "SYSTEM_PROMPT",
     "apply_log_odds_shrinkage",
+    "blend_with_market_prior",
+    "build_blind_forecaster_messages",
     "build_forecast_messages",
     "build_llm_client",
+    "build_rule_lawyer_messages",
+    "build_supervisor_messages",
     "clamp_confidence",
     "clamp_probability",
+    "collect_valid_cited_ids",
+    "effective_market_blend_weight",
     "estimate_llm_cost_usd",
+    "halawi_trimmed_log_odds_mean",
+    "logit",
     "parse_forecast_payload",
+    "platt_extremize",
+    "sigmoid",
     "strip_thinking_and_fences",
+    "validate_confidence",
+    "validate_probability",
 ]

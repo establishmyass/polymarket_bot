@@ -119,6 +119,27 @@ class OpenAICompatLLMClient(LLMClient):
             orderbook=orderbook,
             existing_position=existing_position,
         )
+        return await self.forecast_custom_messages(
+            system_prompt,
+            user_prompt,
+            market=market,
+            research=research,
+            prior_shrinkage=prior_shrinkage,
+            schema=FORECAST_JSON_SCHEMA,
+        )
+
+    async def forecast_custom_messages(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        market: MarketCandidate,
+        research: ResearchBundle,
+        prior_shrinkage: float = 0.35,
+        schema: dict[str, Any] | None = None,
+        blind_mode: bool = False,
+    ) -> ForecastResult:
+        active_schema = schema or FORECAST_JSON_SCHEMA
         base_payload: dict[str, Any] = {
             "model": self.model_name,
             "temperature": 0.1,
@@ -134,7 +155,7 @@ class OpenAICompatLLMClient(LLMClient):
                 "json_schema": {
                     "name": "polymarket_forecast",
                     "strict": True,
-                    "schema": FORECAST_JSON_SCHEMA,
+                    "schema": active_schema,
                 },
             },
             {"type": "json_object"},
@@ -184,13 +205,14 @@ class OpenAICompatLLMClient(LLMClient):
 
         return parse_forecast_payload(
             content,
-            market_price_yes=market.yes_price,
+            market_price_yes=0.5 if blind_mode else market.yes_price,
             valid_snippet_ids=[s.id for s in research.snippets],
-            prior_shrinkage=prior_shrinkage,
+            prior_shrinkage=0.0 if blind_mode else prior_shrinkage,
             provider_name=self.provider_name,
             model_name=self.model_name,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
             estimated_cost_usd=estimated_cost,
             latency_ms=latency_ms,
+            rules_hash=market.rules_hash,
         )
